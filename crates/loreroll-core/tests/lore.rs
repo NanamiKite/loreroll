@@ -485,7 +485,7 @@ fn a_pause_the_archive_asks_for_is_kept() {
         ),
         "{refused}"
     );
-    let (status, left) = client.pause().expect("the pause is on");
+    let (status, left) = client.pause(&base).expect("the pause is on");
     assert_eq!(status, 503);
     assert!(
         (Duration::from_secs(100)..=Duration::from_secs(120)).contains(&left),
@@ -523,8 +523,29 @@ fn a_pause_is_reported_next_to_the_cached_copy() {
             .is_some_and(|error| error.contains("HTTP 429"))
     );
     assert_eq!(opened.placed().2, "Needs a comment.");
-    let (_, left) = client.pause().expect("the pause is on");
+    let (_, left) = client.pause(&base).expect("the pause is on");
     assert!(left > Duration::from_secs(14 * 60), "{left:?}");
+}
+
+#[test]
+fn a_pause_on_one_instance_is_kept_off_another_asked_through_the_same_client() {
+    let (first, base) = archive::start(Reply::Busy {
+        status: 503,
+        retry_after: Some("120"),
+    });
+    let (second, other) = archive::start(thread("Needs a comment.", Some(V1), true));
+    let client = LoreClient::new();
+
+    open(&client, &base, None, PATCH, Revalidate::WhenStale).expect_err("it asked for a pause");
+
+    assert_eq!(
+        client.pause(&other),
+        None,
+        "the other instance is not paused"
+    );
+    open(&client, &other, None, PATCH, Revalidate::WhenStale).expect("it is asked as usual");
+    assert_eq!(first.seen().len(), 1);
+    assert_eq!(second.seen().len(), 1);
 }
 
 #[test]
@@ -732,7 +753,7 @@ fn a_pause_is_kept_whatever_status_asks_for_it() {
         ),
         "{refused}"
     );
-    let (status, left) = client.pause().expect("the pause is on");
+    let (status, left) = client.pause(&base).expect("the pause is on");
     assert_eq!(status, 502);
     assert!(
         (Duration::from_secs(100)..=Duration::from_secs(120)).contains(&left),

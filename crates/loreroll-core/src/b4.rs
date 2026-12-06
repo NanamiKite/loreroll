@@ -12,13 +12,14 @@ use crate::model::{ActionPlan, ActionStep, MsgId, Risk};
 /// series before it answers.
 const PATIENCE: Duration = Duration::from_secs(120);
 
-/// Asks `b4 prep --show-info` about `branch`: what the series is, and which of b4's checks
-/// still ask for something before it can be sent.
-pub fn show_info(git: &Git, branch: &str) -> Result<ShowInfo, Refusal> {
+/// Asks `b4 prep --show-info` about `branch`, in the work tree `at`: what the series is, and
+/// which of b4's checks still ask for something before it can be sent. b4 looks at that work
+/// tree before anything else, and refuses a dirty one.
+pub fn show_info(git: &Git, branch: &str, at: &Path) -> Result<ShowInfo, Refusal> {
     let said = run(
         "b4",
         &["prep", "--show-info", branch],
-        git.root(),
+        at,
         git.environment(),
         PATIENCE,
     )
@@ -170,6 +171,8 @@ impl Trailers {
                 .map(String::from),
             );
             argv.push(mbox.display().to_string());
+            // A Message-ID may start with a dash: after `--` b4 takes it for what it is.
+            argv.push(String::from("--"));
             argv.push(msgid.as_str().to_string());
             argv
         };
@@ -388,6 +391,7 @@ commit-425669b: probe: add a variable
                 "-u",
                 "--use-local-mbox",
                 "/kept/thread.mbox",
+                "--",
                 "p1@example.org",
             ]
             .map(String::from)

@@ -1,5 +1,6 @@
 //! The one client every request to a public-inbox instance goes through, and the rules it keeps.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -31,8 +32,9 @@ pub struct LoreClient {
     local: ureq::Agent,
     proxied: Option<ureq::Agent>,
     gate: Gate,
-    /// The archive asked for a pause: the status it sent, and until when it is left alone.
-    pause: Mutex<Option<(u16, Instant)>>,
+    /// Each instance that asked for a pause, with the status it sent and until when it is to
+    /// be left alone: a pause never covers another instance.
+    pauses: Mutex<BTreeMap<String, (u16, Instant)>>,
 }
 
 impl Default for LoreClient {
@@ -47,13 +49,15 @@ impl LoreClient {
             local: agent(None),
             proxied: proxy_from_env().map(|proxy| agent(Some(proxy))),
             gate: Gate::default(),
-            pause: Mutex::new(None),
+            pauses: Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// The pause the archive asked for, while it is still on: its status and the time left.
-    pub fn pause(&self) -> Option<(u16, Duration)> {
-        let (status, until) = (*self.pause.lock().unwrap_or_else(PoisonError::into_inner))?;
+    /// The pause an instance asked for, while it is still on: the status it sent and the time
+    /// left. `at` is any address on it.
+    pub fn pause(&self, at: &str) -> Option<(u16, Duration)> {
+        let pauses = self.pauses.lock().unwrap_or_else(PoisonError::into_inner);
+        let (status, until) = *pauses.get(&instance(at))?;
         let left = until
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())?;
@@ -87,12 +91,12 @@ impl LoreClient {
             status,
             retry_after: Some(whole_seconds(left)),
         };
-        if let Some(paused) = self.pause() {
+        if let Some(paused) = self.pause(url) {
             return Err(refused(paused));
         }
         let mut turn = self.gate.enter();
         // A pause may have been asked for while this turn waited for the one before it.
-        if let Some(paused) = self.pause() {
+        if let Some(paused) = self.pause(url) {
             return Err(refused(paused));
         }
         let mut request = self
@@ -129,22 +133,25 @@ impl LoreClient {
             // The archive asks to be left alone, whether or not it says for how long.
             429 | 503 => {
                 let wait = pause(response.headers()).unwrap_or(BACKOFF);
-                self.halt(status, wait);
+                self.halt(url, status, wait);
                 return Err(backoff(wait));
             }
             status if let Some(wait) = pause(response.headers()) => {
-                self.halt(status, wait);
+                self.halt(url, status, wait);
                 return Err(backoff(wait));
             }
             status => return Err(fetch(format!("HTTP {status}"))),
         })
     }
 
-    /// Keeps every request back for `wait`.
-    pub(super) fn halt(&self, status: u16, wait: Duration) {
+    /// Keeps every request to the instance `at` names back for `wait`.
+    pub(super) fn halt(&self, at: &str, status: u16, wait: Duration) {
         let now = Instant::now();
         let until = now.checked_add(wait).unwrap_or(now + BACKOFF);
-        *self.pause.lock().unwrap_or_else(PoisonError::into_inner) = Some((status, until));
+        self.pauses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(instance(at), (status, until));
     }
 
     fn agent_for(&self, url: &str) -> &ureq::Agent {
@@ -290,6 +297,15 @@ fn redirected(from: &str, location: &str) -> Option<String> {
     Some(format!("{scheme}://{authority}{path}"))
 }
 
+/// The instance an address is on, as the state file names one: its scheme and its authority.
+fn instance(at: &str) -> String {
+    let Some((scheme, rest)) = at.split_once("://") else {
+        return at.trim_end_matches('/').to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    format!("{scheme}://{authority}")
+}
+
 /// Whether an address is where the request already went, or the same over TLS: the same host
 /// and port, and a scheme no weaker.
 fn same_origin(scheme: &str, authority: &str, to_scheme: &str, to_authority: &str) -> bool {
@@ -413,6 +429,23 @@ mod tests {
             "a pause past a year is kept as a year"
         );
         assert_eq!(pause(&headers(None)), None);
+    }
+
+    #[test]
+    fn a_pause_on_one_instance_covers_no_other() {
+        assert_eq!(
+            instance("https://lore.kernel.org/all/a@b/t.mbox.gz"),
+            instance("https://lore.kernel.org/")
+        );
+        let client = LoreClient::new();
+        let (first, second) = ("https://one.example", "https://two.example");
+        client.halt(first, 429, Duration::from_secs(60));
+
+        let (status, _) = client
+            .pause("https://one.example/all/a@b/t.mbox.gz")
+            .expect("the instance that asked is left alone");
+        assert_eq!(status, 429);
+        assert_eq!(client.pause(second), None, "another is asked as usual");
     }
 
     #[test]

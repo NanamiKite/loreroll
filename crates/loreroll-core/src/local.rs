@@ -169,8 +169,10 @@ pub fn find(git: &Git) -> Result<Workspace, Error> {
             (None, Vec::new())
         };
         let (worktree, dirty) = match worktrees.get(&branch.name) {
-            Some(at) => (Some(at.clone()), git.dirty(at)?),
-            None => (None, false),
+            // A work tree whose directory was removed goes on being listed until it is
+            // pruned, and cannot be asked: the branch is as one checked out nowhere.
+            Some(at) if at.is_dir() => (Some(at.clone()), git.dirty(at)?),
+            _ => (None, false),
         };
         let change_id = cover.tracking.series.change_id.clone();
         found.push((
@@ -198,7 +200,10 @@ pub fn find(git: &Git) -> Result<Workspace, Error> {
 /// tell: where a series starts whose cover letter is not the first commit of it. `Err` when
 /// b4 said nothing: the reason stays with the series, and what b4 said before does not.
 pub fn ask(git: &Git, series: &mut Series) -> Result<(), Refusal> {
-    let said = match show_info(git, &series.branch) {
+    // b4 looks at the work tree it runs in before anything else, so it runs in the series'
+    // own: what it says of the branch does not depend on where loreroll was started.
+    let at = series.worktree.as_deref().unwrap_or(git.root());
+    let said = match show_info(git, &series.branch, at) {
         Ok(said) => said,
         Err(refusal) => {
             series.said = None;
@@ -235,6 +240,12 @@ impl Series {
             .change_id
             .as_deref()
             .unwrap_or(&self.branch)
+    }
+
+    /// Whether the patches of the series are known: git could tell where it starts, b4 said
+    /// so, or there are some.
+    pub fn patches_known(&self) -> bool {
+        !self.patches.is_empty() || self.base_commit.is_some()
     }
 
     /// The versions sent, oldest first: those the tags under `sent/` were made for, and

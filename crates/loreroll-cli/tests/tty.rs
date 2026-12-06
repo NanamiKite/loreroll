@@ -483,15 +483,25 @@ fn the_workbench_shows_the_review_of_what_a_series_sent_and_keeps_what_is_ticked
     );
 }
 
-#[test]
-fn the_trailers_are_asked_of_b4_in_the_workbench_and_added_once_said_so() {
-    if !repository::has(&["b4", "--version"])
-        || !repository::has(&["git", "filter-repo", "--version"])
+/// The trailer the review of v1 collected.
+const REVIEWED: &str = "Reviewed-by: Rev <rev@example.org>";
+
+/// Whether b4 and git-filter-repo run here.
+fn b4_is_here() -> bool {
+    if repository::has(&["b4", "--version"])
+        && repository::has(&["git", "filter-repo", "--version"])
     {
-        eprintln!("b4 or git-filter-repo is not installed here: nothing to ask of it");
-        return;
+        return true;
     }
-    const REVIEWED: &str = "Reviewed-by: Rev <rev@example.org>";
+    eprintln!("b4 or git-filter-repo is not installed here: nothing to ask of it");
+    false
+}
+
+/// The workbench on a series whose review collected a trailer, with the box of trailers up:
+/// b4 said what it would add. `TMPDIR` is a directory of the test's, where the mailbox b4
+/// reads is written: that is the second of the three.
+#[allow(clippy::expect_used)]
+fn offered() -> (TempDir, TempDir, Session) {
     let archive = Archive::start(Answer::Thread {
         body: gzipped(&mbox::thread(&format!("Needs a comment.\n\n{REVIEWED}"))),
         etag: "\"v1\"",
@@ -499,8 +509,10 @@ fn the_trailers_are_asked_of_b4_in_the_workbench_and_added_once_said_so() {
     let repo = repository::repo(repository::COVER_SENT, true);
     repository::checkout(repo.path(), "b4/probe");
     let home = tempfile::tempdir().expect("a home");
+    let scratch = tempfile::tempdir().expect("a directory for what is written out");
     let home = home.path().to_str().expect("text");
-    let surroundings = surroundings(&archive.base_url, home);
+    let mut surroundings = surroundings(&archive.base_url, home);
+    surroundings.push(("TMPDIR", scratch.path().display().to_string()));
     let surroundings = surroundings
         .iter()
         .map(|(name, value)| (*name, value.as_str()))
@@ -517,7 +529,8 @@ fn the_trailers_are_asked_of_b4_in_the_workbench_and_added_once_said_so() {
     let shown = [
         "+ Reviewed-by: Rev <rev@example.org>",
         "y adds them to the patches, running in ",
-        "b4 -n --offline-mode --no-stdin trailers -u --use-local-mbox /tmp/",
+        "trailers -u --use-local-mbox ",
+        "p1@example.org",
     ];
     assert!(
         session.shows_all(&shown),
@@ -528,6 +541,26 @@ fn the_trailers_are_asked_of_b4_in_the_workbench_and_added_once_said_so() {
         !repository::said_of(repo.path(), "b4/probe").contains(REVIEWED),
         "nothing is added before it is said so"
     );
+    (repo, scratch, session)
+}
+
+/// Whether nothing is left in the directory the mailbox for b4 was written to.
+#[allow(clippy::expect_used)]
+fn nothing_left(scratch: &TempDir) -> bool {
+    scratch
+        .path()
+        .read_dir()
+        .expect("the directory")
+        .next()
+        .is_none()
+}
+
+#[test]
+fn the_trailers_are_asked_of_b4_in_the_workbench_and_added_once_said_so() {
+    if !b4_is_here() {
+        return;
+    }
+    let (repo, scratch, mut session) = offered();
 
     // Said so, b4 adds them, and the box says what it did.
     session.press(b"y");
@@ -546,4 +579,115 @@ fn the_trailers_are_asked_of_b4_in_the_workbench_and_added_once_said_so() {
         repository::said_of(repo.path(), "b4/probe").contains(REVIEWED),
         "the patch says who reviewed it"
     );
+    assert!(
+        nothing_left(&scratch),
+        "the mailbox b4 read goes with the workbench"
+    );
+}
+
+#[test]
+fn quitting_while_b4_adds_the_trailers_waits_for_it() {
+    if !b4_is_here() {
+        return;
+    }
+    let (repo, scratch, mut session) = offered();
+
+    session.press(b"y");
+    session.press(b"q");
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+
+    assert_eq!(ended.code, 0, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+    assert!(
+        repository::said_of(repo.path(), "b4/probe").contains(REVIEWED),
+        "b4 was not cut short"
+    );
+    assert!(nothing_left(&scratch));
+}
+
+#[test]
+fn a_b4_that_added_nothing_is_heard_of_once_the_workbench_ends() {
+    if !b4_is_here() {
+        return;
+    }
+    let (repo, scratch, mut session) = offered();
+    // b4 works only on a work tree without uncommitted changes: by the time it is let to
+    // add the trailers, this one has some.
+    std::fs::write(repo.path().join("a.c"), "int a;\n").expect("a change not committed");
+    session.press(b"y");
+    session.press(b"q");
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+
+    assert_eq!(ended.code, 1, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+    assert!(
+        ended.shown.contains("without uncommitted changes"),
+        "why b4 added nothing is said after the workbench ended:\n{}",
+        ended.shown
+    );
+    assert!(!repository::said_of(repo.path(), "b4/probe").contains(REVIEWED));
+    assert!(nothing_left(&scratch));
+}
+
+#[test]
+fn a_signal_with_the_box_of_trailers_up_takes_the_mailbox_with_it() {
+    if !b4_is_here() {
+        return;
+    }
+    let (repo, scratch, session) = offered();
+    let pid = session
+        .child
+        .process_id()
+        .expect("the interface has a process");
+    let sent = Command::new("sh")
+        .args(["-c", &format!("kill -TERM {pid}")])
+        .status();
+    assert!(sent.expect("the signal is sent").success());
+
+    let ended = session.end(LEAVES_THE_SCREEN);
+
+    assert_eq!(ended.code, 143, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+    assert!(
+        !repository::said_of(repo.path(), "b4/probe").contains(REVIEWED),
+        "nothing was said so"
+    );
+    assert!(
+        nothing_left(&scratch),
+        "the mailbox b4 read goes with the workbench"
+    );
+}
+
+#[test]
+fn a_state_file_that_cannot_be_opened_is_said_before_the_terminal_is_taken() {
+    let repo = repository::repo(repository::COVER_UNSENT, false);
+    let home = tempfile::tempdir().expect("a home");
+    let broken = tempfile::tempdir().expect("a state directory");
+    let state = broken.path().join("loreroll");
+    std::fs::create_dir_all(&state).expect("the directory is made");
+    std::fs::write(state.join("loreroll.db"), b"not a state file").expect("the file is written");
+    let home = home.path().to_str().expect("text");
+    let mut surroundings = surroundings("http://127.0.0.1:9", home);
+    surroundings.push(("XDG_STATE_HOME", broken.path().display().to_string()));
+    let surroundings = surroundings
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect::<Vec<_>>();
+    let session = Session::in_dir(repo.path(), &surroundings);
+
+    assert!(
+        session.shows("loreroll.db"),
+        "the refusal is on the terminal:\n{}",
+        screen(&session)
+    );
+    let ended = session.end("");
+
+    assert_eq!(ended.code, 1, "{}", ended.shown);
+    assert!(
+        !ended.shown.contains(ENTERS_THE_SCREEN),
+        "the terminal was never taken"
+    );
+    assert!(ended.terminal_is_as_it_was);
 }

@@ -462,3 +462,77 @@ fn a_patch_that_moved_with_a_rebase_is_still_the_same_patch() {
     assert_eq!(before.patch_id, after.patch_id);
     assert!(before.patch_id.is_some());
 }
+
+#[test]
+fn a_work_tree_whose_directory_was_removed_hides_no_series() {
+    let repo = Repo::new();
+    repo.base();
+    repo.series_on("b4/a", COVER, &["a: one"]);
+    repo.series_on(
+        "b4/b",
+        &cover("20261207-probe-000000000002", 1),
+        &["b: one"],
+    );
+    let gone = repo.path().join("gone");
+    let gone = gone.to_str().expect("a path");
+    repo.git(&["worktree", "add", "-q", gone, "b4/b"]);
+    // Taken away without `git worktree remove`: git goes on listing the work tree, as one
+    // to prune.
+    std::fs::remove_dir_all(gone).expect("the directory is removed");
+
+    let found = find(&repo.opened()).expect("the branches are read");
+
+    let mut branches = named(&found);
+    branches.sort_unstable();
+    assert_eq!(branches, ["b4/a", "b4/b"]);
+    let b = series(&found, "b4/b");
+    assert_eq!((b.worktree.as_ref(), b.dirty), (None, false));
+    assert_eq!(subjects(b), ["b: one"]);
+}
+
+#[test]
+fn b4_is_asked_in_the_work_tree_of_the_series_not_in_the_one_loreroll_started_in() {
+    if !has_b4() {
+        eprintln!("b4 is not installed here: nothing to ask");
+        return;
+    }
+    let repo = Repo::new();
+    repo.base();
+    repo.git(&["checkout", "-q", "-b", "b4/tip"]);
+    repo.write("a.c", "a\nint ret;\n");
+    repo.commit("tip: add a variable");
+    let tracked = COVER.replace(
+        "\"prefixes\": []",
+        "\"base-branch\": \"main\",\n    \"prefixes\": []",
+    );
+    repo.commit(&tracked);
+    repo.git(&[
+        "config",
+        "branch.b4/tip.b4-prep-cover-strategy",
+        "tip-commit",
+    ]);
+    repo.git(&["checkout", "-q", "main"]);
+    let elsewhere = repo.path().join("elsewhere");
+    let elsewhere = elsewhere.to_str().expect("a path");
+    repo.git(&["worktree", "add", "-q", elsewhere, "b4/tip"]);
+    // The work tree loreroll is started in has changes not committed. The one of the series
+    // has none, and that is the one b4 looks at.
+    repo.write("a.c", "a\nbeing edited\n");
+
+    let git = repo.opened();
+    let mut found = find(&git).expect("the branches are read");
+    let tip = found
+        .series
+        .iter_mut()
+        .find(|series| series.branch == "b4/tip")
+        .expect("the branch is found by its letter");
+    let elsewhere = std::fs::canonicalize(elsewhere).expect("the path of the work tree");
+    assert_eq!(tip.worktree.as_deref(), Some(elsewhere.as_path()));
+    assert!(!tip.dirty);
+    assert!(!tip.patches_known());
+
+    ask(&git, tip).expect("b4 says what the branch holds");
+
+    assert_eq!(subjects(tip), ["tip: add a variable"]);
+    assert!(tip.patches_known());
+}

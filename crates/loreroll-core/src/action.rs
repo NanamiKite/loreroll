@@ -6,11 +6,15 @@ use std::time::Duration;
 
 use crate::Error;
 use crate::git::{Said, said};
-use crate::model::ActionStep;
+use crate::model::{ActionStep, Risk};
 
-/// How long one step may take. b4 is Python, and it formats every patch of the series before
-/// it answers.
-const PATIENCE: Duration = Duration::from_secs(120);
+/// How long a step that only reads may take. b4 is Python, and it formats every patch of the
+/// series before it answers.
+const READING: Duration = Duration::from_secs(120);
+/// How long a step that changes something may take. b4 has git-filter-repo rewrite the
+/// history of the whole repository for the trailers, which on a large one takes minutes, and
+/// must not be ended halfway.
+const CHANGING: Duration = Duration::from_secs(30 * 60);
 
 /// Runs the step as it is written — the program and the arguments it names, in its directory,
 /// with nothing to read but what it says — and comes back with all it said and how it ended.
@@ -31,7 +35,10 @@ pub fn execute(step: &ActionStep, env: &BTreeMap<OsString, OsString>) -> Result<
         step.stdin.as_deref().map(str::as_bytes),
         &step.cwd,
         env,
-        PATIENCE,
+        match step.risk {
+            Risk::ReadOnly => READING,
+            _ => CHANGING,
+        },
     )
 }
 

@@ -308,3 +308,32 @@ fn a_version_the_cover_letter_does_not_remember_has_no_thread() -> Result<(), Er
     assert_eq!(series.subject(), "probe: a series");
     Ok(())
 }
+
+#[test]
+fn a_series_whose_patches_are_not_known_gets_no_review_placed() -> Result<(), Error> {
+    let base = archive();
+    let repo = Repo::new();
+    repo.write("a.c", BEFORE);
+    repo.git(&["add", "."]);
+    repo.commit("base: start");
+    repo.git(&["checkout", "-q", "-b", "b4/probe"]);
+    repo.write("a.c", AFTER);
+    repo.commit("probe: check the return value");
+    // b4 keeps the letter as the last commit of the series: where the series starts is for
+    // b4 to say, and b4 was not asked.
+    repo.commit(&cover_sent());
+    repo.git(&[
+        "config",
+        "branch.b4/probe.b4-prep-cover-strategy",
+        "tip-commit",
+    ]);
+    repo.git(&["checkout", "-q", "main"]);
+
+    let refused = review(&repo, &base, None, 1).expect_err("nothing can be placed");
+
+    assert_eq!(
+        refused.to_string(),
+        "b4/probe: its patches are not known: b4 does not say where the series starts"
+    );
+    Ok(())
+}

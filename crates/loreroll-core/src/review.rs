@@ -83,6 +83,20 @@ pub fn review(
     sources: &Sources<'_>,
     report: &mut dyn FnMut(Stage),
 ) -> Result<Review, Error> {
+    // Nothing is placed on a series whose patches are not known: where it starts is for b4
+    // to say, and against nothing every patch and every comment would be sent away as gone.
+    if !series.patches_known() {
+        let message = match series.unsaid.as_deref() {
+            Some(why) => format!("its patches are not known, b4 saying nothing of it: {why}"),
+            None => {
+                String::from("its patches are not known: b4 does not say where the series starts")
+            }
+        };
+        return Err(Error::Branch {
+            branch: series.branch.clone(),
+            message,
+        });
+    }
     let local = patches(sources.git, &series.patches)?;
     let (thread, info) = load(
         sources.client,

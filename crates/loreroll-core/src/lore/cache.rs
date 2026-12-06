@@ -1,15 +1,14 @@
 //! The local copy of threads, in one directory: the mail of each as the archive sent it, and
 //! the parse made of that. [`Store`](crate::store::Store) says what is kept where.
 
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
-
-use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::MAX_THREAD_BYTES;
 use crate::anchor::anchor_thread;
 use crate::lore::load::decoded;
 use crate::lore::{COOLDOWN, Condition, Stage};
@@ -17,6 +16,7 @@ use crate::mail::parse_mbox;
 use crate::model::{AnchoredThread, LoreLocator, MsgId, ThreadOrigin};
 use crate::series::Thread;
 use crate::store::{Meta, Parsed, Store, now};
+use crate::{Error, MAX_THREAD_BYTES};
 
 /// How long a file in the cache goes on being a download that is still coming in. A request
 /// is over long before this, and a file is written to all the while it is being filled.
@@ -26,22 +26,29 @@ const DOWNLOAD_ALIVE: Duration = Duration::from_secs(10 * 60);
 /// archive, so a missing or damaged file only makes a thread a cache miss.
 pub struct Cache {
     root: PathBuf,
-    store: Store,
+    store: Arc<Store>,
 }
 
 impl Cache {
     pub fn new(root: impl Into<PathBuf>, store: Store) -> Self {
         Self {
             root: root.into(),
-            store,
+            store: Arc::new(store),
         }
     }
 
-    /// The user's cache directory and state file, on platforms that have them.
-    pub fn user() -> Option<Self> {
-        let store = Store::user().ok()?;
-        let root = dirs::cache_dir()?.join("loreroll");
-        Some(Self::new(root, store))
+    /// The user's cache directory and state file. `Err` when the state file cannot be opened,
+    /// or the platform has no cache directory: without the first no thread is found in the
+    /// cache again, no tick is kept and no pause is remembered, and that must be heard.
+    pub fn user() -> Result<Self, Error> {
+        let store = Store::user()?;
+        let root = dirs::cache_dir()
+            .ok_or_else(|| Error::State {
+                path: String::from("the user's cache directory"),
+                message: String::from("this platform has none"),
+            })?
+            .join("loreroll");
+        Ok(Self::new(root, store))
     }
 
     pub fn root(&self) -> &Path {
@@ -50,6 +57,12 @@ impl Cache {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// The state file, for another thread of the program to hold: it is the same file, taken
+    /// in turn.
+    pub fn shared(&self) -> Arc<Store> {
+        Arc::clone(&self.store)
     }
 
     pub(super) fn file(&self, kind: &str, key: &str, extension: &str) -> PathBuf {
@@ -183,6 +196,7 @@ impl Cache {
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(dir)?;
+        forget_abandoned(dir);
         let mut temp = NamedTempFile::new_in(dir)?;
         temp.write_all(bytes)?;
         temp.persist(path)?;
@@ -240,8 +254,10 @@ fn qualified(locator: &LoreLocator, msgid: &MsgId) -> String {
     )
 }
 
-/// Deletes the files of downloads that were cut off, as when a session ends mid-download:
-/// one that nothing was written to for [`DOWNLOAD_ALIVE`] belongs to no download.
+/// Deletes what a session that was cut off left in `dir`: the file of a download that never
+/// finished, or the temporary file of one that was never put in place of what it was to
+/// replace. One that nothing was written to for [`DOWNLOAD_ALIVE`] belongs to no work going
+/// on.
 fn forget_abandoned(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -286,4 +302,65 @@ fn read_all(reader: impl Read, mut bytes: Vec<u8>) -> Option<Vec<u8>> {
         .read_to_end(&mut bytes)
         .ok()?;
     (bytes.len() as u64 <= MAX_THREAD_BYTES).then_some(bytes)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::fs;
+    use std::time::SystemTime;
+
+    use super::*;
+
+    /// A file a session left behind, last written to `older` ago.
+    fn left(dir: &Path, name: &str, older: Duration) -> PathBuf {
+        let path = dir.join(name);
+        fs::File::create(&path)
+            .expect("a file is made")
+            .set_modified(SystemTime::now() - older)
+            .expect("its time is set");
+        path
+    }
+
+    #[test]
+    fn what_a_cut_off_session_left_is_deleted_by_the_next_one_in_every_directory() {
+        let kept = tempfile::tempdir().expect("a directory");
+        let state = kept.path().join("state");
+        let cache = Cache::new(
+            kept.path().join("cache"),
+            Store::open(&state).expect("the state file opens"),
+        );
+        let (mail, parsed) = (cache.root.join("mbox"), cache.root.join("parsed"));
+        for dir in [&mail, &parsed] {
+            fs::create_dir_all(dir).expect("the directory is made");
+        }
+        let gone = DOWNLOAD_ALIVE + Duration::from_secs(60);
+        let stale = [
+            left(&mail, ".tmpstale", gone),
+            left(&parsed, ".tmpstale", gone),
+        ];
+        let fresh = [
+            left(&mail, ".tmpfresh", Duration::ZERO),
+            left(&parsed, ".tmpfresh", Duration::ZERO),
+        ];
+        // A file of the cache is old, and is no temporary file.
+        let thread = left(
+            &parsed,
+            "0a1b2c3d4e5f60718293a4b5c6d7e8f9.bin",
+            8 * Duration::from_secs(24 * 60 * 60),
+        );
+
+        drop(cache.stage().expect("a download is staged"));
+        cache
+            .write(&parsed.join("new.bin"), b"parsed")
+            .expect("a file is written");
+
+        for path in stale {
+            assert!(!path.exists(), "{} is deleted", path.display());
+        }
+        for path in fresh {
+            assert!(path.exists(), "{} is still being written", path.display());
+        }
+        assert!(thread.exists(), "{} is kept", thread.display());
+    }
 }

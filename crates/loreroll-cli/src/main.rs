@@ -92,14 +92,32 @@ fn open_thread(open: Open) -> ExitCode {
         return ExitCode::from(2);
     }
     let asks = asks_again(open.refresh);
+    // Only a thread from the archive is cached. One read from a file or from standard input
+    // needs no state file, and is not kept from being read by one that cannot be opened.
+    let cache = match open.source {
+        ThreadOrigin::Lore(_) => match cache_for(&open.cache_dir) {
+            Ok(cache) => Some(cache),
+            Err(error) => {
+                return if open.json {
+                    refused(&error.into())
+                } else {
+                    complain(&error.into())
+                };
+            }
+        },
+        _ => None,
+    };
     if !open.json && io::stdout().is_terminal() {
-        let cache = Arc::new(cache_for(&open.cache_dir));
-        return match tui::run(Arc::new(LoreClient::new()), open.source, cache, asks) {
+        return match tui::run(
+            Arc::new(LoreClient::new()),
+            open.source,
+            Arc::new(cache),
+            asks,
+        ) {
             Ok(outcome) => ended(outcome),
             Err(failure) => complain(&failure),
         };
     }
-    let cache = cache_for(&open.cache_dir);
     let client = LoreClient::new();
     match load(&client, &open.source, cache.as_ref(), asks, &mut |_| {}) {
         Ok((thread, info)) => shown(&open, &thread, &info),
@@ -119,7 +137,11 @@ fn open_bench(bench: Bench) -> ExitCode {
             cache_dir: bench.cache_dir,
         });
     }
-    let cache = Arc::new(cache_for(&bench.cache_dir));
+    // Before the terminal is taken: the refusal is said on it as any other is.
+    let cache = match cache_for(&bench.cache_dir) {
+        Ok(cache) => cache,
+        Err(error) => return complain(&error.into()),
+    };
     let opened = std::env::current_dir()
         .map_err(Failure::from)
         .and_then(|dir| {
@@ -128,7 +150,6 @@ fn open_bench(bench: Bench) -> ExitCode {
                 dir,
                 bench.branch,
                 cache,
-                Store::user().ok(),
                 bench.refresh,
             )
         });
@@ -147,11 +168,13 @@ fn ended(outcome: tui::Outcome) -> ExitCode {
     }
 }
 
-/// Where copies of threads are kept: the directory given, or else the user's cache
-/// directory, with the user's state file as the index of it. `None` when none can be had.
-fn cache_for(dir: &Option<PathBuf>) -> Option<Cache> {
+/// Where copies of threads are kept and what the cache knows of them: the directory given, or
+/// else the user's cache directory, with the user's state file as the index of it either way.
+/// `Err` when that cannot be opened: nothing would be cached, no tick kept and no pause
+/// remembered, which is heard rather than passed over.
+fn cache_for(dir: &Option<PathBuf>) -> Result<Cache, Error> {
     match dir {
-        Some(dir) => Store::user().ok().map(|store| Cache::new(dir, store)),
+        Some(dir) => Ok(Cache::new(dir, Store::user()?)),
         None => Cache::user(),
     }
 }
@@ -212,6 +235,8 @@ struct Survey {
 }
 
 fn survey(asked: &Status) -> Result<Survey, Failure> {
+    // Before git and b4 are asked anything: a state file that cannot be opened is the end.
+    let cache = cache_for(&asked.cache_dir)?;
     let git = Git::at(&std::env::current_dir()?)?;
     let mut workspace = local::find(&git)?;
     for series in &mut workspace.series {
@@ -220,13 +245,11 @@ fn survey(asked: &Status) -> Result<Survey, Failure> {
         let _ = local::ask(&git, series);
     }
     let client = LoreClient::new();
-    let cache = cache_for(&asked.cache_dir);
-    let store = Store::user().ok();
     let sources = Sources {
         git: &git,
         client: &client,
-        cache: cache.as_ref(),
-        store: store.as_ref(),
+        cache: Some(&cache),
+        store: Some(cache.store()),
         revalidate: asks_again(asked.refresh),
     };
     let mut read = Vec::new();
@@ -291,6 +314,7 @@ struct AskedOf {
 /// Asks b4 about the trailers of the series `branch` names, or of the one committed to last:
 /// which it would add, or — with `apply` — has it add them.
 fn asked_of(asked: &Trailers) -> Result<AskedOf, Failure> {
+    let cache = cache_for(&asked.cache_dir)?;
     let git = Git::at(&std::env::current_dir()?)?;
     let workspace = local::find(&git)?;
     let series = the_series(&workspace, asked.branch.as_deref())?;
@@ -302,9 +326,6 @@ fn asked_of(asked: &Trailers) -> Result<AskedOf, Failure> {
         ))
     })?;
     let where_at = series.thread_of(version)?;
-    let cache = cache_for(&asked.cache_dir).ok_or(Error::Uncached {
-        msgid: where_at.msgid.clone(),
-    })?;
     // The thread is brought in as the review brings it, so that b4 reads what loreroll
     // holds of it.
     load(
@@ -380,7 +401,9 @@ fn complain(failure: &Failure) -> ExitCode {
 
 fn print(text: &str) -> ExitCode {
     let mut out = io::stdout().lock();
-    let shown = writeln!(out, "{text}").and_then(|()| out.flush());
+    // Mail is written by other people: what comes of it is not given to the terminal as
+    // commands. A JSON document has none to give: its own are written as text already.
+    let shown = writeln!(out, "{}", printable(text)).and_then(|()| out.flush());
     if shown.is_ok() {
         ExitCode::SUCCESS
     } else {

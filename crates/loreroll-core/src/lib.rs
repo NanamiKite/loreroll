@@ -78,7 +78,7 @@ pub enum Error {
     },
     #[error("{input:?} is neither a URL into a public-inbox instance nor a Message-ID")]
     InvalidLocator { input: String },
-    #[error("state file {path}: {message}")]
+    #[error("{path}: {message}")]
     State { path: String, message: String },
     #[error("fetching {url}: {message}")]
     Fetch { url: String, message: String },

@@ -152,7 +152,7 @@ fn b4_and_git_agree_on_what_the_branch_holds() {
     repo.git(&["checkout", "-q", "main"]);
     let git = repo.opened();
 
-    let said = show_info(&git, "b4/probe").expect("b4 says what the branch holds");
+    let said = show_info(&git, "b4/probe", git.root()).expect("b4 says what the branch holds");
     let read = git
         .cover_of("b4/probe")
         .expect("asked")
@@ -173,12 +173,18 @@ fn b4_and_git_agree_on_what_the_branch_holds() {
     );
     assert!(said.needs_editing, "the cover letter still says EDITME");
     assert_eq!(said.cover_strategy.as_deref(), Some("commit"));
-    assert!(matches!(show_info(&git, "main"), Err(Refusal::NotManaged)));
+    assert!(matches!(
+        show_info(&git, "main", git.root()),
+        Err(Refusal::NotManaged)
+    ));
 
-    // b4 reads a branch only from a work tree without uncommitted changes, which is what a
+    // b4 works on a branch only in a work tree without uncommitted changes, which is what a
     // person editing patches has. Git still tells.
     repo.write("a.c", "a\nuncommitted\n");
-    assert!(matches!(show_info(&git, "b4/probe"), Err(Refusal::Dirty)));
+    assert!(matches!(
+        show_info(&git, "b4/probe", git.root()),
+        Err(Refusal::Dirty)
+    ));
     assert_eq!(
         git.cover_of("b4/probe")
             .expect("asked")

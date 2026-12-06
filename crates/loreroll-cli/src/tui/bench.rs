@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(test)]
 use loreroll_core::local::LocalPatch;
@@ -54,14 +55,14 @@ pub struct Bench {
     shown: BTreeMap<String, u32>,
     /// What the review of each version came to, by branch and version.
     pages: BTreeMap<(String, u32), Result<Review, String>>,
-    /// Where the ticks are kept; `None` when the state file cannot be opened.
-    store: Option<Store>,
+    /// Where the ticks are kept; `None` when the page is shown without a state file.
+    store: Option<Arc<Store>>,
 }
 
 impl Bench {
     /// The workbench of the repository around `dir`, before anything was read. `wanted` is
     /// the branch asked for on the command line.
-    pub fn new(dir: PathBuf, wanted: Option<String>, store: Option<Store>) -> Self {
+    pub fn new(dir: PathBuf, wanted: Option<String>, store: Option<Arc<Store>>) -> Self {
         Self {
             root: dir,
             series: Vec::new(),
@@ -342,7 +343,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// The workbench on a repository whose series are `series`.
-    fn holding(series: Vec<Series>, store: Option<Store>) -> Bench {
+    fn holding(series: Vec<Series>, store: Option<Arc<Store>>) -> Bench {
         let mut bench = Bench::new(PathBuf::from("/nowhere"), None, store);
         let _ = bench.adopt(workspace(series, "/repo"));
         bench
@@ -491,7 +492,7 @@ mod tests {
         let state = tempfile::tempdir().expect("a place for the state");
         let store = Store::open(state.path()).expect("the state file opens");
         let (msgid, read) = with_comment("b4/probe", 1);
-        let mut bench = holding(vec![series("b4/probe", &[1])], Some(store));
+        let mut bench = holding(vec![series("b4/probe", &[1])], Some(Arc::new(store)));
         bench.read(read);
         let key = bench
             .current()

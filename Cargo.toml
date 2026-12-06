@@ -5,6 +5,7 @@ members = ["crates/loreroll-core", "crates/loreroll-cli"]
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
+rust-version = "1.98"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

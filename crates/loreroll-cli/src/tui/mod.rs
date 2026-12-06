@@ -9,8 +9,8 @@ use std::cell::Cell;
 use std::io;
 use std::panic;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -21,7 +21,6 @@ use loreroll_core::local::{self, Series};
 use loreroll_core::lore::{Cache, LoadInfo, LoreClient, Revalidate, Stage, load};
 use loreroll_core::model::{ActionPlan, AnchorTarget, AnchoredThread, LoreLocator, ThreadOrigin};
 use loreroll_core::review::{self, Mailbox, Sources};
-use loreroll_core::store::Store;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::execute;
@@ -109,18 +108,17 @@ pub fn run(
 }
 
 /// Shows the workbench until the reader closes the interface: the series of the repository
-/// around `dir`, the one on `branch` when it is named. The terminal is given back as [`run`]
-/// does.
+/// around `dir`, the one on `branch` when it is named. Threads are kept in `cache`, over the
+/// state file the ticks are kept in too. The terminal is given back as [`run`] does.
 pub fn workbench(
     client: Arc<LoreClient>,
     dir: PathBuf,
     branch: Option<String>,
-    cache: Arc<Option<Cache>>,
-    store: Option<Store>,
+    cache: Cache,
     refresh: bool,
 ) -> Result<Outcome, Failure> {
-    showing(client, cache, |client, cache| {
-        let bench = Bench::new(dir, branch, store);
+    let bench = Bench::new(dir, branch, Some(cache.shared()));
+    showing(client, Arc::new(Some(cache)), move |client, cache| {
         session(
             Mode::Bench(Box::new(bench)),
             asks_again(refresh),
@@ -194,33 +192,82 @@ fn session(
     });
     // One worker, one job at a time: neither b4 nor the archive is asked of at once.
     let (jobs, work) = mpsc::channel::<Job>();
-    thread::spawn(move || {
-        // The thread written out for b4 by the last offer of trailers: what adds them reads
-        // the one the offer was made from.
-        let mut written = None;
-        for job in work {
-            job.run(&tx, &client, cache.as_ref().as_ref(), &mut written);
-        }
-    });
+    let posted = Arc::new(Mutex::new(Posted::default()));
+    let worker = {
+        let posted = Arc::clone(&posted);
+        thread::spawn(move || {
+            for job in work {
+                job.run(&tx, &client, cache.as_ref().as_ref(), &posted);
+            }
+        })
+    };
     let mut app = App::start(mode, asks, jobs);
+    let outcome = shown(&mut terminal, &rx, &mut app);
+    // b4 let to rewrite the commits is waited for: ended halfway it would leave the branch
+    // between two states, and what it came to would be lost with the session.
+    let unadded = if app.rewriting() {
+        drop(app);
+        let _ = worker.join();
+        unadded(&rx)
+    } else {
+        None
+    };
+    // The mailbox b4 read goes with the session, and one still being written is taken away
+    // when it comes back.
+    let mut held = posted.lock().unwrap_or_else(PoisonError::into_inner);
+    held.closed = true;
+    held.mailbox = None;
+    match (outcome, unadded) {
+        (Ok(_), Some(why)) => Err(Failure::Said(why)),
+        (outcome, _) => outcome,
+    }
+}
+
+/// Draws the page and answers the keys until the session ends.
+fn shown(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    rx: &Receiver<Message>,
+    app: &mut App,
+) -> Result<Outcome, Failure> {
     loop {
         let waiting = app.is_waiting();
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        terminal.draw(|frame| draw(frame, app))?;
         if event::poll(if waiting { POLL } else { IDLE_POLL })? {
             let event = event::read()?;
             // What is not a key, a resize or a mouse movement, changes nothing here, and
             // the worker's news is still looked for after it.
             if let Event::Key(key) = event
                 && key.kind != KeyEventKind::Release
-                && on_key(&mut app, key) == Action::Quit
+                && on_key(app, key) == Action::Quit
             {
                 return Ok(Outcome::Quit);
             }
         }
-        if let Some(outcome) = inbox(&rx, &mut app)? {
+        if let Some(outcome) = inbox(rx, app)? {
             return Ok(outcome);
         }
     }
+}
+
+/// What the worker and the thread that ends the session share about the trailers: the mailbox
+/// written out for b4 stays here from the offer to what adds them.
+#[derive(Default)]
+struct Posted {
+    /// The mailbox of the last offer, until it is added from or the session ends.
+    mailbox: Option<Mailbox>,
+    /// The session ended: a mailbox that comes back after that goes with it.
+    closed: bool,
+}
+
+/// Why b4 added nothing, as the worker last said of it: `None` when it added them.
+fn unadded(rx: &Receiver<Message>) -> Option<String> {
+    let mut why = None;
+    while let Ok(Message::Trailers(asked)) = rx.try_recv() {
+        if let Err(refused) = asked.result {
+            why = Some(refused);
+        }
+    }
+    why
 }
 
 /// Stands for the terminal state a session enters, and leaves it when dropped.
@@ -306,13 +353,14 @@ impl Job {
     }
 
     /// Does it on the worker's thread. Whatever comes of it, a panic included, is one message:
-    /// the interface must not be left waiting for news that never comes.
+    /// the interface must not be left waiting for news that never comes. The mailbox written
+    /// out for b4 is left in `posted` for the thread that ends the session.
     fn run(
         self,
         tx: &Sender<Message>,
         client: &LoreClient,
         cache: Option<&Cache>,
-        written: &mut Option<Mailbox>,
+        posted: &Mutex<Posted>,
     ) {
         let said = tx.clone();
         let mut report = move |stage| {
@@ -363,7 +411,7 @@ impl Job {
                 version,
                 result: caught("the trailers", || {
                     Git::at(&dir)
-                        .and_then(|git| trailers(&git, &series, &where_at, cache, written, apply))
+                        .and_then(|git| trailers(&git, &series, &where_at, cache, posted, apply))
                 })
                 .map_err(|error| error.to_string()),
             })),
@@ -437,7 +485,6 @@ fn read(
     revalidate: Revalidate,
     report: &mut dyn FnMut(Stage),
 ) -> Result<review::Review, Error> {
-    let store = Store::user().ok();
     let where_at = series.thread_of(version)?;
     review::review(
         series,
@@ -447,7 +494,7 @@ fn read(
             git,
             client,
             cache,
-            store: store.as_ref(),
+            store: cache.map(Cache::store),
             revalidate,
         },
         report,
@@ -455,32 +502,40 @@ fn read(
 }
 
 /// Asks `b4` about the trailers the review of the thread at `where_at` collected, and has it
-/// add them when `apply` is set. b4 reads the thread from a mailbox written out of the cache;
-/// what adds the trailers reads the one the offer was made from.
+/// add them when `apply` is set. b4 reads the thread from a mailbox written out of the cache,
+/// left in `posted` for what adds them: that reads the one the offer was made from.
 fn trailers(
     git: &Git,
     series: &Series,
     where_at: &LoreLocator,
     cache: Option<&Cache>,
-    written: &mut Option<Mailbox>,
+    posted: &Mutex<Posted>,
     apply: bool,
 ) -> Result<Collected, Error> {
-    match (
-        apply,
-        written.as_ref().filter(|mailbox| mailbox.holds(where_at)),
-    ) {
+    if apply {
         // What was listed is what is added: the mailbox the offer was made from.
-        (true, Some(mailbox)) => review::trailers(series, mailbox, git, true),
-        (apply, _) => {
-            let cache = cache.ok_or(Error::Uncached {
+        let mut held = posted.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(mailbox) = held
+            .mailbox
+            .take()
+            .filter(|mailbox| mailbox.holds(where_at))
+        else {
+            return Err(Error::Uncached {
                 msgid: where_at.msgid.clone(),
-            })?;
-            let mailbox = review::mailbox(cache, where_at)?;
-            let collected = review::trailers(series, &mailbox, git, apply)?;
-            *written = Some(mailbox);
-            Ok(collected)
-        }
+            });
+        };
+        return review::trailers(series, &mailbox, git, true);
     }
+    let cache = cache.ok_or(Error::Uncached {
+        msgid: where_at.msgid.clone(),
+    })?;
+    let mailbox = review::mailbox(cache, where_at)?;
+    let collected = review::trailers(series, &mailbox, git, false)?;
+    let mut held = posted.lock().unwrap_or_else(PoisonError::into_inner);
+    if !held.closed {
+        held.mailbox = Some(mailbox);
+    }
+    Ok(collected)
 }
 
 /// How far the worker is through a job, as the page says of it. Empty when it is nothing
@@ -600,6 +655,9 @@ struct App {
     help: bool,
     /// The box over the page that says what b4 found of the trailers of a series.
     offer: Option<Offer>,
+    /// b4 is rewriting the commits of the series: what it comes to is not lost with the
+    /// session.
+    rewriting: bool,
 }
 
 impl App {
@@ -638,6 +696,7 @@ impl App {
             first: true,
             help: false,
             offer: None,
+            rewriting: false,
         };
         app.give(first);
         app
@@ -678,6 +737,11 @@ impl App {
         self.out.last().map(|what| format!("{what}…"))
     }
 
+    /// Whether b4 is rewriting the commits of the series.
+    fn rewriting(&self) -> bool {
+        self.rewriting
+    }
+
     /// Gives the job to the worker, and the status line something to say of it.
     fn give(&mut self, job: Job) {
         self.out.push(job.what());
@@ -687,6 +751,7 @@ impl App {
     /// Takes the job the worker reported on as done.
     fn done(&mut self) {
         self.out.pop();
+        self.rewriting = false;
         if self.out.is_empty() {
             // Until the reader asks again, a thread the cache holds is asked about only
             // once its copy is stale.
@@ -1011,6 +1076,7 @@ impl App {
             apply: true,
         };
         self.give(job);
+        self.rewriting = true;
     }
 
     /// Scrolls what the box over the page says.
@@ -1313,6 +1379,7 @@ mod tests {
     use crate::tui::bench::{review, series};
     use crate::tui::view::Row;
     use loreroll_core::model::{ActionPlan, ActionStep, LoreLocator, MsgId, Risk};
+    use loreroll_core::store::Store;
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
@@ -1355,7 +1422,7 @@ mod tests {
 
     /// The interface of the workbench once the repository's `series` were read, each with
     /// the review of what it sent last.
-    fn workbench(series: Vec<Series>, store: Option<Store>) -> (App, Receiver<Job>) {
+    fn workbench(series: Vec<Series>, store: Option<Arc<Store>>) -> (App, Receiver<Job>) {
         let (mut app, given) = started(Mode::Bench(Box::new(Bench::new(
             PathBuf::from("/repo"),
             None,
@@ -1734,7 +1801,7 @@ mod tests {
     fn a_tick_through_the_workbench_is_kept_and_shown() {
         let state = tempfile::tempdir().expect("a place for the state");
         let store = Store::open(state.path()).expect("the state file opens");
-        let (mut app, _) = workbench(vec![series("b4/probe", &[1])], Some(store));
+        let (mut app, _) = workbench(vec![series("b4/probe", &[1])], Some(Arc::new(store)));
         assert_eq!(on_key(&mut app, pressed(KeyCode::Char('n'))), Action::None);
         let comment = selected(&app).comment().expect("the mark is on a comment");
         let msgid = review("b4/probe", 1, None).thread.comments[comment]

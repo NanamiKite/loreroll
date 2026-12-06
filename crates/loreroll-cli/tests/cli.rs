@@ -718,3 +718,256 @@ fn trailers_need_a_series_that_sent_and_is_checked_out_somewhere() {
         "loreroll: no series b4 prep manages is on a branch named `b4/elsewhere`\n"
     );
 }
+
+/// `git` with these arguments in the repository at `dir`, with none of the person's own
+/// configuration.
+#[allow(clippy::expect_used)]
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {} was refused: {}",
+        args.join(" "),
+        text(&output.stderr)
+    );
+}
+
+/// A home of the run's own and a state directory over a state file that is no state file,
+/// both kept by the caller for as long as the run lasts, and the environment that names them
+/// with the archive on this machine.
+#[allow(clippy::expect_used)]
+fn with_broken_state(archive: &Archive) -> (TempDir, TempDir, Vec<(String, String)>) {
+    let home = tempfile::tempdir().expect("a home");
+    let broken = tempfile::tempdir().expect("a state directory");
+    std::fs::create_dir_all(broken.path().join("loreroll")).expect("the directory is made");
+    std::fs::write(
+        broken.path().join("loreroll").join("loreroll.db"),
+        b"not a state file",
+    )
+    .expect("the file is written");
+    let mut env = kept_away(home.path());
+    env.push((String::from("LORE_BASE_URL"), archive.base_url.clone()));
+    env.push((
+        String::from("XDG_STATE_HOME"),
+        broken.path().display().to_string(),
+    ));
+    (home, broken, env)
+}
+
+#[test]
+fn a_state_file_that_cannot_be_opened_is_heard_of_and_the_archive_is_left_alone() {
+    let archive = Archive::start(Answer::Thread {
+        body: gzipped(&mbox::thread("Needs a comment.")),
+        etag: "\"v1\"",
+    });
+    let repo = repo(COVER_SENT, true);
+    checkout(repo.path(), "b4/probe");
+    let (home, _broken, env) = with_broken_state(&archive);
+    let env = within(&env);
+
+    // One sentence on stderr, nothing on stdout.
+    for args in [
+        &["open", PATCH][..],
+        &["status"][..],
+        &["trailers", "b4/probe"][..],
+    ] {
+        let output = run_from(repo.path(), args, &[], &env);
+        let said = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {said}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(
+            said.starts_with("loreroll: ") && said.contains("loreroll.db"),
+            "{args:?}: {said}"
+        );
+        assert!(!said.trim_end().contains('\n'), "one sentence: {said}");
+    }
+    // As JSON the document of one line says the state file is why.
+    let output = run_from(repo.path(), &["open", "--json", PATCH], &[], &env);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    let refused: serde_json::Value =
+        serde_json::from_str(&text(&output.stdout)).expect("stdout is one line of JSON");
+    assert_eq!(refused["kind"], "state");
+    assert!(
+        refused["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("loreroll.db")),
+        "{refused}"
+    );
+    // Without the state file no pause could be kept: the archive is not asked at all.
+    assert!(archive.asked().is_empty(), "{:?}", archive.asked());
+
+    // A thread read from a file needs no state file.
+    let dir = file("thread.mbox", &mbox::thread("Needs a comment."));
+    let path = dir.path().join("thread.mbox");
+    let path = path.to_str().expect("the path is text");
+    let opened = json(&run_from(
+        home.path(),
+        &["open", "--json", "--file", path],
+        &[],
+        &env,
+    ));
+    assert_eq!(opened["thread"]["comments"][0]["text"], "Needs a comment.");
+}
+
+#[test]
+fn what_is_printed_carries_no_terminal_commands() {
+    let archive = Archive::start(Answer::Thread {
+        body: gzipped(&mbox::thread("Needs a comment.")),
+        etag: "\"v1\"",
+    });
+    let repo = repo(COVER_SENT, true);
+    // The title of a patch is written by whoever made the patch.
+    checkout(repo.path(), "b4/probe");
+    git(
+        repo.path(),
+        &[
+            "commit",
+            "-q",
+            "--amend",
+            "-m",
+            "frobnicator: check the \u{1b}]0;owned\u{7} value",
+        ],
+    );
+    checkout(repo.path(), "main");
+    let home = tempfile::tempdir().expect("a home");
+    let mut kept = kept_away(home.path());
+    kept.push((String::from("LORE_BASE_URL"), archive.base_url.clone()));
+    let env = within(&kept);
+
+    let output = run_from(repo.path(), &["status"], &[], &env);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let printed = text(&output.stdout);
+    assert!(
+        printed.contains("frobnicator: check the \\u{1b}]0;owned\\u{7} value"),
+        "{printed:?}"
+    );
+    assert!(!output.stdout.contains(&0x1b), "{printed:?}");
+    // JSON writes such a character as text of its own.
+    let status = json(&run_from(repo.path(), &["status", "--json"], &[], &env));
+    assert!(
+        status["series"][0]["patches"][0]["subject"]
+            .as_str()
+            .is_some_and(|subject| subject.contains('\u{1b}')),
+        "{status}"
+    );
+}
+
+#[test]
+fn what_b4_says_of_the_trailers_is_printed_with_no_terminal_commands_in_it() {
+    if !has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    const OWNED: &str = "Reviewed-by: R\u{1b}]0;owned\u{7}v <rev@example.org>";
+    let archive = Archive::start(Answer::Thread {
+        body: gzipped(&mbox::thread(&format!("Needs a comment.\n\n{OWNED}"))),
+        etag: "\"v1\"",
+    });
+    let repo = repo(COVER_SENT, true);
+    checkout(repo.path(), "b4/probe");
+    let home = tempfile::tempdir().expect("a home");
+    let mut kept = kept_away(home.path());
+    kept.push((String::from("LORE_BASE_URL"), archive.base_url.clone()));
+    // The mailbox b4 reads is written under TMPDIR: a directory of the test's own.
+    let scratch = tempfile::tempdir().expect("a directory for what is written out");
+    kept.push((String::from("TMPDIR"), scratch.path().display().to_string()));
+    let env = within(&kept);
+
+    let output = run_from(repo.path(), &["trailers", "b4/probe"], &[], &env);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let printed = text(&output.stdout);
+    assert!(
+        printed.contains("+ Reviewed-by: R\\u{1b}]0;owned\\u{7}v <rev@example.org>"),
+        "{printed:?}"
+    );
+    assert!(!output.stdout.contains(&0x1b), "{printed:?}");
+    let told = json(&run_from(
+        repo.path(),
+        &["trailers", "--json", "b4/probe"],
+        &[],
+        &env,
+    ));
+    assert!(
+        told["b4"]
+            .as_str()
+            .is_some_and(|said| said.contains('\u{1b}')),
+        "{told}"
+    );
+    // The mailbox went with the command.
+    assert!(
+        scratch
+            .path()
+            .read_dir()
+            .expect("the directory")
+            .next()
+            .is_none(),
+        "nothing is left under TMPDIR"
+    );
+}
+
+#[test]
+fn a_series_whose_start_only_b4_can_say_and_which_said_nothing_has_patches_not_known() {
+    if !has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask");
+        return;
+    }
+    let archive = Archive::start(Answer::Thread {
+        body: gzipped(&mbox::thread("Needs a comment.")),
+        etag: "\"v1\"",
+    });
+    let repo = repo(COVER_SENT, true);
+    // b4 keeps the letter as the last commit of the series, so where the series starts is
+    // for b4 to say. The work tree has changes not committed: b4 says nothing.
+    git(
+        repo.path(),
+        &[
+            "config",
+            "branch.b4/probe.b4-prep-cover-strategy",
+            "tip-commit",
+        ],
+    );
+    std::fs::write(repo.path().join("a.c"), "a\nbeing edited\n").expect("the file is written");
+    let home = tempfile::tempdir().expect("a home");
+    let mut kept = kept_away(home.path());
+    kept.push((String::from("LORE_BASE_URL"), archive.base_url.clone()));
+    let env = within(&kept);
+
+    let output = run_from(repo.path(), &["status"], &[], &env);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let refused = "`b4` works on a branch only in a work tree without uncommitted changes";
+    assert!(
+        text(&output.stdout).contains(&format!(
+            "b4/probe v2 patches not known\n  b4 said nothing: {refused}\n  the review of v1 \
+             could not be read: b4/probe: its patches are not known, b4 saying nothing of it: \
+             {refused}\n"
+        )),
+        "{}",
+        text(&output.stdout)
+    );
+    let status = json(&run_from(repo.path(), &["status", "--json"], &[], &env));
+    let probe = &status["series"][0];
+    assert_eq!(
+        (
+            probe["patches_known"].as_bool(),
+            probe["patches"].as_array().map(Vec::len),
+            probe["b4"].is_null(),
+        ),
+        (Some(false), Some(0), true),
+        "{probe}"
+    );
+    assert!(
+        probe["unreviewed"]
+            .as_str()
+            .is_some_and(|why| why.contains("its patches are not known")),
+        "{probe}"
+    );
+    // Nothing was placed, so the review was not asked for.
+    assert!(archive.asked().is_empty(), "{:?}", archive.asked());
+}

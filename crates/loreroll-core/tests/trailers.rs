@@ -31,8 +31,8 @@ const BEFORE: &str = "\treturn 0;\n}\n";
 const AFTER: &str = "\tint ret = frob_enable(f);\n\tif (ret)\n\t\treturn ret;\n\treturn 0;\n}\n";
 
 /// The cover letter as b4 leaves it once v1 was sent: working towards v2, and remembering
-/// that v1 went out under the patch's Message-ID.
-fn cover_sent() -> String {
+/// that v1 went out under the patch's Message-ID, `patch`.
+fn cover_sent(patch: &str) -> String {
     format!(
         "probe: check the return value
 
@@ -45,22 +45,23 @@ A series.
     \"revision\": 2,
     \"change-id\": \"20261207-probe-dfecd3601f64\",
     \"prefixes\": [],
-    \"history\": {{\"v1\": [\"{PATCH}\"]}}
+    \"history\": {{\"v1\": [\"{patch}\"]}}
   }}
 }}
 "
     )
 }
 
-/// The thread of v1: the patch, and a reply whose last line is `last`.
-fn thread(last: &str) -> Vec<u8> {
+/// The thread of v1: the patch under the Message-ID `patch`, and a reply whose last line is
+/// `last`.
+fn thread(patch: &str, last: &str) -> Vec<u8> {
     mbox(&[
         mail(
             &[
                 ("From", "Dev <dev@example.org>"),
                 ("Subject", "[PATCH] probe: check the return value"),
                 ("Date", "Thu, 01 Jan 1970 00:02:03 +0000"),
-                ("Message-ID", &format!("<{PATCH}>")),
+                ("Message-ID", &format!("<{patch}>")),
             ],
             &text(&[
                 "Check what frob_enable() returns.",
@@ -83,7 +84,7 @@ fn thread(last: &str) -> Vec<u8> {
                 ("Subject", "Re: [PATCH] probe: check the return value"),
                 ("Date", "Thu, 01 Jan 1970 00:03:00 +0000"),
                 ("Message-ID", "<r1@example.org>"),
-                ("In-Reply-To", &format!("<{PATCH}>")),
+                ("In-Reply-To", &format!("<{patch}>")),
             ],
             &format!(
                 "On Thu, Jan 01, 1970 at 12:02:03AM, Dev wrote:\n> +\tif (ret)\nPlease check the return value.\n\n{last}\n"
@@ -112,16 +113,18 @@ fn has(program: &[&str]) -> bool {
 /// the work tree the person rerolls in has it so.
 struct Held {
     repo: Repo,
+    /// The Message-ID the patch went out under.
+    patch: String,
     /// The directory of the cache and of its state file.
     kept: TempDir,
     base: String,
 }
 
 #[allow(clippy::expect_used)]
-fn held(last: &str) -> Held {
+fn held(patch: &str, last: &str) -> Held {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder
-        .write_all(&thread(last))
+        .write_all(&thread(patch, last))
         .expect("memory takes the thread");
     let body = encoder.finish().expect("memory takes the thread");
     let (_, base) = archive::start(Reply::Thread {
@@ -136,12 +139,13 @@ fn held(last: &str) -> Held {
     repo.git(&["add", "."]);
     repo.commit("base: start");
     repo.git(&["checkout", "-q", "-b", "b4/probe"]);
-    repo.commit(&cover_sent());
+    repo.commit(&cover_sent(patch));
     repo.write("a.c", AFTER);
     repo.commit("probe: check the return value");
 
     let held = Held {
         repo,
+        patch: patch.to_string(),
         kept: tempfile::tempdir().expect("a cache directory"),
         base,
     };
@@ -171,7 +175,7 @@ impl Held {
         LoreLocator {
             base_url: self.base.clone(),
             inbox: String::from("all"),
-            msgid: MsgId::new(PATCH),
+            msgid: MsgId::new(self.patch.as_str()),
         }
     }
 
@@ -196,7 +200,7 @@ fn b4_lists_the_trailers_and_adds_none_until_it_is_let_to() {
         eprintln!("b4 or git-filter-repo is not installed here: nothing to ask of it");
         return;
     }
-    let held = held(REVIEWED);
+    let held = held(PATCH, REVIEWED);
     let git = held.repo.opened();
     let series = held.series();
     assert_eq!(series.worktree.as_deref(), Some(held.repo.path()));
@@ -249,7 +253,7 @@ fn a_review_that_collected_no_trailer_adds_none() {
         eprintln!("b4 is not installed here: nothing to ask of it");
         return;
     }
-    let held = held("Please check the return value here too.");
+    let held = held(PATCH, "Please check the return value here too.");
     let git = held.repo.opened();
     let series = held.series();
     let where_at = held.where_at();
@@ -264,7 +268,7 @@ fn a_review_that_collected_no_trailer_adds_none() {
 
 #[test]
 fn a_branch_no_work_tree_has_or_whose_work_tree_is_dirty_is_refused_before_b4_is_run() {
-    let held = held(REVIEWED);
+    let held = held(PATCH, REVIEWED);
     let where_at = held.where_at();
     let mailbox = review::mailbox(&held.cache(), &where_at).expect("the cache holds the thread");
     let msgid = MsgId::new(PATCH);
@@ -299,7 +303,7 @@ fn a_branch_no_work_tree_has_or_whose_work_tree_is_dirty_is_refused_before_b4_is
 
 #[test]
 fn a_thread_the_cache_does_not_hold_whole_is_written_out_for_no_one() {
-    let held = held(REVIEWED);
+    let held = held(PATCH, REVIEWED);
     let cache = held.cache();
     let where_at = held.where_at();
 
@@ -329,4 +333,31 @@ fn a_thread_the_cache_does_not_hold_whole_is_written_out_for_no_one() {
         review::mailbox(&cache, &where_at),
         Err(Error::Uncached { .. })
     ));
+}
+
+#[test]
+fn a_message_id_starting_with_a_dash_is_given_to_b4_as_what_it_is() {
+    if !has(&["b4", "--version"]) || !has(&["git", "filter-repo", "--version"]) {
+        eprintln!("b4 or git-filter-repo is not installed here: nothing to ask of it");
+        return;
+    }
+    let held = held("-p1@example.org", REVIEWED);
+    let git = held.repo.opened();
+    let series = held.series();
+    let where_at = held.where_at();
+    let mailbox = review::mailbox(&held.cache(), &where_at).expect("the cache holds the thread");
+
+    // b4 would take a Message-ID that starts with a dash for an option of its own.
+    let listed = review::trailers(&series, &mailbox, &git, false).expect("b4 looked");
+    assert!(
+        matches!(&listed, Collected::WouldAdd { listed, .. } if listed.contains(&format!("+ {REVIEWED}"))),
+        "{listed:?}"
+    );
+
+    let done = review::trailers(&series, &mailbox, &git, true).expect("b4 updated");
+    assert!(
+        matches!(&done, Collected::Done(said) if said.contains("Trailers updated.")),
+        "{done:?}"
+    );
+    assert!(held.said_of_the_patch().contains(REVIEWED));
 }

@@ -159,11 +159,14 @@ impl<'a> Status<'a> {
             } else {
                 format!(" ({})", stood.join(", "))
             };
-            lines.push(format!(
-                "{} v{} {}{stood}",
-                found.branch,
-                found.revision,
+            let count = if found.patches_known {
                 plural(found.patches.len(), "patch", "patches")
+            } else {
+                String::from("patches not known")
+            };
+            lines.push(format!(
+                "{} v{} {count}{stood}",
+                found.branch, found.revision
             ));
             for patch in &found.patches {
                 lines.push(format!(
@@ -240,6 +243,9 @@ pub struct Found<'a> {
     pub revision: u32,
     /// The patches as the branch holds them, oldest first.
     pub patches: Vec<Patch<'a>>,
+    /// Whether the patches are known. A series that starts where only b4 can say has none
+    /// here until b4 says.
+    pub patches_known: bool,
     /// The branch is checked out in a work tree other than the one loreroll was started in.
     pub elsewhere: bool,
     /// That work tree has changes to tracked files that were not committed.
@@ -278,6 +284,7 @@ impl<'a> Found<'a> {
                     files: patch.files.iter().map(|file| file.path.as_str()).collect(),
                 })
                 .collect(),
+            patches_known: series.patches_known(),
             elsewhere: series.worktree.as_deref().is_some_and(|at| at != root),
             dirty: series.dirty,
             b4: series.said.as_ref(),
@@ -482,6 +489,7 @@ mod tests {
             title: "probe: a series",
             revision: 3,
             patches,
+            patches_known: true,
             elsewhere: false,
             dirty: false,
             b4: None,
@@ -531,6 +539,7 @@ mod tests {
           ]
         }
       ],
+      "patches_known": true,
       "elsewhere": false,
       "dirty": false,
       "b4": null,
@@ -569,10 +578,14 @@ mod tests {
         let mut unread = found("b4/other", vec![]);
         unread.sent = Some(1);
         unread.unreviewed = Some("the cover letter does not say where the thread of v1 is");
+        let mut unknown = found("b4/quiet", vec![]);
+        unknown.patches_known = false;
+        unknown.refused =
+            Some("`b4` works on a branch only in a work tree without uncommitted changes");
         let text = Status::new(
             Path::new("/home/probe/w"),
             Some("main"),
-            vec![reviewed, unread, found("b4/new", vec![])],
+            vec![reviewed, unread, found("b4/new", vec![]), unknown],
             vec![],
         )
         .text();
@@ -587,6 +600,10 @@ mod tests {
                 "  the review of v1 could not be read: the cover letter does not say where the ",
                 "thread of v1 is\n",
                 "b4/new v3 0 patches\n",
+                "  not sent yet\n",
+                "b4/quiet v3 patches not known\n",
+                "  b4 said nothing: `b4` works on a branch only in a work tree without ",
+                "uncommitted changes\n",
                 "  not sent yet",
             )
         );

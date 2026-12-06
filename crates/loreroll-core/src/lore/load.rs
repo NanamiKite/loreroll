@@ -56,10 +56,10 @@ fn from_lore(
     let mut cached = cache.map(|cache| cache.entry(locator));
     let meta = cached.as_ref().and_then(|entry| entry.meta.clone());
     // A pause the archive asked another process for is kept here too.
-    if client.pause().is_none()
+    if client.pause(&locator.base_url).is_none()
         && let Some((status, left)) = cache.and_then(|cache| cache.paused(&locator.base_url))
     {
-        client.halt(status, left);
+        client.halt(&locator.base_url, status, left);
     }
     // A copy the archive confirmed a moment ago is served without asking again.
     if revalidate == Revalidate::WhenStale

@@ -9,6 +9,9 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
@@ -30,15 +33,13 @@ pub struct Git {
 }
 
 impl Git {
-    /// The repository whose work tree holds `dir`. `Err` when none does.
+    /// The repository whose work tree holds `dir`. `Err` when none does, or `git` cannot say.
     pub fn at(dir: &Path) -> Result<Self, Error> {
         let mut git = Self {
             root: dir.to_path_buf(),
             env: BTreeMap::new(),
         };
-        let top = git.output(&["rev-parse", "--show-toplevel"])?;
-        let top = String::from_utf8(top).map_err(|_| no_repository(dir))?;
-        git.root = PathBuf::from(top.trim_end_matches(['\r', '\n']));
+        git.root = PathBuf::from(path(git.output(&["rev-parse", "--show-toplevel"])?));
         Ok(git)
     }
 
@@ -497,13 +498,19 @@ fn outgoing(letter: &str) -> Vec<String> {
         .collect()
 }
 
-fn no_repository(dir: &Path) -> Error {
-    Error::Command {
-        command: "git rev-parse --show-toplevel".to_string(),
-        dir: dir.display().to_string(),
-        status: None,
-        message: String::from("not inside a work tree of a repository"),
+/// The path a program wrote, without the end of its line. On Unix a path is whatever bytes
+/// name a file: one that is not UTF-8 is still where something is.
+#[cfg(unix)]
+fn path(mut written: Vec<u8>) -> OsString {
+    while matches!(written.last(), Some(b'\n' | b'\r')) {
+        written.pop();
     }
+    OsString::from_vec(written)
+}
+
+#[cfg(not(unix))]
+fn path(written: Vec<u8>) -> OsString {
+    OsString::from(String::from_utf8_lossy(&written).trim_end_matches(['\r', '\n']))
 }
 
 fn text(bytes: Vec<u8>) -> String {
@@ -641,7 +648,26 @@ pub(crate) fn said(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(refused(format!("was ended after {} s", patience.as_secs())));
+                // What it said is not lost with it: a program ended for running too long was
+                // doing something, and what it said tells how far it had come.
+                let said = Said {
+                    status: None,
+                    out: out.join().unwrap_or_default(),
+                    err: err.join().unwrap_or_default(),
+                };
+                let mut had_said = tail(&said.stderr());
+                if had_said.is_empty() {
+                    had_said = tail(&said.stdout());
+                }
+                let had_said = if had_said.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {had_said}")
+                };
+                return Err(refused(format!(
+                    "was ended after {} s{had_said}",
+                    patience.as_secs()
+                )));
             }
             Err(error) => return Err(refused(format!("could not be waited for: {error}"))),
         }
@@ -779,5 +805,36 @@ Signed-off-by: Probe <probe@example.org>
             git.to_string().contains(&dir.path().display().to_string()),
             "{git}"
         );
+    }
+
+    #[test]
+    fn a_program_ended_for_running_too_long_takes_what_it_said_with_it() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let ended = |command: &str| {
+            said(
+                "sh",
+                &["-c", command],
+                None,
+                dir.path(),
+                &BTreeMap::new(),
+                Duration::from_millis(300),
+            )
+            .expect_err("it runs for too long")
+            .to_string()
+        };
+
+        let complained = ended("echo 'half way' >&2; sleep 30");
+        assert!(complained.contains("was ended after 0 s"), "{complained}");
+        assert!(
+            complained.contains("half way"),
+            "what it complained about is kept: {complained}"
+        );
+        let said = ended("echo 'half out'; sleep 30");
+        assert!(
+            said.contains("half out"),
+            "what it said is kept when it complained of nothing: {said}"
+        );
+        let silent = ended("sleep 30");
+        assert!(!silent.contains("was ended after 0 s:"), "{silent}");
     }
 }

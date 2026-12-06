@@ -196,6 +196,63 @@ fn simple_patch(msgid: &str, parent: Option<&str>, subject: &str, minute: usize)
 }
 
 #[test]
+fn a_cover_letter_from_b4_names_the_series_and_what_it_applies_to() -> Result<(), Error> {
+    let cover = mail(
+        &[
+            ("From", "Ada Stone <ada@example.org>"),
+            ("Subject", "[PATCH 0/2] frob: check the device"),
+            ("Date", "Thu, 01 Jan 1970 00:20:00 +0000"),
+            ("Message-ID", "<cover@example.org>"),
+        ],
+        &text(&[
+            "Check the device before enabling it.",
+            "",
+            "Signed-off-by: Ada Stone <ada@example.org>",
+            "---",
+            "Ada Stone (2):",
+            "      frob: check the device",
+            "      frob: tell the user",
+            "",
+            " drivers/frob.c | 11 ++++++++++-",
+            " 1 file changed, 10 insertions(+), 1 deletion(-)",
+            "",
+            "---",
+            "base-commit: 29beb21c21ada7207692b2d69fc58dcd15dab6e9",
+            "change-id: 20261206-frob-a5741cbe43ac",
+            "Best regards,",
+            "-- ",
+            "Ada Stone",
+        ]),
+    );
+    let thread = load(&[
+        cover,
+        simple_patch(
+            "<p-1@example.org>",
+            Some("<cover@example.org>"),
+            "[PATCH 1/2] frob: check the device",
+            21,
+        ),
+        simple_patch(
+            "<p-2@example.org>",
+            Some("<cover@example.org>"),
+            "[PATCH 2/2] frob: tell the user",
+            22,
+        ),
+    ])?;
+    let series = series(&thread);
+    assert_eq!(series.len(), 1);
+    assert_eq!(
+        series[0].change_id.as_deref(),
+        Some("20261206-frob-a5741cbe43ac")
+    );
+    assert_eq!(
+        series[0].base_commit.as_deref(),
+        Some("29beb21c21ada7207692b2d69fc58dcd15dab6e9")
+    );
+    Ok(())
+}
+
+#[test]
 fn replies_and_older_versions_form_their_own_series() -> Result<(), Error> {
     let cover = mail(
         &[

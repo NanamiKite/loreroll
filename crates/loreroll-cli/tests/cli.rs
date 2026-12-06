@@ -97,7 +97,7 @@ fn a_file_is_printed_as_json() {
     let path = path.to_str().expect("the path is text");
     let opened = json(&run_ok(&["open", "--json", "--file", path], &[]));
     assert_eq!(opened["schema_version"], 1);
-    assert_eq!(opened["engine_revision"], 1);
+    assert_eq!(opened["engine_revision"], 2);
     assert_eq!(opened["loaded"], serde_json::json!({ "error": null }));
     assert_eq!(
         opened["thread"]["origin"],

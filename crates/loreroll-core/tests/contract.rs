@@ -20,6 +20,7 @@ const GOLDEN: &str = r#"{
     {
       "root": "20261201120000.1234-1-dev@example.org",
       "change_id": "20261201-frobnicate",
+      "base_commit": "29beb21c21ada7207692b2d69fc58dcd15dab6e9",
       "version": 2,
       "expected_patches": 3,
       "subject": "frobnicator: add reset quirk",
@@ -182,6 +183,7 @@ fn sample() -> AnchoredThread {
         series: vec![SeriesSnapshot {
             root: MsgId::new("20261201120000.1234-1-dev@example.org"),
             change_id: Some("20261201-frobnicate".into()),
+            base_commit: Some("29beb21c21ada7207692b2d69fc58dcd15dab6e9".into()),
             version: 2,
             expected_patches: 3,
             subject: "frobnicator: add reset quirk".into(),

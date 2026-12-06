@@ -251,17 +251,24 @@ impl Group {
             .map(|(_, tag)| tag.subject.clone())
             .or_else(|| patches.first().map(|patch| patch.subject.clone()))
             .unwrap_or_default();
-        let cover_text = self
+        let cover = self
             .cover
             .map(|(pos, _)| thread.mails[pos].body.iter().map(|line| line.text.as_str()));
-        let patch_text = patches
+        let first_patch = patches
             .first()
             .map(|patch| patch.message.iter().chain(&patch.notes).map(String::as_str));
+        // A series says what it is on its cover letter, or on its only patch when it was sent
+        // without one: b4 keeps what the cover letter would say under the `---` of such a patch.
+        let named = |tag: &str| {
+            cover
+                .clone()
+                .and_then(|lines| named_in(lines, tag))
+                .or_else(|| first_patch.clone().and_then(|lines| named_in(lines, tag)))
+        };
         SeriesSnapshot {
             root,
-            change_id: cover_text
-                .and_then(change_id_in)
-                .or_else(|| patch_text.and_then(change_id_in)),
+            change_id: named("change-id"),
+            base_commit: named("base-commit"),
             version,
             expected_patches: u32::from(expected_patches),
             subject,
@@ -277,10 +284,28 @@ fn patch_lines(mail: &Mail) -> Vec<&str> {
     lines
 }
 
-fn change_id_in<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<String> {
-    lines
-        .find_map(|line| line.trim().strip_prefix("Change-Id:"))
-        .map(|value| value.trim().to_string())
+/// The value of the trailer named `tag` in the text. b4 writes `change-id` and `base-commit`,
+/// Gerrit `Change-Id`; the spelling asked for wins over the other one. What follows the tag is
+/// one word, which tells a trailer from a sentence such as `Change-Id: the cover has one`.
+fn named_in<'a>(lines: impl Iterator<Item = &'a str>, tag: &str) -> Option<String> {
+    let mut other_spelling = None;
+    for line in lines {
+        let Some((name, value)) = line.trim().split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if !name.eq_ignore_ascii_case(tag)
+            || value.is_empty()
+            || value.contains(char::is_whitespace)
+        {
+            continue;
+        }
+        if name == tag {
+            return Some(value.to_string());
+        }
+        other_spelling = Some(value);
+    }
+    other_spelling.map(str::to_string)
 }
 
 /// Reads a subject: `Re:` and its equivalents mark a reply, other leading bracketed tags
@@ -459,6 +484,76 @@ mod tests {
         assert_eq!(series[1].patches[0].msgid.as_str(), "v2-1-again");
         // Line ids continue from one series into the next.
         assert_eq!(series[1].patches[1].files[0].hunks[0].lines[0].id.get(), 4);
+    }
+
+    #[test]
+    fn a_series_names_itself_on_its_cover_letter_or_on_its_first_patch() {
+        const DIFF: &str = "--- a/a.c\n+++ b/a.c\n@@ -1 +1,2 @@\n x\n+y\n";
+        const B4: &str = "base-commit: 29beb21c21ada7207692b2d69fc58dcd15dab6e9\nchange-id: 20261206-frob-a5741cbe43ac\n";
+        const GERRIT: &str = "Change-Id: I8e3d2c1b0a99887766554433221100ff00112233\n";
+        let build = |mails: Vec<Mail>| {
+            let mut next_id = DiffLineId::FIRST;
+            Thread::new(mails)
+                .expect("mails")
+                .build_series(&mut next_id)
+                .remove(0)
+        };
+
+        // Sent through Gerrit as well, the cover letter carries both spellings. b4's is the
+        // series' own.
+        let cover = mail(
+            "c",
+            None,
+            "[PATCH 0/1] a",
+            20,
+            &format!("Cover.\n\n{GERRIT}---\n\n a.c | 1 +\n\n{B4}"),
+        );
+        let with_cover = build(vec![cover, patch("p", Some("c"), "[PATCH 1/1] a", 21)]);
+        assert_eq!(
+            with_cover.change_id.as_deref(),
+            Some("20261206-frob-a5741cbe43ac")
+        );
+        assert_eq!(
+            with_cover.base_commit.as_deref(),
+            Some("29beb21c21ada7207692b2d69fc58dcd15dab6e9")
+        );
+
+        // Without a cover letter the trailers sit under the `---` of the patch.
+        let alone = mail(
+            "p",
+            None,
+            "[PATCH] a",
+            10,
+            &format!("Do the thing.\n\n{GERRIT}---\n{B4}{DIFF}"),
+        );
+        assert_eq!(
+            build(vec![alone]).change_id.as_deref(),
+            Some("20261206-frob-a5741cbe43ac")
+        );
+
+        let gerrit = mail(
+            "p",
+            None,
+            "[PATCH] a",
+            10,
+            &format!("Do the thing.\n\n{GERRIT}---\n{DIFF}"),
+        );
+        assert_eq!(
+            build(vec![gerrit]).change_id.as_deref(),
+            Some("I8e3d2c1b0a99887766554433221100ff00112233")
+        );
+
+        // A sentence that starts like a trailer is not one.
+        let prose = mail(
+            "p",
+            None,
+            "[PATCH] a",
+            10,
+            &format!("Do the thing.\n\nChange-Id: the cover letter has one.\n---\n{DIFF}"),
+        );
+        let series = build(vec![prose]);
+        assert_eq!(series.change_id, None);
+        assert_eq!(series.base_commit, None);
     }
 
     #[test]

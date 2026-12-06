@@ -11,8 +11,13 @@ use super::{DiffLineId, MsgId};
 pub struct SeriesSnapshot {
     /// Cover letter, or the first patch when the series was sent without one.
     pub root: MsgId,
-    /// `Change-Id` trailer of the cover letter; absent when the series carries none.
+    /// `change-id` trailer of the cover letter, as b4 writes it, or Gerrit's `Change-Id`; absent
+    /// when the series carries neither. A series sent without a cover letter says it on its
+    /// first patch instead.
     pub change_id: Option<String>,
+    /// `base-commit` trailer of the cover letter: the commit the series was made against.
+    /// Absent when the series does not say.
+    pub base_commit: Option<String>,
     /// 1 unless the subject tag says `[PATCH vN …]`.
     pub version: u32,
     /// `m` from `[PATCH n/m]`.

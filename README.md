@@ -151,7 +151,7 @@ A reply that quotes the comment it answers takes the confidence and the place of
 ```json
 {
   "schema_version": 1,
-  "engine_revision": 1,
+  "engine_revision": 2,
   "loaded": { "error": null },
   "thread": {
     "origin": { "lore": { "base_url": "https://lore.kernel.org", "inbox": "all", "msgid": "<message-id>" } },
@@ -159,6 +159,7 @@ A reply that quotes the comment it answers takes the confidence and the place of
       {
         "root": "<message-id of the cover letter>",
         "change_id": null,
+        "base_commit": null,
         "version": 1,
         "expected_patches": 1,
         "subject": "<subject without the [PATCH …] tag>",

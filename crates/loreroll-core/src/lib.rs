@@ -7,8 +7,8 @@
 //!
 //! A thread moves through stages. [`mail`] decodes the mbox into lines with their quoting
 //! counted, and [`series`] groups the patch mails into series versions and finds the patch each
-//! reply belongs to. [`git`] reads the series b4 keeps on the branches of a repository, and
-//! [`b4`] asks for what b4 alone knows of them.
+//! reply belongs to. [`git`] asks the repository what it holds, [`b4`] asks for what only b4
+//! knows of it, and [`local`] finds the series b4 keeps on its branches.
 //!
 //! Two numbers version what comes out. [`SCHEMA_VERSION`] changes when the JSON shape changes;
 //! within one schema version only additive changes are made. [`ENGINE_REVISION`] changes when
@@ -29,6 +29,7 @@ pub mod anchor;
 pub mod b4;
 pub mod diff;
 pub mod git;
+pub mod local;
 pub mod lore;
 pub mod mail;
 pub mod model;

@@ -76,29 +76,13 @@ impl Git {
     /// far back as b4 looks and committed by the person whose series it is. `None` when the
     /// branch is not one b4 prep manages.
     pub fn cover_of(&self, branch: &str) -> Result<Option<Cover>, Error> {
-        let committer = self.user_email()?;
-        let asked: Vec<String> = [
-            "log",
-            "--max-count=1",
-            "--since",
-            MEMORY,
-            "-F",
-            "--grep",
-            TRACKING,
-            "--format=%H",
-        ]
-        .iter()
-        .map(|arg| arg.to_string())
-        // b4 passes by a cover letter that wandered into the history from someone else's
-        // series, by looking for its own committer.
-        .chain(
-            committer
-                .iter()
-                .flat_map(|email| ["--committer".to_string(), email.clone()]),
-        )
-        // A branch is named after the options: whatever it is called is not read as one.
-        .chain(["--end-of-options".to_string(), branch.to_string()])
-        .collect();
+        let asked: Vec<String> = ["log", "--max-count=1", "--format=%H"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .chain(self.tracking()?)
+            // A branch is named after the options: whatever it is called is not read as one.
+            .chain(["--end-of-options".to_string(), branch.to_string()])
+            .collect();
         let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
         let found = text(self.output(&asked)?);
         let Some(commit) = found.lines().next() else {
@@ -112,10 +96,27 @@ impl Git {
             })
     }
 
+    /// The commits to look for b4's tracking in: those of the last year, by the person whose
+    /// series it is.
+    fn tracking(&self) -> Result<Vec<String>, Error> {
+        let committer = self.user_email()?;
+        Ok(["--since", MEMORY, "-F", "--grep", TRACKING]
+            .iter()
+            .map(|arg| arg.to_string())
+            // b4 passes by a cover letter that wandered into the history from someone else's
+            // series, by looking for its own committer.
+            .chain(
+                committer
+                    .iter()
+                    .flat_map(|email| ["--committer".to_string(), email.clone()]),
+            )
+            .collect())
+    }
+
     /// The cover letter kept on `commit`.
     pub fn cover(&self, commit: &str) -> Result<Cover, CoverDamage> {
         let message = text(
-            self.output(&["show", "-s", "--format=%B", commit])
+            self.output(&["show", "-s", "--format=%P%x00%B", commit])
                 .map_err(CoverDamage::NotRead)?,
         );
         Cover::read(commit, &message)
@@ -156,10 +157,192 @@ impl Git {
             .collect()
     }
 
+    /// The branch checked out in this work tree. `None` when HEAD is detached.
+    pub(crate) fn current_branch(&self) -> Result<Option<String>, Error> {
+        // A detached HEAD is no branch, with status 1.
+        match self.output(&["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+            Ok(branch) => Ok(Some(text(branch).trim_end().to_string())),
+            Err(Error::Command {
+                status: Some(1), ..
+            }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The branches of the repository.
+    pub(crate) fn branches(&self) -> Result<Vec<Branch>, Error> {
+        const ASKED: &str = "git for-each-ref --format=%(refname)%00%(objectname)%00%(committerdate:unix) refs/heads/";
+        let asked = self.output(&[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(committerdate:unix)",
+            "refs/heads/",
+        ])?;
+        text(asked)
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\0').collect();
+                let [name, tip, committed] = fields[..] else {
+                    return Err(self.odd(ASKED, line));
+                };
+                Ok(Branch {
+                    name: name.trim_start_matches("refs/heads/").to_string(),
+                    tip: tip.to_string(),
+                    committed: committed.parse().unwrap_or(0),
+                })
+            })
+            .collect()
+    }
+
+    /// The work trees of the repository, each with the branch it has checked out.
+    pub(crate) fn worktrees(&self) -> Result<Vec<(PathBuf, Option<String>)>, Error> {
+        let asked = self.output(&["worktree", "list", "--porcelain"])?;
+        let mut worktrees = Vec::new();
+        let mut at = None;
+        for line in text(asked).lines() {
+            if let Some(path) = line.strip_prefix("worktree ") {
+                at = Some(PathBuf::from(path));
+            } else if let Some(branch) = line.strip_prefix("branch refs/heads/") {
+                worktrees.push((at.take().unwrap_or_default(), Some(branch.to_string())));
+            } else if line == "detached" {
+                worktrees.push((at.take().unwrap_or_default(), None));
+            }
+        }
+        Ok(worktrees)
+    }
+
+    /// Whether the work tree at `dir` has changes to tracked files that were not committed.
+    /// It is the first thing b4 asks before it reads a branch.
+    pub(crate) fn dirty(&self, dir: &Path) -> Result<bool, Error> {
+        run(
+            "git",
+            &["status", "--porcelain=v1", "--untracked-files=no"],
+            dir,
+            &self.env,
+            PATIENCE,
+        )
+        .map(|asked| !asked.is_empty())
+    }
+
+    /// The branches that have a commit carrying b4's tracking in the last year of their
+    /// history: the ones b4 may manage.
+    pub(crate) fn managed(&self) -> Result<Vec<String>, Error> {
+        let asked: Vec<String> = ["log", "--branches", "--format=%H"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .chain(self.tracking()?)
+            .collect();
+        let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+        let covers = text(self.output(&asked)?);
+        let mut managed = Vec::new();
+        for cover in covers.lines().filter(|line| !line.is_empty()) {
+            let contains = format!("--contains={cover}");
+            let asked = self.output(&[
+                "for-each-ref",
+                "--format=%(refname)",
+                &contains,
+                "refs/heads/",
+            ])?;
+            managed.extend(
+                text(asked)
+                    .lines()
+                    .filter_map(|name| name.strip_prefix("refs/heads/").map(str::to_string)),
+            );
+        }
+        managed.sort();
+        managed.dedup();
+        Ok(managed)
+    }
+
+    /// How b4 keeps the cover letter of `branch`: `commit`, `tip-commit` or
+    /// `branch-description`. What is configured nowhere is the first.
+    pub(crate) fn cover_strategy(&self, branch: &str) -> Result<String, Error> {
+        let by_branch = format!("branch.{branch}.b4-prep-cover-strategy");
+        for asked in [by_branch.as_str(), "b4.prep-cover-strategy"] {
+            match self.output(&["config", "--get", asked]) {
+                Ok(strategy) => return Ok(text(strategy).trim_end().to_string()),
+                // A variable set nowhere is no answer, with status 1.
+                Err(Error::Command {
+                    status: Some(1), ..
+                }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(String::from("commit"))
+    }
+
+    /// The tags under `sent/`, which b4 makes for a version once it is sent.
+    pub(crate) fn sent_tags(&self) -> Result<Vec<SentTag>, Error> {
+        const ASKED: &str = "git for-each-ref --format=… refs/tags/sent/";
+        let asked = self.output(&[
+            "for-each-ref",
+            "--format=%(refname)%00%(objecttype)%00%(*objectname)%00%(objectname)",
+            "refs/tags/sent/",
+        ])?;
+        text(asked)
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\0').collect();
+                let [name, kind, tagged, object] = fields[..] else {
+                    return Err(self.odd(ASKED, line));
+                };
+                let name = name.trim_start_matches("refs/tags/").to_string();
+                // An annotated tag carries the cover letter as sent; a light one carries
+                // nothing.
+                let letter = if kind == "tag" {
+                    let asked = self.output(&["cat-file", "-p", &format!("refs/tags/{name}")])?;
+                    text(asked)
+                        .split_once("\n\n")
+                        .map_or(Vec::new(), |(_, letter)| {
+                            letter.lines().map(str::to_string).collect()
+                        })
+                } else {
+                    Vec::new()
+                };
+                Ok(SentTag {
+                    name,
+                    commit: if tagged.is_empty() { object } else { tagged }.to_string(),
+                    letter,
+                })
+            })
+            .collect()
+    }
+
+    /// What a command answered that is no answer git gives.
+    fn odd(&self, asked: &'static str, line: &str) -> Error {
+        Error::Command {
+            command: asked.to_string(),
+            dir: self.root.display().to_string(),
+            status: None,
+            message: format!("a line reads {line:?}"),
+        }
+    }
+
     /// `git` with these arguments, and what it wrote to standard output.
     fn output(&self, args: &[&str]) -> Result<Vec<u8>, Error> {
         run("git", args, &self.root, &self.env, PATIENCE)
     }
+}
+
+/// A local branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Branch {
+    pub(crate) name: String,
+    pub(crate) tip: String,
+    /// When the tip was committed, as unix seconds.
+    pub(crate) committed: u64,
+}
+
+/// A tag b4 made for a version of a series that was sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SentTag {
+    /// As `sent/20261207-probe-dfecd3601f64-v1`.
+    pub(crate) name: String,
+    /// The commit the tag points at.
+    pub(crate) commit: String,
+    /// The cover letter as sent, for a tag that carries it.
+    pub(crate) letter: Vec<String>,
 }
 
 /// One commit of a series.
@@ -179,6 +362,9 @@ pub struct Commit {
 pub struct Cover {
     /// The commit whose message the letter is.
     pub commit: String,
+    /// The commit the cover letter stands on. It is the base of the series where the letter
+    /// is the first commit of it.
+    pub parent: Option<String>,
     /// The letter as it goes out, its title first: without the notes b4 shows while it is
     /// edited, and without the tracking.
     pub lines: Vec<String>,
@@ -219,6 +405,15 @@ pub enum CoverDamage {
 
 impl Cover {
     fn read(commit: &str, message: &str) -> Result<Self, CoverDamage> {
+        let (parent, message) =
+            message
+                .split_once('\0')
+                .map_or((None, message), |(parents, message)| {
+                    (
+                        parents.split(' ').find(|parent| !parent.is_empty()),
+                        message,
+                    )
+                });
         let (letter, after) = message
             .split_once(TRACKING)
             .ok_or(CoverDamage::NoTracking)?;
@@ -228,6 +423,7 @@ impl Cover {
             .ok_or(CoverDamage::NoTracking)?;
         Ok(Self {
             commit: commit.to_string(),
+            parent: parent.map(str::to_string),
             lines: outgoing(letter),
             tracking: serde_json::from_str(&tracking).map_err(CoverDamage::Tracking)?,
         })

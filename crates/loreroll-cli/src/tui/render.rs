@@ -1,0 +1,696 @@
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+use loreroll_core::model::{
+    AnchorConfidence, AnchorReason, AnchorTarget, AnchoredComment, AnchoredThread, FileStatus,
+    LineKind, MessageSection, SeriesSnapshot,
+};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthChar;
+
+use super::view::{CARD_TEXT, DIFF_TEXT, PROSE_TEXT, Row, View};
+
+/// What a tab is shown as.
+const TAB: &str = "    ";
+
+/// Breaks `text` into lines at most `width` cells wide, tabs shown as [`TAB`]. A word
+/// wider than the line is cut, and an empty line stays one empty line.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let text = &expand(text);
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let (mut line, mut used) = (String::new(), 0);
+        for (index, word) in paragraph.split(' ').enumerate() {
+            let word_width = width_of(word);
+            // The line breaks before a word that no longer fits, unless all it holds so
+            // far is the indentation.
+            let ahead = usize::from(index > 0);
+            if used + ahead + word_width > width && line.chars().any(|c| c != ' ') {
+                lines.push(std::mem::take(&mut line));
+            } else if index > 0 {
+                line.push(' ');
+            }
+            used = width_of(&line);
+            if word_width <= width {
+                line.push_str(word);
+                used += word_width;
+            } else {
+                for c in word.chars() {
+                    let cell = cells(c);
+                    if used + cell > width && !line.is_empty() {
+                        lines.push(std::mem::take(&mut line));
+                        used = 0;
+                    }
+                    line.push(c);
+                    used += cell;
+                }
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// The first `width` cells of `text`, ending in an ellipsis when something was left out.
+pub fn cut<'a>(text: &'a str, width: usize) -> Cow<'a, str> {
+    if width_of(text) <= width {
+        return Cow::Borrowed(text);
+    }
+    let mut kept = String::new();
+    let mut used = 0;
+    for c in expand(text).chars() {
+        let cell = cells(c);
+        if used + cell + 1 > width {
+            break;
+        }
+        kept.push(c);
+        used += cell;
+    }
+    kept.push('…');
+    Cow::Owned(kept)
+}
+
+/// Width in cells of a line of spans.
+pub fn spanned_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|span| width_of(&span.content)).sum()
+}
+
+fn cells(c: char) -> usize {
+    if c == '\t' {
+        TAB.len()
+    } else {
+        c.width().unwrap_or(0)
+    }
+}
+
+fn width_of(text: &str) -> usize {
+    text.chars().map(cells).sum()
+}
+
+fn expand(text: &str) -> Cow<'_, str> {
+    if text.contains('\t') {
+        Cow::Owned(text.replace('\t', TAB))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// `YYYY-MM-DD` of a unix timestamp, in UTC.
+pub fn date(seconds: Option<i64>) -> String {
+    let Some(seconds) = seconds else {
+        return "?".to_string();
+    };
+    // Howard Hinnant's calendar. The year is counted from March, so the leap day is the last
+    // day of it and every month before that day has a fixed length.
+    let days = seconds.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_phase = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_phase + 2) / 5 + 1;
+    let month = if month_phase < 10 {
+        month_phase + 3
+    } else {
+        month_phase - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The part of a `From` header before the address.
+fn name(author: &str) -> &str {
+    author.split(" <").next().unwrap_or(author)
+}
+
+fn dimmed<'a>(text: impl Into<Cow<'a, str>>) -> Span<'a> {
+    Span::styled(text, Style::new().add_modifier(Modifier::DIM))
+}
+
+fn dim(text: &'static str) -> Span<'static> {
+    dimmed(text)
+}
+
+/// A line broken for a page `width` cells wide: what fits first, then what follows.
+fn pieces(text: &str, wraps: bool, width: usize) -> (String, Vec<String>) {
+    if !wraps {
+        return (expand(text).into_owned(), Vec::new());
+    }
+    let mut chunks = wrap(text, width);
+    let first = chunks.remove(0);
+    (first, chunks)
+}
+
+/// A line number right-aligned in its column; nothing for a line the file does not have.
+fn number(no: Option<u32>) -> String {
+    no.map_or_else(|| " ".repeat(5), |no| format!("{no:>5}"))
+}
+
+/// The screen lines of one row. The mark in the first two columns names the selected row.
+pub fn row_lines<'t>(
+    view: &View,
+    thread: &'t AnchoredThread,
+    row: Row,
+    selected: bool,
+) -> Vec<Line<'t>> {
+    let width = usize::from(view.width());
+    let mark: Span<'static> = if selected {
+        "› ".cyan().bold()
+    } else {
+        "  ".into()
+    };
+    let patch = thread
+        .series
+        .get(view.series())
+        .and_then(|series| series.patches.get(view.patch()));
+    let file = |index: usize| patch.and_then(|patch| patch.files.get(index));
+    let mut screen: Vec<Vec<Span<'t>>> = Vec::new();
+    match row {
+        Row::PatchHeader => {
+            let Some(series) = thread.series.get(view.series()) else {
+                return Vec::new();
+            };
+            let Some(patch) = patch else {
+                return Vec::new();
+            };
+            let title = if series.expected_patches > 1 {
+                format!(
+                    "[PATCH {}/{}] {}",
+                    patch.patch_no, series.expected_patches, patch.subject
+                )
+            } else {
+                format!("[PATCH] {}", patch.subject)
+            };
+            screen.push(vec![
+                mark,
+                dim("── "),
+                title.bold(),
+                "  ".into(),
+                patch.author.to_string().dim(),
+                dim(" · "),
+                dimmed(date(patch.date)),
+            ]);
+        }
+        Row::Prose(section) => {
+            let label = match section {
+                MessageSection::Message => "commit message",
+                MessageSection::Notes => "notes",
+            };
+            let used = PROSE_TEXT + width_of(label) + 1;
+            screen.push(vec![
+                mark,
+                dim("── "),
+                dimmed(label),
+                dim(" "),
+                dimmed("─".repeat(width.saturating_sub(used))),
+            ]);
+        }
+        Row::Line(section, line_no) => {
+            let lines = match section {
+                MessageSection::Message => patch.map(|patch| &patch.message),
+                MessageSection::Notes => patch.map(|patch| &patch.notes),
+            };
+            let Some(text) = lines.and_then(|lines| lines.get(line_no as usize)) else {
+                return Vec::new();
+            };
+            let (first, rest) = pieces(text, view.wraps(), width - PROSE_TEXT);
+            screen.push(vec![mark, dim("│ "), first.into()]);
+            for piece in rest {
+                screen.push(vec![dim("    "), piece.into()]);
+            }
+        }
+        Row::File(index) => {
+            let Some(file) = file(index) else {
+                return Vec::new();
+            };
+            let from = file.old_path.as_deref().unwrap_or(&file.path);
+            let note = match (file.status, file.binary) {
+                (FileStatus::Added, _) => " (new)",
+                (FileStatus::Deleted, _) => " (deleted)",
+                (FileStatus::Renamed, _) => " (renamed)",
+                (FileStatus::Copied, _) => " (copied)",
+                (FileStatus::Modified, true) => " (binary)",
+                (FileStatus::Modified, false) => "",
+            };
+            screen.push(vec![
+                mark,
+                format!("diff --git a/{from} b/{}", file.path).cyan(),
+                dim(note),
+            ]);
+        }
+        Row::Hunk(index, hunk) => {
+            let Some(hunk) = file(index).and_then(|file| file.hunks.get(hunk)) else {
+                return Vec::new();
+            };
+            screen.push(vec![
+                mark,
+                format!(
+                    "@@ -{},{} +{},{} @@ ",
+                    hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+                )
+                .cyan(),
+                dimmed(hunk.section.as_deref().unwrap_or("")),
+            ]);
+        }
+        Row::Diff(index, hunk, line) => {
+            let Some(line) = file(index)
+                .and_then(|file| file.hunks.get(hunk))
+                .and_then(|hunk| hunk.lines.get(line))
+            else {
+                return Vec::new();
+            };
+            let (sigil, style) = match line.kind {
+                LineKind::Added => ("+", Style::new().fg(Color::Green)),
+                LineKind::Removed => ("-", Style::new().fg(Color::Red)),
+                LineKind::Context => (" ", Style::new()),
+            };
+            let (first, rest) = pieces(&line.text, view.wraps(), width - DIFF_TEXT);
+            screen.push(vec![
+                mark,
+                dimmed(number(line.old_no)),
+                dim(" "),
+                dimmed(number(line.new_no)),
+                dim(" │ "),
+                Span::styled(sigil, style),
+                " ".into(),
+                Span::styled(first, style),
+            ]);
+            for piece in rest {
+                screen.push(vec![
+                    dimmed(format!("{}… ", " ".repeat(DIFF_TEXT - 2))),
+                    Span::styled(piece, style),
+                ]);
+            }
+        }
+        Row::Top(comment) | Row::Card(comment) => {
+            card(
+                &mut screen,
+                thread,
+                &thread.comments[comment],
+                view.is_folded(comment),
+                mark,
+                view.width(),
+            );
+        }
+    }
+    screen.into_iter().map(Line::from).collect()
+}
+
+/// A comment as a card: who wrote it and how sure its place is, then the text. A closed
+/// card keeps one line.
+fn card<'t>(
+    screen: &mut Vec<Vec<Span<'t>>>,
+    thread: &'t AnchoredThread,
+    comment: &'t AnchoredComment,
+    folded: bool,
+    mark: Span<'static>,
+    width: u16,
+) {
+    let who = name(&comment.author);
+    let reply = comment
+        .in_reply_to
+        .as_ref()
+        .is_some_and(|parent| thread.comments.iter().any(|other| other.msgid == *parent));
+    let mut head = vec![mark];
+    if folded {
+        let first = comment
+            .text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        let room = usize::from(width).saturating_sub(4 + width_of(who) + 2);
+        head.push(dim("▸ "));
+        head.push(who.to_string().bold());
+        head.push(dim(": "));
+        head.push(Span::raw(cut(first, room)));
+        screen.push(head);
+        return;
+    }
+    let (confidence, color) = match comment.anchor.confidence() {
+        AnchorConfidence::High => ("high", Color::Green),
+        AnchorConfidence::Medium => ("medium", Color::Yellow),
+        AnchorConfidence::Low => ("low", Color::DarkGray),
+    };
+    head.push(dim(if reply { "╭ ↳ " } else { "╭ " }));
+    head.push(who.to_string().bold());
+    head.push(dim(" · "));
+    head.push(dimmed(date(comment.date)));
+    head.push(dim(" · "));
+    head.push(confidence.fg(color));
+    head.push(dimmed(format!(" ({})", reason(comment.anchor.reason()))));
+    match comment.anchor.target() {
+        AnchorTarget::Patch { patch_no, .. } => {
+            head.push(dimmed(format!(" · top of patch {patch_no}")));
+        }
+        AnchorTarget::Series { .. } => {}
+        _ => {}
+    }
+    screen.push(head);
+    for piece in wrap(&comment.text, usize::from(width) - CARD_TEXT) {
+        screen.push(vec![dim("  │ "), Span::raw(piece)]);
+    }
+    screen.push(vec![
+        dim("  ╰"),
+        dimmed("─".repeat(usize::from(width).saturating_sub(2))),
+    ]);
+}
+
+/// Why a comment sits where it does, for the head of its card.
+fn reason(reason: AnchorReason) -> &'static str {
+    match reason {
+        AnchorReason::UniqueQuote => "unique quote",
+        AnchorReason::ResolvedByContext => "placed by context",
+        AnchorReason::ReplyToComment => "reply to a comment",
+        AnchorReason::ContextTruncated => "quote cut with [...]",
+        AnchorReason::SameFileAmbiguity => "several matching lines in this file",
+        AnchorReason::TopPosting => "no quoted line",
+        AnchorReason::QuoteNotFound => "quote not found in the patch",
+        AnchorReason::AmbiguousQuote => "several matching lines",
+        AnchorReason::Unbound => "the series as a whole",
+    }
+}
+
+/// Per trailer tag of a series, how many different values it has. The trailers a patch
+/// carries itself and those given in reply count once each.
+fn trailer_counts(series: &SeriesSnapshot) -> Vec<(&str, usize)> {
+    let mut tags: Vec<(&str, BTreeSet<&str>)> = Vec::new();
+    let trailers = series
+        .trailers
+        .iter()
+        .chain(series.patches.iter().flat_map(|patch| &patch.trailers));
+    for trailer in trailers {
+        let at = tags
+            .iter()
+            .position(|(tag, _)| *tag == trailer.tag)
+            .unwrap_or_else(|| {
+                tags.push((&trailer.tag, BTreeSet::new()));
+                tags.len() - 1
+            });
+        tags[at].1.insert(&trailer.value);
+    }
+    tags.into_iter()
+        .map(|(tag, values)| (tag, values.len()))
+        .collect()
+}
+
+/// The line above the column: what is shown, and what the series has collected.
+pub fn overview<'t>(thread: &'t AnchoredThread, view: &View, width: u16) -> Line<'t> {
+    let series = thread.series.get(view.series());
+    let mut left = vec![dim(" ")];
+    if let Some(series) = series {
+        left.push(format!("v{} ", series.version).cyan().bold());
+        let subject = cut(&series.subject, usize::from(width) / 2).into_owned();
+        left.push(Span::styled(
+            subject,
+            Style::new().add_modifier(Modifier::BOLD),
+        ));
+        if series.patches.len() > 1 {
+            left.push(dimmed(format!(
+                "  · patch {} of {}",
+                view.patch() + 1,
+                series.patches.len()
+            )));
+        }
+    } else {
+        left.push(dim("no patch series in this thread"));
+    }
+    let mut right = Vec::new();
+    for (tag, count) in series.map(trailer_counts).unwrap_or_default() {
+        right.push(dim(" · "));
+        right.push(Span::raw(tag));
+        right.push(dim(" "));
+        right.push(count.to_string().bold());
+    }
+    bar(width, left, right)
+}
+
+/// The line below the column: how many comments the thread has and how sure each of their
+/// places is, then what the program is doing.
+pub fn status<'t>(thread: &'t AnchoredThread, state: Vec<Span<'t>>, width: u16) -> Line<'t> {
+    let mut counts = [0; 3];
+    for comment in &thread.comments {
+        counts[match comment.anchor.confidence() {
+            AnchorConfidence::Low => 0,
+            AnchorConfidence::Medium => 1,
+            AnchorConfidence::High => 2,
+        }] += 1;
+    }
+    let [low, medium, high] = counts;
+    let left = vec![
+        dim(" loreroll · "),
+        thread.comments.len().to_string().bold(),
+        dim(" comments · "),
+        high.to_string().fg(Color::Green),
+        dim(" high · "),
+        medium.to_string().fg(Color::Yellow),
+        dim(" medium · "),
+        low.to_string().fg(Color::DarkGray),
+        dim(" low "),
+    ];
+    bar(width, left, state)
+}
+
+/// One line of a bar: `left` from the left edge, `right` from the right.
+fn bar<'t>(width: u16, mut left: Vec<Span<'t>>, right: Vec<Span<'t>>) -> Line<'t> {
+    let width = usize::from(width);
+    let room = width.saturating_sub(spanned_width(&left));
+    let taken = spanned_width(&right);
+    if taken < room {
+        left.push(" ".repeat(room - taken).into());
+        left.extend(right);
+    } else {
+        // The two sides meet: only as much of the right one as is left of the line fits.
+        let style = right.first().map_or_else(Style::new, |span| span.style);
+        let text: String = right.iter().map(|span| span.content.as_ref()).collect();
+        left.push(Span::styled(cut(&text, room).into_owned(), style));
+    }
+    Line::from(left)
+}
+
+/// Every patch of the newest series as plain text, cards open: what the column shows, for a
+/// pipe or a file.
+pub fn dump(thread: &AnchoredThread, width: u16) -> String {
+    let mut view = View::new(thread);
+    view.fold_cards(thread, false);
+    let patches = thread
+        .series
+        .last()
+        .map_or(1, |series| series.patches.len());
+    let mut out = String::new();
+    for patch in 0..patches {
+        view.open_patch(thread, patch);
+        view.layout(thread, width, u16::MAX);
+        if patch > 0 {
+            out.push('\n');
+        }
+        for row in view.rows() {
+            for line in row_lines(&view, thread, *row, false) {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::fixture;
+    use crate::tui::view::MIN_WIDTH;
+
+    /// The first patch of the fixture, in a page `width` columns wide.
+    fn page(thread: &AnchoredThread, width: u16) -> View {
+        let mut view = View::new(thread);
+        view.layout(thread, width, 24);
+        view
+    }
+
+    fn texts(view: &View, thread: &AnchoredThread, row: Row, selected: bool) -> Vec<String> {
+        row_lines(view, thread, row, selected)
+            .iter()
+            .map(|line| line.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn lines_break_at_spaces_and_a_long_word_is_cut() {
+        assert_eq!(wrap("aaa bbb ccc", 7), ["aaa bbb", "ccc"]);
+        assert_eq!(wrap("abcdefgh", 3), ["abc", "def", "gh"]);
+        assert_eq!(wrap("", 7), [""]);
+        assert_eq!(wrap("one\ntwo", 7), ["one", "two"]);
+        assert_eq!(wrap("a\tb", 5), ["a   ", "b"], "a tab is four cells");
+    }
+
+    #[test]
+    fn an_ellipsis_marks_what_was_left_out() {
+        assert_eq!(cut("abc", 5), "abc");
+        assert_eq!(cut("abcdef", 4), "abc…");
+        assert_eq!(cut("中文中文", 5), "中文…", "a CJK character is two cells");
+        assert_eq!(cut("abcdef", 0), "…");
+    }
+
+    #[test]
+    fn dates_are_calendar_days_in_utc() {
+        assert_eq!(date(Some(0)), "1970-01-01");
+        assert_eq!(
+            date(Some(951_782_400)),
+            "2000-02-29",
+            "the leap day of a century leap year"
+        );
+        assert_eq!(date(None), "?");
+    }
+
+    #[test]
+    fn a_diff_line_shows_both_numbers_and_its_sigil() {
+        let thread = fixture::thread();
+        let view = page(&thread, 80);
+        assert_eq!(
+            texts(&view, &thread, Row::Diff(0, 0, 0), false),
+            ["    120       │ -     ret = frob_enable(f);"]
+        );
+        assert_eq!(
+            texts(&view, &thread, Row::Diff(0, 0, 5), false),
+            ["          124 │ +     }"]
+        );
+        assert_eq!(
+            texts(&view, &thread, Row::Diff(0, 0, 6), false),
+            ["    121   125 │       return 0;"]
+        );
+    }
+
+    #[test]
+    fn the_mark_names_the_selected_row() {
+        let thread = fixture::thread();
+        let view = page(&thread, 80);
+        let selected = texts(&view, &thread, Row::Diff(0, 0, 5), true);
+        assert_eq!(selected[0], "›         124 │ +     }");
+    }
+
+    #[test]
+    fn a_wide_diff_line_continues_on_the_next_line_in_a_narrow_page() {
+        let thread = fixture::thread();
+        let view = page(&thread, MIN_WIDTH);
+        let row = Row::Diff(0, 0, 3);
+        let lines = texts(&view, &thread, row, false);
+        assert!(lines.len() > 1, "{lines:?}");
+        assert!(lines[1].starts_with("                … "), "{:?}", lines[1]);
+        let at = view
+            .rows()
+            .iter()
+            .position(|found| *found == row)
+            .expect("the line is in the column");
+        assert_eq!(
+            view.end_of(at) - view.start_of(at),
+            lines.len() as u32,
+            "the row is as high as its lines"
+        );
+    }
+
+    #[test]
+    fn an_open_card_says_who_how_sure_and_what() {
+        let thread = fixture::thread();
+        let view = page(&thread, 80);
+        assert_eq!(
+            texts(&view, &thread, Row::Card(0), false),
+            [
+                "  ╭ Rev · 1970-01-01 · high (unique quote)".to_string(),
+                "  │ Needs a comment.".to_string(),
+                format!("  ╰{}", "─".repeat(78)),
+            ]
+        );
+        assert_eq!(
+            texts(&view, &thread, Row::Card(1), false)[0],
+            "  ╭ ↳ Rev · 1970-01-01 · high (reply to a comment)",
+            "a reply to a comment says so"
+        );
+        assert_eq!(
+            texts(&view, &thread, Row::Card(2), false)[0],
+            "  ╭ Rev · 1970-01-01 · medium (several matching lines in this file)"
+        );
+    }
+
+    #[test]
+    fn a_comment_on_a_whole_patch_names_the_patch() {
+        let thread = fixture::thread();
+        let mut view = page(&thread, 80);
+        view.show_patch(&thread, true);
+        assert_eq!(
+            texts(&view, &thread, Row::Top(3), false)[0],
+            "  ╭ Rev · 1970-01-01 · low (no quoted line) · top of patch 2"
+        );
+    }
+
+    #[test]
+    fn a_closed_card_keeps_its_first_words() {
+        let thread = fixture::thread();
+        let mut view = page(&thread, 80);
+        view.fold_cards(&thread, true);
+        assert_eq!(
+            texts(&view, &thread, Row::Card(0), false),
+            ["  ▸ Rev: Needs a comment."]
+        );
+    }
+
+    #[test]
+    fn the_patch_header_names_the_patch_and_its_author() {
+        let thread = fixture::thread();
+        let view = page(&thread, 80);
+        assert_eq!(
+            texts(&view, &thread, Row::PatchHeader, false),
+            ["  ── [PATCH 1/2] frob: check the return value  Dev <dev@example.org> · 1970-01-01"]
+        );
+    }
+
+    #[test]
+    fn the_overview_counts_each_trailer_value_once() {
+        let thread = fixture::thread();
+        let view = page(&thread, 100);
+        let overview = overview(&thread, &view, 100).to_string();
+        assert_eq!(overview.chars().count(), 100, "the bar fills the width");
+        assert!(
+            overview.starts_with(" v1 frob: check the return value  · patch 1 of 2"),
+            "{overview}"
+        );
+        assert!(
+            overview.ends_with("· Reviewed-by 1 · Signed-off-by 1"),
+            "{overview}"
+        );
+    }
+
+    #[test]
+    fn the_status_counts_comments_by_how_sure_their_places_are() {
+        let thread = fixture::thread();
+        let status = status(&thread, vec!["? for keys".into()], 80).to_string();
+        assert_eq!(status.chars().count(), 80);
+        assert!(
+            status.starts_with(" loreroll · 5 comments · 2 high · 1 medium · 2 low"),
+            "{status}"
+        );
+        assert!(status.ends_with("? for keys"), "{status}");
+    }
+
+    #[test]
+    fn plain_text_shows_every_patch_with_every_card_open() {
+        let thread = fixture::thread();
+        let text = dump(&thread, 100);
+        for expected in [
+            "── [PATCH 1/2] frob: check the return value",
+            "── [PATCH 2/2] frob: tell the user",
+            "│ Needs a comment.",
+            "│ Agreed, fixed in v2.",
+            "│ Which return is this?",
+            "│ Looks good, one thing below.",
+            "│ Nice series.",
+            "+         dev_err(dev, \"cannot enable\\n\");",
+            "+     int ret;",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
+    }
+}

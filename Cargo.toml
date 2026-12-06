@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/loreroll-core"]
+members = ["crates/loreroll-core", "crates/loreroll-cli"]
 
 [workspace.package]
 version = "0.0.0"

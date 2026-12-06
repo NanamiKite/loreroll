@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use crate::model::DiffFile;
 
 /// How long `git` may take with one question. Nothing asked of it here waits for a person
 /// or for the network.
@@ -319,6 +320,36 @@ impl Git {
         }
     }
 
+    /// The commit as `git show --root` writes it: its message, a zero byte, then its diff.
+    pub(crate) fn shown(&self, commit: &str) -> Result<Vec<u8>, Error> {
+        self.output(&[
+            "show",
+            "--root",
+            "--no-notes",
+            "--no-color",
+            "--format=%B%x00",
+            commit,
+        ])
+    }
+
+    /// The patch-id of the changes of `files`, as `git patch-id --stable` computes it from
+    /// the diff they make. `None` when they change nothing.
+    pub(crate) fn patch_id(&self, files: &[DiffFile]) -> Result<Option<String>, Error> {
+        let diff = crate::diff::as_diff(files);
+        let said = feed(
+            "git",
+            &["patch-id", "--stable"],
+            Some(diff.as_bytes()),
+            &self.root,
+            &self.env,
+            PATIENCE,
+        )?;
+        Ok(text(said)
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().next().map(str::to_string)))
+    }
+
     /// `git` with these arguments, and what it wrote to standard output.
     fn output(&self, args: &[&str]) -> Result<Vec<u8>, Error> {
         run("git", args, &self.root, &self.env, PATIENCE)
@@ -484,6 +515,18 @@ pub(crate) fn run(
     env: &BTreeMap<OsString, OsString>,
     patience: Duration,
 ) -> Result<Vec<u8>, Error> {
+    feed(program, args, None, dir, env, patience)
+}
+
+/// The same, given `input` to read from standard input.
+pub(crate) fn feed(
+    program: &str,
+    args: &[&str],
+    input: Option<&[u8]>,
+    dir: &Path,
+    env: &BTreeMap<OsString, OsString>,
+    patience: Duration,
+) -> Result<Vec<u8>, Error> {
     let command = format!("{program} {}", args.join(" "));
     let refused = |status: Option<i32>, message: String| Error::Command {
         command: command.clone(),
@@ -507,11 +550,24 @@ pub(crate) fn run(
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .envs(env)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| refused(None, format!("could not be run: {error}")))?;
+    if let Some(input) = input.map(<[u8]>::to_vec)
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        // Written from a thread of its own: a program that answers while it reads must not
+        // wait for its answer to be read.
+        thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
     // Both pipes are read as they fill, or a full one keeps the program from ending.
     let out = reader(child.stdout.take());
     let err = reader(child.stderr.take());

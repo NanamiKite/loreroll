@@ -8,7 +8,11 @@ use std::process::Command;
 
 use loreroll_core::b4::Refusal;
 use loreroll_core::git::TRACKING;
-use loreroll_core::local::{Series, Workspace, ask, find};
+use loreroll_core::local::{Series, Workspace, ask, find, patches};
+use loreroll_core::mail::parse_mbox;
+use loreroll_core::model::{DiffLineId, LineKind};
+use loreroll_core::project;
+use loreroll_core::series::Thread;
 
 use repo::{COVER, Repo};
 
@@ -338,4 +342,123 @@ fn a_series_whose_letter_is_the_last_commit_is_completed_by_b4() {
 
     assert_eq!(subjects(tip), ["tip: add a variable", "tip: return it"]);
     assert_eq!(tip.base_commit.as_deref(), Some(base.as_str()));
+}
+
+#[test]
+fn a_commit_is_read_as_the_patch_that_was_sent_of_it() {
+    let repo = Repo::new();
+    repo.base();
+    repo.git(&["checkout", "-q", "-b", "b4/probe"]);
+    repo.write("a.c", "a\nint ret;\n");
+    let commit = repo.commit(
+        "probe: add a variable\n\nThe variable is returned in the next patch.\n\n---\nA note kept while the series is edited.\n",
+    );
+    // A commit that changes nothing.
+    repo.commit("probe: say nothing\n\nSays nothing.\n");
+    repo.git(&["checkout", "-q", "main"]);
+    let git = repo.opened();
+
+    let local = patches(
+        &git,
+        &git.commits("main..b4/probe").expect("the commits are read"),
+    )
+    .expect("the patches are read");
+
+    assert_eq!(local.len(), 2);
+    let patch = &local[0];
+    assert_eq!(patch.commit, commit);
+    assert_eq!(patch.subject, "probe: add a variable");
+    assert_eq!(
+        patch.message,
+        ["The variable is returned in the next patch."]
+    );
+    assert_eq!(patch.notes, ["A note kept while the series is edited."]);
+    let [file] = &patch.files[..] else {
+        panic!("one file is changed: {:?}", patch.files)
+    };
+    assert_eq!(file.path, "a.c");
+    let [hunk] = &file.hunks[..] else {
+        panic!("one hunk changes it: {:?}", file.hunks)
+    };
+    let lines: Vec<(&str, u32)> = hunk
+        .lines
+        .iter()
+        .map(|line| {
+            let sigil = match line.kind {
+                LineKind::Context => " ",
+                LineKind::Added => "+",
+                LineKind::Removed => "-",
+            };
+            (sigil, line.id.get())
+        })
+        .collect();
+    assert_eq!(
+        hunk.lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "int ret;"]
+    );
+    assert_eq!(lines, [(" ", 0), ("+", 1)]);
+    assert_eq!(local[1].message, ["Says nothing."]);
+    assert!(local[1].files.is_empty() && local[1].patch_id.is_none());
+
+    // The patch as it is mailed is known for this commit by its patch-id alone.
+    let mail = repo.git(&["format-patch", "--stdout", "-1", &commit]);
+    let thread = Thread::new(parse_mbox(mail.as_bytes()).expect("the mail is read"))
+        .expect("the thread is read");
+    let mut next_id = DiffLineId::FIRST;
+    let sent = thread.build_series(&mut next_id);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].patches.len(), 1);
+    // The mail carries what stands under `---` in the commit first, and a diffstat after it.
+    assert_eq!(
+        sent[0].patches[0].notes[0],
+        "A note kept while the series is edited."
+    );
+    let ids = project::patch_ids(&git, &sent[0]).expect("the patch-ids are read");
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids[0], patch.patch_id);
+    assert!(ids[0].is_some());
+}
+
+#[test]
+fn a_patch_that_moved_with_a_rebase_is_still_the_same_patch() {
+    let repo = Repo::new();
+    let base: String = (1..=30).map(|n| format!("l{n}\n")).collect();
+    repo.write("a.c", &base);
+    repo.git(&["add", "."]);
+    repo.commit("base: start");
+    repo.git(&["checkout", "-q", "-b", "b4/probe"]);
+    repo.write("a.c", &base.replace("l20\n", "L20\n"));
+    let commit = repo.commit("probe: rename the twentieth line");
+    repo.git(&["checkout", "-q", "main"]);
+    let git = repo.opened();
+    let read = |branch: &str| {
+        patches(
+            &git,
+            &git.commits(&format!("main..{branch}"))
+                .expect("the commits are read"),
+        )
+        .expect("the patches are read")
+        .remove(0)
+    };
+    let before = read("b4/probe");
+
+    // Work went in above the change.
+    let above: String = (1..=5).map(|n| format!("n{n}\n")).collect();
+    repo.write("a.c", &format!("{above}{base}"));
+    repo.commit("base: more above");
+    repo.git(&["checkout", "-q", "b4/probe"]);
+    repo.git(&["rebase", "-q", "main"]);
+    let rebased = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["checkout", "-q", "main"]);
+    let after = read("b4/probe");
+
+    assert_ne!(commit, rebased);
+    assert_eq!(after.commit, rebased);
+    assert_eq!(before.files[0].hunks[0].new_start, 17);
+    assert_eq!(after.files[0].hunks[0].new_start, 22);
+    assert_eq!(before.patch_id, after.patch_id);
+    assert!(before.patch_id.is_some());
 }

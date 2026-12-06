@@ -400,3 +400,151 @@ fn confidence_orders_from_least_to_most_certain() {
     assert!(AnchorConfidence::Low < AnchorConfidence::Medium);
     assert!(AnchorConfidence::Medium < AnchorConfidence::High);
 }
+
+/// A version's comments, placed against the series on the branch, as `--json` prints them.
+const PLACED: &str = r#"{
+  "patches": [
+    {
+      "same": {
+        "patch_no": 1,
+        "local": 1
+      }
+    },
+    {
+      "changed": {
+        "patch_no": 2,
+        "local": 0
+      }
+    },
+    {
+      "gone": {
+        "patch_no": 3
+      }
+    }
+  ],
+  "comments": [
+    {
+      "comment": 0,
+      "place": {
+        "line": {
+          "local": 1,
+          "path": "drivers/frob.c",
+          "line": 7
+        }
+      },
+      "outdated": null
+    },
+    {
+      "comment": 1,
+      "place": {
+        "commit_message": {
+          "local": 0,
+          "section": "notes",
+          "line_no": 2
+        }
+      },
+      "outdated": null
+    },
+    {
+      "comment": 2,
+      "place": {
+        "file": {
+          "local": 0,
+          "path": "drivers/frob.h"
+        }
+      },
+      "outdated": "line_gone"
+    },
+    {
+      "comment": 3,
+      "place": {
+        "patch": {
+          "local": 0
+        }
+      },
+      "outdated": "line_ambiguous"
+    },
+    {
+      "comment": 4,
+      "place": {
+        "patch": {
+          "local": null
+        }
+      },
+      "outdated": "patch_gone"
+    },
+    {
+      "comment": 5,
+      "place": "series",
+      "outdated": null
+    }
+  ]
+}"#;
+
+#[test]
+fn a_projection_is_json_in_this_shape() {
+    use loreroll_core::model::DiffLineId;
+    use loreroll_core::project::{Outdated, PatchPlace, Place, Placed, Projection};
+
+    let projection = Projection {
+        patches: vec![
+            PatchPlace::Same {
+                patch_no: 1,
+                local: 1,
+            },
+            PatchPlace::Changed {
+                patch_no: 2,
+                local: 0,
+            },
+            PatchPlace::Gone { patch_no: 3 },
+        ],
+        comments: vec![
+            Placed {
+                comment: 0,
+                place: Place::Line {
+                    local: 1,
+                    path: String::from("drivers/frob.c"),
+                    line: DiffLineId::from(7),
+                },
+                outdated: None,
+            },
+            Placed {
+                comment: 1,
+                place: Place::CommitMessage {
+                    local: 0,
+                    section: MessageSection::Notes,
+                    line_no: 2,
+                },
+                outdated: None,
+            },
+            Placed {
+                comment: 2,
+                place: Place::File {
+                    local: 0,
+                    path: String::from("drivers/frob.h"),
+                },
+                outdated: Some(Outdated::LineGone),
+            },
+            Placed {
+                comment: 3,
+                place: Place::Patch { local: Some(0) },
+                outdated: Some(Outdated::LineAmbiguous),
+            },
+            Placed {
+                comment: 4,
+                place: Place::Patch { local: None },
+                outdated: Some(Outdated::PatchGone),
+            },
+            Placed {
+                comment: 5,
+                place: Place::Series,
+                outdated: None,
+            },
+        ],
+    };
+
+    let json = serde_json::to_string_pretty(&projection).expect("projection serializes");
+    assert_eq!(json, PLACED);
+    let back: Projection = serde_json::from_str(&json).expect("projection reads back");
+    assert_eq!(back, projection);
+}

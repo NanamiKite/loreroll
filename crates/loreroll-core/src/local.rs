@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::b4::{Refusal, ShowInfo, show_info};
+use crate::diff::{parse_diff, parse_patch};
 use crate::git::{Commit, Cover, Git, SentTag};
+use crate::model::{DiffFile, DiffLineId};
 
 /// A repository as the contributor works in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +64,55 @@ pub struct Sent {
     pub base_commit: Option<String>,
     /// The cover letter as sent.
     pub letter: Vec<String>,
+}
+
+/// One patch of a series as the branch holds it now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPatch {
+    pub commit: String,
+    pub subject: String,
+    /// The commit message without its title, one entry per line.
+    pub message: Vec<String>,
+    /// What stands between the first `---` and the end of the message. b4 keeps it there
+    /// while the series is worked on, and drops it when the series is sent.
+    pub notes: Vec<String>,
+    /// Diff line ids start at 0 in each patch.
+    pub files: Vec<DiffFile>,
+    /// As `git patch-id --stable` computes it from the commit's diff. Absent when the commit
+    /// changes nothing.
+    pub patch_id: Option<String>,
+}
+
+/// The commits of a series as patches, read through git.
+pub fn patches(git: &Git, commits: &[Commit]) -> Result<Vec<LocalPatch>, Error> {
+    commits
+        .iter()
+        .map(|commit| read_patch(git, commit))
+        .collect()
+}
+
+/// One commit as a patch. `git show` writes its message, a zero byte, then its diff.
+fn read_patch(git: &Git, commit: &Commit) -> Result<LocalPatch, Error> {
+    let shown = git.shown(&commit.id)?;
+    let shown = String::from_utf8_lossy(&shown);
+    let (message, diff) = shown.split_once('\0').unwrap_or(("", shown.as_ref()));
+    let mut next_id = DiffLineId::FIRST;
+    // The title is everything up to the first empty line of the message.
+    let prose: Vec<&str> = message
+        .lines()
+        .skip_while(|line| !line.trim().is_empty())
+        .collect();
+    let body = parse_patch(&prose, &mut next_id);
+    let lines: Vec<&str> = diff.lines().collect();
+    let files = parse_diff(&lines, &mut next_id);
+    Ok(LocalPatch {
+        commit: commit.id.clone(),
+        subject: commit.subject.clone(),
+        message: body.message,
+        notes: body.notes,
+        patch_id: git.patch_id(&files)?,
+        files,
+    })
 }
 
 /// Finds the series on the branches of the repository behind `git`, without asking b4. A

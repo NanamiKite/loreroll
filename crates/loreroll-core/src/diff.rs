@@ -30,6 +30,46 @@ pub fn parse_patch(lines: &[&str], next_id: &mut DiffLineId) -> PatchBody {
     }
 }
 
+/// The changes of `files` as `git diff` writes them, for `git patch-id`. It goes by the file
+/// names and by the lines of the hunks: not by blob names, line numbers or whitespace.
+pub(crate) fn as_diff(files: &[DiffFile]) -> String {
+    let mut diff = String::new();
+    for file in files {
+        let (before, after) = match file.status {
+            FileStatus::Added => (String::from("/dev/null"), format!("b/{}", file.path)),
+            FileStatus::Deleted => (format!("a/{}", file.path), String::from("/dev/null")),
+            _ => (
+                format!("a/{}", file.old_path.as_deref().unwrap_or(&file.path)),
+                format!("b/{}", file.path),
+            ),
+        };
+        diff.push_str(&format!(
+            "diff --git {before} {after}\n--- {before}\n+++ {after}\n"
+        ));
+        for hunk in &file.hunks {
+            diff.push_str(&format!(
+                "@@ -{},{} +{},{} @@{}\n",
+                hunk.old_start,
+                hunk.old_count,
+                hunk.new_start,
+                hunk.new_count,
+                hunk.section
+                    .as_deref()
+                    .map_or(String::new(), |section| format!(" {section}"))
+            ));
+            for line in &hunk.lines {
+                let sigil = match line.kind {
+                    LineKind::Context => ' ',
+                    LineKind::Added => '+',
+                    LineKind::Removed => '-',
+                };
+                diff.push_str(&format!("{sigil}{}\n", line.text));
+            }
+        }
+    }
+    diff
+}
+
 /// Blank lines around the prose are layout, not content.
 fn trimmed(lines: &[&str]) -> Vec<String> {
     let end = lines
@@ -194,7 +234,8 @@ pub(crate) fn quoted_hunk(line: &str) -> Option<(u32, u32, u32, u32)> {
     ))
 }
 
-fn parse_diff(lines: &[&str], next_id: &mut DiffLineId) -> Vec<DiffFile> {
+/// The files of a diff: its lines only, with no prose before them.
+pub fn parse_diff(lines: &[&str], next_id: &mut DiffLineId) -> Vec<DiffFile> {
     let mut files = Vec::new();
     let mut current: Option<FileBuilder> = None;
     let mut index = 0;

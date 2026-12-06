@@ -7,17 +7,21 @@ mod fixture;
 
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use loreroll_core::Error;
+use loreroll_core::git::Git;
+use loreroll_core::local::{self, Series};
 use loreroll_core::lore::{Cache, LoadInfo, LoreClient, Revalidate, load};
 use loreroll_core::model::AnchoredThread;
 use loreroll_core::model::ThreadOrigin;
+use loreroll_core::review::{self, Sources};
 use loreroll_core::store::Store;
 use tui::render::printable;
 
-use args::{Command, Open};
+use args::{Command, Open, Status};
 
 /// Width of the text printed when there is no terminal to draw on.
 const TEXT_WIDTH: u16 = 100;
@@ -63,6 +67,7 @@ fn main() -> ExitCode {
         Command::Help => print(args::HELP),
         Command::Version => print(concat!("loreroll ", env!("CARGO_PKG_VERSION"))),
         Command::Open(open) => open_thread(open),
+        Command::Status(status) => show_status(status),
     }
 }
 
@@ -81,21 +86,10 @@ fn open_thread(open: Open) -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    let revalidate = || {
-        if open.refresh {
-            Revalidate::Always
-        } else {
-            Revalidate::WhenStale
-        }
-    };
+    let asks = asks_again(open.refresh);
     if !open.json && io::stdout().is_terminal() {
-        let cache = Arc::new(cache_for(&open));
-        return match tui::run(
-            Arc::new(LoreClient::new()),
-            open.source,
-            cache,
-            revalidate(),
-        ) {
+        let cache = Arc::new(cache_for(&open.cache_dir));
+        return match tui::run(Arc::new(LoreClient::new()), open.source, cache, asks) {
             Ok(tui::Outcome::Quit) => ExitCode::SUCCESS,
             Ok(tui::Outcome::Signal(signal)) => {
                 ExitCode::from((128 + signal).clamp(128, 255) as u8)
@@ -103,31 +97,127 @@ fn open_thread(open: Open) -> ExitCode {
             Err(failure) => complain(&failure),
         };
     }
-    let cache = cache_for(&open);
+    let cache = cache_for(&open.cache_dir);
     let client = LoreClient::new();
-    match load(
-        &client,
-        &open.source,
-        cache.as_ref(),
-        revalidate(),
-        &mut |_| {},
-    ) {
+    match load(&client, &open.source, cache.as_ref(), asks, &mut |_| {}) {
         Ok((thread, info)) => shown(&open, &thread, &info),
         Err(error) if open.json => refused(&error.into()),
         Err(error) => complain(&error.into()),
     }
 }
 
-/// Where copies of threads are kept, for a thread on the archive: the directory given, or
-/// else the user's cache directory, with the user's state file as the index of it.
-fn cache_for(open: &Open) -> Option<Cache> {
-    if !matches!(open.source, ThreadOrigin::Lore(_)) {
-        return None;
-    }
-    match &open.cache_dir {
+/// Where copies of threads are kept: the directory given, or else the user's cache
+/// directory, with the user's state file as the index of it. `None` when none can be had.
+fn cache_for(dir: &Option<PathBuf>) -> Option<Cache> {
+    match dir {
         Some(dir) => Store::user().ok().map(|store| Cache::new(dir, store)),
         None => Cache::user(),
     }
+}
+
+/// When a thread the cache holds is asked about again.
+fn asks_again(refresh: bool) -> Revalidate {
+    if refresh {
+        Revalidate::Always
+    } else {
+        Revalidate::WhenStale
+    }
+}
+
+/// Reads the series around the current directory and tells of each what b4 and the archive
+/// say: as JSON when asked, as text otherwise.
+fn show_status(asked: Status) -> ExitCode {
+    let survey = match survey(&asked) {
+        Ok(survey) => survey,
+        Err(failure) => return complain(&failure),
+    };
+    let series = survey
+        .workspace
+        .series
+        .iter()
+        .zip(&survey.read)
+        .map(|(series, read)| report::Found::of(series, read, &survey.workspace.root))
+        .collect();
+    let unreadable = survey
+        .workspace
+        .unreadable
+        .iter()
+        .map(|unreadable| report::Unreadable {
+            branch: &unreadable.branch,
+            reason: &unreadable.reason,
+        })
+        .collect();
+    let status = report::Status::new(
+        &survey.workspace.root,
+        survey.workspace.current.as_deref(),
+        series,
+        unreadable,
+    );
+    if asked.json {
+        match status.json() {
+            Ok(text) => print(&text),
+            Err(error) => complain(&io::Error::other(error).into()),
+        }
+    } else {
+        print(&status.text())
+    }
+}
+
+/// The repository around the current directory, with what was read of each of its series.
+struct Survey {
+    workspace: local::Workspace,
+    /// Of each series, in the workspace's order.
+    read: Vec<report::Read>,
+}
+
+fn survey(asked: &Status) -> Result<Survey, Failure> {
+    let git = Git::at(&std::env::current_dir()?)?;
+    let mut workspace = local::find(&git)?;
+    for series in &mut workspace.series {
+        // What only b4 knows is asked of b4. A refusal stays with the series: the rest is
+        // read all the same.
+        let _ = local::ask(&git, series);
+    }
+    let client = LoreClient::new();
+    let cache = cache_for(&asked.cache_dir);
+    let store = Store::user().ok();
+    let sources = Sources {
+        git: &git,
+        client: &client,
+        cache: cache.as_ref(),
+        store: store.as_ref(),
+        revalidate: asks_again(asked.refresh),
+    };
+    let mut read = Vec::new();
+    for series in &workspace.series {
+        read.push(read_series(series, &sources)?);
+    }
+    Ok(Survey { workspace, read })
+}
+
+/// The patches of the series and, when it sent a version, the review of the last one.
+fn read_series(series: &Series, sources: &Sources<'_>) -> Result<report::Read, Failure> {
+    // The tags say what was sent. The cover letter says where, and remembers versions the
+    // tags do not.
+    let sent = series
+        .sent
+        .last()
+        .map(|sent| sent.version)
+        .or_else(|| series.versions().last().copied());
+    let Some(version) = sent else {
+        let patches = local::patches(sources.git, &series.patches)?;
+        return Ok(report::Read::unreviewed(patches, None, None));
+    };
+    let reviewed = series
+        .thread_of(version)
+        .and_then(|where_at| review::review(series, version, &where_at, sources, &mut |_| {}));
+    Ok(match reviewed {
+        Ok(review) => report::Read::reviewed(review),
+        Err(error) => {
+            let patches = local::patches(sources.git, &series.patches)?;
+            report::Read::unreviewed(patches, Some(version), Some(error.to_string()))
+        }
+    })
 }
 
 fn shown(open: &Open, thread: &AnchoredThread, info: &LoadInfo) -> ExitCode {

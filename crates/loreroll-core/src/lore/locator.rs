@@ -1,7 +1,7 @@
 //! Where a thread is: its instance, its inbox and the Message-ID that leads to it.
 
 use crate::Error;
-use crate::lore::{DEFAULT_BASE_URL, DEFAULT_INBOX};
+use crate::lore::{DEFAULT_INBOX, base_url};
 use crate::mail::clean_msgid;
 use crate::model::{LoreLocator, MsgId};
 
@@ -44,7 +44,7 @@ pub fn parse_locator(input: &str) -> Result<LoreLocator, Error> {
     let msgid = msgid_in(input).filter(|_| !input.contains('/'));
     msgid
         .map(|msgid| LoreLocator {
-            base_url: DEFAULT_BASE_URL.to_string(),
+            base_url: base_url(),
             inbox: DEFAULT_INBOX.to_string(),
             msgid,
         })

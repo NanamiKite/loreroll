@@ -1,0 +1,278 @@
+//! A series as its branch holds it, with the review of one sent version placed on it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::Error;
+use crate::git::Git;
+use crate::local::{LocalPatch, Series, patches};
+use crate::lore::{Cache, LoreClient, Revalidate, Stage, load};
+use crate::model::{
+    Anchor, AnchorReason, AnchoredComment, AnchoredThread, LoreLocator, MsgId, PatchFallback,
+    PatchLine, PatchSnapshot, SeriesSnapshot, ThreadOrigin,
+};
+use crate::project::{Place, Placed, Projection, on_series, patch_ids, project};
+use crate::store::Store;
+
+/// A series as its branch holds it, with the review of one sent version placed on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Review {
+    /// The title of the cover letter.
+    pub subject: String,
+    /// The version the branch is working towards: one more than the last one sent.
+    pub revision: u32,
+    /// The patches as the branch holds them, oldest first.
+    pub local: Vec<LocalPatch>,
+    /// The version whose review this is.
+    pub version: u32,
+    /// Its thread, as the archive holds it.
+    pub thread: AnchoredThread,
+    /// Where each of its comments stands on the branch.
+    pub projection: Projection,
+    /// The comments that are ticked as seen to, by Message-ID.
+    pub ticked: BTreeSet<MsgId>,
+    /// Why the thread is not the archive's latest word, when it is not.
+    pub notice: Option<String>,
+}
+
+/// What a review comes to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    pub version: u32,
+    /// The Message-ID the thread of the version is under.
+    pub msgid: MsgId,
+    /// The comments made on the version.
+    pub comments: usize,
+    /// Of them, the ones ticked as seen to.
+    pub ticked: usize,
+    /// Of them, the ones that cannot stand where they were sent.
+    pub outdated: usize,
+    /// Per tag, how many different trailers the version collected.
+    pub trailers: BTreeMap<String, usize>,
+}
+
+/// What a review is read with.
+#[derive(Clone, Copy)]
+pub struct Sources<'a> {
+    /// The repository the series is in.
+    pub git: &'a Git,
+    /// The archive the thread comes from.
+    pub client: &'a LoreClient,
+    /// Where the thread is kept between runs, when it is.
+    pub cache: Option<&'a Cache>,
+    /// Where the ticks are kept, when they are.
+    pub store: Option<&'a Store>,
+    /// Whether a thread in the cache is asked about again.
+    pub revalidate: Revalidate,
+}
+
+/// Brings in the review of `version` of the series and places it on the patches of the
+/// branch. The thread is read from `where_at`, and `report` hears of each stage as it starts.
+pub fn review(
+    series: &Series,
+    version: u32,
+    where_at: &LoreLocator,
+    sources: &Sources<'_>,
+    report: &mut dyn FnMut(Stage),
+) -> Result<Review, Error> {
+    let local = patches(sources.git, &series.patches)?;
+    let (thread, info) = load(
+        sources.client,
+        &ThreadOrigin::Lore(where_at.clone()),
+        sources.cache,
+        sources.revalidate,
+        report,
+    )?;
+    let at = thread
+        .series
+        .iter()
+        .rposition(|sent| sent.version == version)
+        .ok_or(Error::NoVersion { version })?;
+    let sent = &thread.series[at];
+    let ids = patch_ids(sources.git, sent)?;
+    let comments = thread
+        .comments
+        .iter()
+        .enumerate()
+        .filter(|(_, comment)| on_series(comment, at));
+    let projection = project(sent, &ids, &local, comments);
+    let ticked = match sources.store {
+        Some(store) => store.ticked(series.key(), version)?,
+        None => BTreeSet::new(),
+    };
+    Ok(Review {
+        subject: series.subject().to_string(),
+        revision: series.cover.tracking.series.revision,
+        local,
+        version,
+        thread,
+        projection,
+        ticked,
+        notice: info.error,
+    })
+}
+
+impl Review {
+    /// The sent version the review is of, and where it is in the thread.
+    fn sent(&self) -> Option<(&SeriesSnapshot, usize)> {
+        let at = self
+            .thread
+            .series
+            .iter()
+            .rposition(|sent| sent.version == self.version)?;
+        Some((&self.thread.series[at], at))
+    }
+
+    /// What the review comes to.
+    pub fn summary(&self) -> Summary {
+        let mut trailers: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        if let Some((sent, _)) = self.sent() {
+            let said = sent
+                .trailers
+                .iter()
+                .chain(sent.patches.iter().flat_map(|patch| &patch.trailers));
+            for trailer in said {
+                trailers
+                    .entry(trailer.tag.clone())
+                    .or_default()
+                    .insert(trailer.value.as_str());
+            }
+        }
+        let comments = &self.projection.comments;
+        let ticked = comments
+            .iter()
+            .filter(|placed| {
+                self.ticked
+                    .contains(&self.thread.comments[placed.comment].msgid)
+            })
+            .count();
+        let outdated = comments
+            .iter()
+            .filter(|placed| placed.outdated.is_some())
+            .count();
+        Summary {
+            version: self.version,
+            msgid: match &self.thread.origin {
+                ThreadOrigin::Lore(locator) => locator.msgid.clone(),
+                _ => MsgId::new(""),
+            },
+            comments: comments.len(),
+            ticked,
+            outdated,
+            trailers: trailers
+                .into_iter()
+                .map(|(tag, values)| (tag, values.len()))
+                .collect(),
+        }
+    }
+
+    /// The series as the branch holds it, with the comments of the version standing where they
+    /// do on it: the form a column shows.
+    pub fn on_branch(&self) -> AnchoredThread {
+        let Some((sent, at)) = self.sent() else {
+            return AnchoredThread {
+                origin: self.thread.origin.clone(),
+                series: Vec::new(),
+                comments: Vec::new(),
+            };
+        };
+        // The patch the branch holds in the place of the one that was sent.
+        let number = |local: usize| u16::try_from(local + 1).unwrap_or(u16::MAX);
+        let patches: Vec<PatchSnapshot> = self
+            .local
+            .iter()
+            .enumerate()
+            .map(|(local, patch)| {
+                // What was said of the patch as it was sent hangs on it, trailers included.
+                let was = self
+                    .projection
+                    .patches
+                    .iter()
+                    .zip(&sent.patches)
+                    .find(|(place, _)| place.local() == Some(local))
+                    .map(|(_, was)| was);
+                PatchSnapshot {
+                    patch_no: number(local),
+                    // A commit has no Message-ID until it is mailed.
+                    msgid: MsgId::new(""),
+                    subject: patch.subject.clone(),
+                    author: patch.author.clone().into(),
+                    date: patch.date,
+                    message: patch.message.clone(),
+                    notes: patch.notes.clone(),
+                    trailers: was.map(|was| was.trailers.clone()).unwrap_or_default(),
+                    files: patch.files.clone(),
+                }
+            })
+            .collect();
+        let series = u16::try_from(at).unwrap_or(u16::MAX);
+        let comments = self
+            .projection
+            .comments
+            .iter()
+            .map(|placed| self.on(placed, series, number))
+            .collect();
+        AnchoredThread {
+            origin: self.thread.origin.clone(),
+            series: vec![SeriesSnapshot {
+                root: sent.root.clone(),
+                change_id: sent.change_id.clone(),
+                base_commit: sent.base_commit.clone(),
+                version: self.revision,
+                expected_patches: u16::try_from(patches.len()).map_or(u32::MAX, u32::from),
+                subject: self.subject.clone(),
+                trailers: sent.trailers.clone(),
+                patches,
+            }],
+            comments,
+        }
+    }
+
+    /// The comment as it was made, standing where it does on the branch.
+    fn on(&self, placed: &Placed, series: u16, number: impl Fn(usize) -> u16) -> AnchoredComment {
+        let was = &self.thread.comments[placed.comment];
+        let mut on = was.clone();
+        on.anchor = match &placed.place {
+            Place::Line { local, path, line } => was.anchor.on_line(
+                series,
+                number(*local),
+                PatchLine::Diff {
+                    path: path.clone(),
+                    line: *line,
+                },
+            ),
+            Place::CommitMessage {
+                local,
+                section,
+                line_no,
+            } => was.anchor.on_line(
+                series,
+                number(*local),
+                PatchLine::Message {
+                    section: *section,
+                    line_no: *line_no,
+                },
+            ),
+            Place::File { local, path } => Anchor::file(series, number(*local), path.clone()),
+            // A comment that stood at the top of a patch stands at the top of what is left
+            // of it.
+            Place::Patch { local: Some(local) } => {
+                Anchor::patch(series, number(*local), fallback(was.anchor.reason()))
+            }
+            // A patch that is gone has no top left: the one of the series stands in.
+            Place::Patch { local: None } => Anchor::series(Some(series)),
+            Place::Series => Anchor::series(Some(series)),
+        };
+        on
+    }
+}
+
+/// Why a comment that stands at the top of a patch does.
+fn fallback(reason: AnchorReason) -> PatchFallback {
+    match reason {
+        AnchorReason::TopPosting => PatchFallback::TopPosting,
+        AnchorReason::AmbiguousQuote => PatchFallback::AmbiguousQuote,
+        _ => PatchFallback::QuoteNotFound,
+    }
+}

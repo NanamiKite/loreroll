@@ -1,8 +1,13 @@
 //! What `--json` prints.
 
+use std::path::Path;
+
 use serde::Serialize;
 
+use loreroll_core::b4::ShowInfo;
+use loreroll_core::local::{LocalPatch, Series};
 use loreroll_core::model::AnchoredThread;
+use loreroll_core::review::{Review, Summary};
 use loreroll_core::{ENGINE_REVISION, Error, SCHEMA_VERSION};
 
 use crate::Failure;
@@ -83,5 +88,427 @@ fn kind(error: &Error) -> &'static str {
         Error::State { .. } => "state",
         Error::Branch { .. } => "branch",
         Error::Command { .. } => "command",
+        Error::Unrecorded { .. } => "unrecorded",
+        Error::NoVersion { .. } => "no_version",
+    }
+}
+
+/// The series of a repository, as one JSON document.
+#[derive(Serialize)]
+pub struct Status<'a> {
+    schema_version: u16,
+    engine_revision: u32,
+    /// The top level of the work tree loreroll was started in.
+    pub root: &'a Path,
+    /// The branch checked out there.
+    pub current: Option<&'a str>,
+    pub series: Vec<Found<'a>>,
+    /// Branches b4 manages whose cover letter cannot be read, and why.
+    pub unreadable: Vec<Unreadable<'a>>,
+}
+
+impl<'a> Status<'a> {
+    pub fn new(
+        root: &'a Path,
+        current: Option<&'a str>,
+        series: Vec<Found<'a>>,
+        unreadable: Vec<Unreadable<'a>>,
+    ) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            engine_revision: ENGINE_REVISION,
+            root,
+            current,
+            series,
+            unreadable,
+        }
+    }
+
+    /// The document as one JSON text.
+    pub fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// The same, as lines for a terminal or a pipe, with no newline after the last.
+    pub fn text(&self) -> String {
+        let mut lines = Vec::new();
+        match self.current {
+            Some(current) => lines.push(format!("{} on {current}", self.root.display())),
+            None => lines.push(format!(
+                "{} with no branch checked out",
+                self.root.display()
+            )),
+        }
+        for found in &self.series {
+            let mut stood = Vec::new();
+            if found.elsewhere {
+                stood.push(String::from("in a work tree of its own"));
+            }
+            if found.dirty {
+                stood.push(String::from("with changes not committed"));
+            }
+            let stood = if stood.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", stood.join(", "))
+            };
+            lines.push(format!(
+                "{} v{} {}{stood}",
+                found.branch,
+                found.revision,
+                plural(found.patches.len(), "patch", "patches")
+            ));
+            for patch in &found.patches {
+                lines.push(format!(
+                    "  {} {}",
+                    &patch.commit[..patch.commit.len().min(7)],
+                    patch.subject
+                ));
+            }
+            if let Some(info) = found.b4 {
+                let wants = wants(info);
+                if !wants.is_empty() {
+                    lines.push(format!("  b4: {}", wants.join("; ")));
+                }
+            }
+            if let Some(why) = found.refused {
+                lines.push(format!("  b4 said nothing: {why}"));
+            }
+            match (found.sent, &found.review) {
+                (None, _) => lines.push(String::from("  not sent yet")),
+                (Some(_), Some(review)) => {
+                    let mut said = vec![plural(review.comments, "comment", "comments")];
+                    if review.ticked > 0 {
+                        said.push(format!("{} ticked", review.ticked));
+                    }
+                    if review.outdated > 0 {
+                        said.push(format!("{} outdated", review.outdated));
+                    }
+                    for (tag, of) in &review.trailers {
+                        said.push(format!("{tag}: {of}"));
+                    }
+                    lines.push(format!(
+                        "  review of v{}: {}",
+                        review.version,
+                        said.join(", ")
+                    ));
+                }
+                (Some(version), None) => {
+                    let why = found.unreviewed.unwrap_or("it was not read");
+                    lines.push(format!(
+                        "  the review of v{version} could not be read: {why}"
+                    ));
+                }
+            }
+            if let Some(notice) = found.notice {
+                lines.push(format!("  {notice}"));
+            }
+        }
+        for unreadable in &self.unreadable {
+            lines.push(format!(
+                "{}: its cover letter cannot be read: {}",
+                unreadable.branch, unreadable.reason
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+#[derive(Serialize)]
+pub struct Unreadable<'a> {
+    pub branch: &'a str,
+    pub reason: &'a str,
+}
+
+/// A series as the repository holds it, with what was read of it.
+#[derive(Serialize)]
+pub struct Found<'a> {
+    /// The branch the series is on, as b4 names it.
+    pub branch: &'a str,
+    /// The change-id the series carries, when it carries one.
+    pub change_id: Option<&'a str>,
+    /// The title of the cover letter.
+    pub title: &'a str,
+    /// The version the series is working towards: one more than the last one sent.
+    pub revision: u32,
+    /// The patches as the branch holds them, oldest first.
+    pub patches: Vec<Patch<'a>>,
+    /// The branch is checked out in a work tree other than the one loreroll was started in.
+    pub elsewhere: bool,
+    /// That work tree has changes to tracked files that were not committed.
+    pub dirty: bool,
+    /// What b4 says of the series: `None` when it said nothing, which `refused` says why.
+    pub b4: Option<&'a ShowInfo>,
+    pub refused: Option<&'a str>,
+    /// The version sent last, when one was.
+    pub sent: Option<u32>,
+    /// What the review of that version comes to: `None` when none was sent or it could not
+    /// be read, which `unreviewed` says why.
+    pub review: Option<Summary>,
+    pub unreviewed: Option<&'a str>,
+    /// Why the thread the review was read from is not the archive's latest word, when it is
+    /// not.
+    pub notice: Option<&'a str>,
+}
+
+impl<'a> Found<'a> {
+    /// The series with what was read of it. `root` is the work tree loreroll was started in.
+    pub fn of(series: &'a Series, read: &'a Read, root: &Path) -> Self {
+        let tracking = &series.cover.tracking.series;
+        Self {
+            branch: &series.branch,
+            change_id: tracking.change_id.as_deref(),
+            title: series.subject(),
+            revision: tracking.revision,
+            patches: read
+                .patches()
+                .iter()
+                .map(|patch| Patch {
+                    commit: &patch.commit,
+                    subject: &patch.subject,
+                    author: &patch.author,
+                    date: patch.date,
+                    files: patch.files.iter().map(|file| file.path.as_str()).collect(),
+                })
+                .collect(),
+            elsewhere: series.worktree.as_deref().is_some_and(|at| at != root),
+            dirty: series.dirty,
+            b4: series.said.as_ref(),
+            refused: series.unsaid.as_deref(),
+            sent: read.sent,
+            review: read.review.as_ref().map(Review::summary),
+            unreviewed: read.unreviewed.as_deref(),
+            notice: read
+                .review
+                .as_ref()
+                .and_then(|review| review.notice.as_deref()),
+        }
+    }
+}
+
+/// A patch as the branch holds it.
+#[derive(Serialize)]
+pub struct Patch<'a> {
+    pub commit: &'a str,
+    pub subject: &'a str,
+    /// Name and address, as `Name <address>`.
+    pub author: &'a str,
+    /// Author date as unix seconds.
+    pub date: Option<i64>,
+    pub files: Vec<&'a str>,
+}
+
+/// What was read of one series.
+pub struct Read {
+    /// The patches as the branch holds them, for a series whose review was not read: the
+    /// review carries its own.
+    patches: Vec<LocalPatch>,
+    /// The version sent last, when one was.
+    sent: Option<u32>,
+    /// The review of that version, when it was read.
+    review: Option<Review>,
+    /// Why it could not be read, when it could not.
+    unreviewed: Option<String>,
+}
+
+impl Read {
+    /// A series with the review of the version it sent last.
+    pub fn reviewed(review: Review) -> Self {
+        Self {
+            patches: Vec::new(),
+            sent: Some(review.version),
+            review: Some(review),
+            unreviewed: None,
+        }
+    }
+
+    /// A series without one. `sent` is the version sent last, when one was, and `why` why
+    /// its review could not be read.
+    pub fn unreviewed(patches: Vec<LocalPatch>, sent: Option<u32>, why: Option<String>) -> Self {
+        Self {
+            patches,
+            sent,
+            review: None,
+            unreviewed: why,
+        }
+    }
+
+    /// The patches as the branch holds them, oldest first.
+    fn patches(&self) -> &[LocalPatch] {
+        self.review
+            .as_ref()
+            .map_or(&self.patches, |review| &review.local)
+    }
+}
+
+/// What b4 asks to be done to a series before it can be sent.
+fn wants(info: &ShowInfo) -> Vec<&'static str> {
+    let mut wants = Vec::new();
+    if info.needs_editing {
+        wants.push("cover letter to edit");
+    }
+    if info.needs_recipients {
+        wants.push("recipients to collect");
+    }
+    if info.needs_auto_to_cc {
+        wants.push("recipients to collect with --auto-to-cc");
+    }
+    if info.has_prerequisites {
+        wants.push("prerequisite series to be merged first");
+    }
+    if info.needs_checking {
+        wants.push("patch checks to run");
+    }
+    if info.needs_checking_deps {
+        wants.push("dependencies to check");
+    }
+    if info.preflight_checks_failing {
+        wants.push("patch checks failing");
+    }
+    wants
+}
+
+/// `1 patch`, `2 patches`.
+fn plural(count: usize, one: &str, many: &str) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{count} {many}")
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use loreroll_core::model::MsgId;
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn patch(commit: &'static str, subject: &'static str) -> Patch<'static> {
+        Patch {
+            commit,
+            subject,
+            author: "Probe <probe@example.org>",
+            date: Some(0),
+            files: vec!["a.c"],
+        }
+    }
+
+    fn found(branch: &'static str, patches: Vec<Patch<'static>>) -> Found<'static> {
+        Found {
+            branch,
+            change_id: None,
+            title: "probe: a series",
+            revision: 3,
+            patches,
+            elsewhere: false,
+            dirty: false,
+            b4: None,
+            refused: None,
+            sent: None,
+            review: None,
+            unreviewed: None,
+            notice: None,
+        }
+    }
+
+    #[test]
+    fn the_status_is_json_in_this_shape() {
+        let status = Status::new(
+            Path::new("/home/probe/w"),
+            Some("main"),
+            vec![found(
+                "b4/probe",
+                vec![patch("0123456789abcdef", "probe: one")],
+            )],
+            vec![Unreadable {
+                branch: "b4/damaged",
+                reason: "the tracking is not JSON",
+            }],
+        );
+        assert_eq!(
+            status.json().expect("JSON"),
+            r#"{
+  "schema_version": 1,
+  "engine_revision": 2,
+  "root": "/home/probe/w",
+  "current": "main",
+  "series": [
+    {
+      "branch": "b4/probe",
+      "change_id": null,
+      "title": "probe: a series",
+      "revision": 3,
+      "patches": [
+        {
+          "commit": "0123456789abcdef",
+          "subject": "probe: one",
+          "author": "Probe <probe@example.org>",
+          "date": 0,
+          "files": [
+            "a.c"
+          ]
+        }
+      ],
+      "elsewhere": false,
+      "dirty": false,
+      "b4": null,
+      "refused": null,
+      "sent": null,
+      "review": null,
+      "unreviewed": null,
+      "notice": null
+    }
+  ],
+  "unreadable": [
+    {
+      "branch": "b4/damaged",
+      "reason": "the tracking is not JSON"
+    }
+  ]
+}"#
+        );
+    }
+
+    #[test]
+    fn the_status_is_lines_that_say_what_each_series_comes_to() {
+        let mut reviewed = found("b4/probe", vec![patch("0123456789abcdef", "probe: one")]);
+        reviewed.sent = Some(2);
+        reviewed.review = Some(Summary {
+            version: 2,
+            msgid: MsgId::new("cover-v2@example.org"),
+            comments: 5,
+            ticked: 1,
+            outdated: 2,
+            trailers: BTreeMap::from([
+                (String::from("Fixes"), 1),
+                (String::from("Reviewed-by"), 2),
+            ]),
+        });
+        let mut unread = found("b4/other", vec![]);
+        unread.sent = Some(1);
+        unread.unreviewed = Some("the cover letter does not say where the thread of v1 is");
+        let text = Status::new(
+            Path::new("/home/probe/w"),
+            Some("main"),
+            vec![reviewed, unread, found("b4/new", vec![])],
+            vec![],
+        )
+        .text();
+        assert_eq!(
+            text,
+            concat!(
+                "/home/probe/w on main\n",
+                "b4/probe v3 1 patch\n",
+                "  0123456 probe: one\n",
+                "  review of v2: 5 comments, 1 ticked, 2 outdated, Fixes: 1, Reviewed-by: 2\n",
+                "b4/other v3 0 patches\n",
+                "  the review of v1 could not be read: the cover letter does not say where the ",
+                "thread of v1 is\n",
+                "b4/new v3 0 patches\n",
+                "  not sent yet",
+            )
+        );
     }
 }

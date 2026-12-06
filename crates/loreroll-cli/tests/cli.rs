@@ -6,6 +6,7 @@ mod archive;
 mod mbox;
 
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use archive::{Answer, Archive, PATCH, gzipped};
@@ -25,10 +26,22 @@ fn run(args: &[&str], stdin: &[u8]) -> Output {
 
 #[allow(clippy::expect_used)]
 fn run_with(args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> Output {
+    run_from(
+        &std::env::current_dir().expect("a directory to run in"),
+        args,
+        stdin,
+        env,
+    )
+}
+
+/// The same, with `dir` as the directory the program is started in.
+#[allow(clippy::expect_used)]
+fn run_from(dir: &Path, args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> Output {
     // A run with no directories of its own keeps its copies and its state under one of the
     // test's. Without a home in the environment the user's own is found all the same.
     let scratch = tempfile::tempdir().expect("a directory for the run");
     let mut child = Command::new(EXE)
+        .current_dir(dir)
         .args(args)
         .env_clear()
         .env("XDG_CACHE_HOME", scratch.path())
@@ -400,5 +413,227 @@ fn without_a_state_dir_the_users_state_directory_is_used() {
             .join("loreroll.db")
             .is_file(),
         "the index of the cache lives under `loreroll/` in the user's state directory"
+    );
+}
+
+/// The cover letter as b4 leaves it once v1 was sent: working towards v2, and remembering
+/// that v1 went out under the patch's Message-ID.
+const COVER_SENT: &str = "frobnicator: check the return value
+
+A series.
+
+--- b4-submit-tracking ---
+# This section is used internally by b4 prep for tracking purposes.
+{
+  \"series\": {
+    \"revision\": 2,
+    \"change-id\": \"20261207-frobnicator-dfecd3601f64\",
+    \"prefixes\": [],
+    \"history\": {\"v1\": [\"p1@example.org\"]}
+  }
+}
+";
+
+/// The cover letter as b4 writes it before anything was sent.
+const COVER_UNSENT: &str = "frobnicator: check the return value
+
+A series.
+
+--- b4-submit-tracking ---
+# This section is used internally by b4 prep for tracking purposes.
+{
+  \"series\": {
+    \"revision\": 1,
+    \"change-id\": \"20261207-frobnicator-dfecd3601f64\",
+    \"prefixes\": []
+  }
+}
+";
+
+/// A repository with a series on `b4/probe`: the cover letter `cover`, and when `patched` a
+/// patch that changes `a.c` as the mail in [`mbox::thread`] does. `main` is left checked out.
+#[allow(clippy::expect_used)]
+fn repo(cover: &str, patched: bool) -> TempDir {
+    let dir = tempfile::tempdir().expect("a repository");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {} was refused: {}{}",
+            args.join(" "),
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Probe"]);
+    git(&["config", "user.email", "probe@example.org"]);
+    std::fs::write(dir.path().join("a.c"), "\treturn 0;\n}\n").expect("a.c is written");
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base: start"]);
+    git(&["checkout", "-q", "-b", "b4/probe"]);
+    std::fs::write(dir.path().join("cover.txt"), cover).expect("the letter is written");
+    git(&["commit", "-q", "--allow-empty", "-F", "cover.txt"]);
+    if patched {
+        std::fs::write(
+            dir.path().join("a.c"),
+            "\tint ret = frob_enable(f);\n\tif (ret)\n\t\treturn ret;\n\treturn 0;\n}\n",
+        )
+        .expect("a.c is changed");
+        git(&["commit", "-q", "-am", "frobnicator: check the return value"]);
+    }
+    git(&["checkout", "-q", "main"]);
+    dir
+}
+
+/// What a run needs to find `git` and `b4`, and to see none of the person's own files.
+#[allow(clippy::expect_used)]
+fn kept_away(home: &Path) -> Vec<(String, String)> {
+    vec![
+        (
+            String::from("HOME"),
+            home.to_str().expect("a path of text").to_string(),
+        ),
+        (String::from("PATH"), std::env::var("PATH").expect("a path")),
+        (String::from("GIT_CONFIG_GLOBAL"), String::from("/dev/null")),
+        (String::from("GIT_CONFIG_NOSYSTEM"), String::from("1")),
+    ]
+}
+
+#[allow(clippy::expect_used)]
+fn within(env: &[(String, String)]) -> Vec<(&str, &str)> {
+    env.iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect()
+}
+
+#[test]
+fn the_status_tells_of_each_series_and_of_the_review_of_what_it_sent() {
+    let archive = Archive::start(Answer::Thread {
+        body: gzipped(&mbox::thread("Needs a comment.")),
+        etag: "\"v1\"",
+    });
+    let repo = repo(COVER_SENT, true);
+    let home = tempfile::tempdir().expect("a home");
+    let mut env = kept_away(home.path());
+    env.push((String::from("LORE_BASE_URL"), archive.base_url.clone()));
+    let status = json(&run_from(
+        repo.path(),
+        &["status", "--json"],
+        &[],
+        &within(&env),
+    ));
+
+    assert_eq!(
+        (
+            status["schema_version"].as_u64(),
+            status["root"].as_str(),
+            status["current"].as_str(),
+        ),
+        (
+            Some(1),
+            Some(repo.path().to_str().expect("a path of text")),
+            Some("main"),
+        )
+    );
+    assert_eq!(status["unreadable"], serde_json::json!([]));
+    let series = status["series"].as_array().expect("the series");
+    assert_eq!(series.len(), 1);
+    let probe = &series[0];
+    assert_eq!(
+        (
+            probe["branch"].as_str(),
+            probe["change_id"].as_str(),
+            probe["title"].as_str(),
+            probe["revision"].as_u64(),
+        ),
+        (
+            Some("b4/probe"),
+            Some("20261207-frobnicator-dfecd3601f64"),
+            Some("frobnicator: check the return value"),
+            Some(2),
+        )
+    );
+    assert_eq!(
+        (
+            probe["patches"].as_array().expect("the patches").len(),
+            probe["patches"][0]["subject"].as_str(),
+            probe["patches"][0]["files"][0].as_str(),
+        ),
+        (1, Some("frobnicator: check the return value"), Some("a.c"))
+    );
+    assert_eq!(probe["sent"].as_u64(), Some(1));
+    assert!(probe["unreviewed"].is_null(), "{probe}");
+    let review = &probe["review"];
+    assert_eq!(
+        (
+            review["version"].as_u64(),
+            review["msgid"].as_str(),
+            review["comments"].as_u64(),
+            review["ticked"].as_u64(),
+            review["outdated"].as_u64(),
+        ),
+        (Some(1), Some(PATCH), Some(1), Some(0), Some(0))
+    );
+    // b4 was asked, and either what it said or why it said nothing is told of.
+    assert_ne!(
+        probe["b4"].is_object(),
+        probe["refused"].is_string(),
+        "{probe}"
+    );
+    // The thread was asked of the archive the environment names, once.
+    let asked = archive.asked();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].line.contains("/all/p1@example.org/t.mbox.gz"),
+        "{}",
+        asked[0].line
+    );
+}
+
+#[test]
+fn a_series_that_sent_nothing_is_said_so_as_text() {
+    let repo = repo(COVER_UNSENT, false);
+    let home = tempfile::tempdir().expect("a home");
+    let output = run_from(
+        repo.path(),
+        &["status"],
+        &[],
+        &within(&kept_away(home.path())),
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let text = text(&output.stdout);
+    assert!(
+        text.starts_with(&format!(
+            "{} on main\nb4/probe v1 0 patches\n",
+            repo.path().display()
+        )),
+        "{text}"
+    );
+    assert!(text.ends_with("  not sent yet\n"), "{text}");
+}
+
+#[test]
+fn the_status_outside_a_repository_is_one_sentence() {
+    let nowhere = tempfile::tempdir().expect("a directory that is no repository");
+    let home = tempfile::tempdir().expect("a home");
+    let output = run_from(
+        nowhere.path(),
+        &["status"],
+        &[],
+        &within(&kept_away(home.path())),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+    assert!(
+        text(&output.stderr).starts_with("loreroll: "),
+        "{}",
+        text(&output.stderr)
     );
 }

@@ -156,14 +156,16 @@ impl PatchPlace {
         }
     }
 
-    fn local(&self) -> Option<usize> {
+    /// Where the sent patch is among the local patches, when it still is one.
+    pub fn local(&self) -> Option<usize> {
         match self {
             Self::Same { local, .. } | Self::Changed { local, .. } => Some(*local),
             Self::Gone { .. } => None,
         }
     }
 
-    fn same(&self) -> bool {
+    /// Whether the local patch is the one that was sent.
+    pub fn same(&self) -> bool {
         matches!(self, Self::Same { .. })
     }
 }
@@ -714,6 +716,8 @@ diff --git a/f.c b/f.c
         LocalPatch {
             commit: commit.to_string(),
             subject: subject.to_string(),
+            author: String::from("Probe <probe@example.org>"),
+            date: None,
             message: message.iter().map(|line| line.to_string()).collect(),
             notes: Vec::new(),
             files: parse_diff(&lines, &mut next_id),

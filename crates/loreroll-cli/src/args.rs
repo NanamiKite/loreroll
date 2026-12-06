@@ -13,26 +13,34 @@ Usage:
   loreroll open [--json] [--refresh] [--cache-dir <dir>] <url | msgid>
   loreroll open --json --file <thread.mbox>
   loreroll open --json < thread.mbox
+  loreroll status [--json] [--refresh] [--cache-dir <dir>]
   loreroll --help | --version
 
   <url | msgid>  A thread on a public-inbox instance: a lore.kernel.org address, or a
                 Message-ID, which is looked up on lore.kernel.org/all.
   --file <path>  Read the thread from an mbox or mbox.gz file instead of the archive.
   -              Read the thread from stdin.
+  status         The series b4 prep manages in the repository around the current directory,
+                each with what b4 says of it and the review of the version it sent last.
 
 Options:
-  --json            Print the placed thread as JSON and exit.
+  --json            Print the placed thread, or the status, as JSON and exit.
   --refresh         Ask the archive about a thread the cache holds.
   --cache-dir <dir> Keep copies of threads in <dir> instead of the user's cache directory.
   --                Take the next argument as the thread, even when it starts with `-`.
   -h, --help        Print this help.
   -V, --version     Print the version.
 
+Environment:
+  LORE_BASE_URL     The public-inbox instance a Message-ID is looked up on, and the threads
+                    of a series are read from. lore.kernel.org unless set.
+
 Without a terminal to draw on, the thread is printed as text.";
 
 #[derive(Debug)]
 pub enum Command {
     Open(Open),
+    Status(Status),
     Help,
     Version,
 }
@@ -49,15 +57,70 @@ pub struct Open {
     pub cache_dir: Option<PathBuf>,
 }
 
+/// The series of the repository, and how to tell of them.
+#[derive(Debug)]
+pub struct Status {
+    /// Print the status as JSON instead of as text.
+    pub json: bool,
+    /// Ask the archive about threads the cache holds.
+    pub refresh: bool,
+    /// Where to keep copies of threads; the user's cache directory unless given.
+    pub cache_dir: Option<PathBuf>,
+}
+
+/// The options `open` and `status` share.
+#[derive(Default)]
+struct Options {
+    json: bool,
+    refresh: bool,
+    cache_dir: Option<PathBuf>,
+}
+
+impl Options {
+    /// Takes `arg` when it is one of the shared options, with what follows it. `Ok(false)`
+    /// when `arg` is something else, and the options are left as they were.
+    fn absorb(
+        &mut self,
+        args: &mut impl Iterator<Item = OsString>,
+        arg: OsString,
+    ) -> Result<bool, String> {
+        match arg.to_str() {
+            Some("--json") => self.json = true,
+            Some("--refresh") => self.refresh = true,
+            Some("--cache-dir") => {
+                self.cache_dir = Some(PathBuf::from(take(args, "--cache-dir")?));
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
 /// Reads the arguments after the program's name. `Err` carries the sentence to show.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.into_iter();
-    let mut opened = false;
+    let Some(first) = args.next() else {
+        return Err(String::from("loreroll needs a command: `open` or `status`"));
+    };
+    if first == "--help" || first == "-h" {
+        return Ok(Command::Help);
+    }
+    if first == "--version" || first == "-V" {
+        return Ok(Command::Version);
+    }
+    match first.to_str() {
+        Some("open") => parse_open(args),
+        Some("status") => parse_status(args),
+        Some(other) => Err(format!("unknown command `{other}`")),
+        None => Err(format!("unknown command `{}`", first.to_string_lossy())),
+    }
+}
+
+/// `open`: a thread to bring in, and how to show it.
+fn parse_open(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut options = Options::default();
     let mut target: Option<OsString> = None;
     let mut file: Option<OsString> = None;
-    let mut json = false;
-    let mut refresh = false;
-    let mut cache_dir = None;
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             return Ok(Command::Help);
@@ -65,17 +128,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         if arg == "--version" || arg == "-V" {
             return Ok(Command::Version);
         }
-        if !opened {
-            if arg != "open" {
-                return Err(format!("unknown command `{}`", arg.to_string_lossy()));
-            }
-            opened = true;
+        if options.absorb(&mut args, arg.clone())? {
             continue;
         }
         match arg.to_str() {
-            Some("--json") => json = true,
-            Some("--refresh") => refresh = true,
-            Some("--cache-dir") => cache_dir = Some(PathBuf::from(take(&mut args, "--cache-dir")?)),
             Some("--file") => file = Some(take(&mut args, "--file")?),
             Some("-") => {
                 if target.is_some() {
@@ -128,9 +184,37 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
     };
     Ok(Command::Open(Open {
         source,
-        json,
-        refresh,
-        cache_dir,
+        json: options.json,
+        refresh: options.refresh,
+        cache_dir: options.cache_dir,
+    }))
+}
+
+/// `status`: the series of the repository around the current directory, and how to tell of
+/// them. It takes no thread.
+fn parse_status(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut options = Options::default();
+    while let Some(arg) = args.next() {
+        if arg == "--help" || arg == "-h" {
+            return Ok(Command::Help);
+        }
+        if arg == "--version" || arg == "-V" {
+            return Ok(Command::Version);
+        }
+        if options.absorb(&mut args, arg.clone())? {
+            continue;
+        }
+        return Err(match arg.to_str() {
+            Some(option) if option.starts_with('-') => format!("unknown option `{option}`"),
+            _ => String::from(
+                "status takes no thread: it reads the repository around the current directory",
+            ),
+        });
+    }
+    Ok(Command::Status(Status {
+        json: options.json,
+        refresh: options.refresh,
+        cache_dir: options.cache_dir,
     }))
 }
 
@@ -264,5 +348,29 @@ mod tests {
             refused(&["open", "not an address"]),
             "\"not an address\" is neither a URL into a public-inbox instance nor a Message-ID"
         );
+    }
+
+    #[test]
+    fn status_takes_the_options_open_does_and_nothing_else() {
+        let status = match parse_words(&["status", "--json", "--refresh", "--cache-dir", "cache"]) {
+            Ok(Command::Status(status)) => status,
+            other => panic!("{other:?}"),
+        };
+        assert!(status.json && status.refresh);
+        assert_eq!(status.cache_dir, Some(PathBuf::from("cache")));
+        assert!(matches!(
+            parse_words(&["status"]),
+            Ok(Command::Status(Status {
+                json: false,
+                refresh: false,
+                cache_dir: None
+            }))
+        ));
+        assert_eq!(
+            refused(&["status", "x"]),
+            "status takes no thread: it reads the repository around the current directory"
+        );
+        assert_eq!(refused(&["status", "--nope"]), "unknown option `--nope`");
+        assert!(refused(&[]).contains("needs a command"));
     }
 }

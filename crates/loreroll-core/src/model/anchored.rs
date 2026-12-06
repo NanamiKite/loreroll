@@ -163,6 +163,13 @@ impl Anchor {
         }
     }
 
+    /// The same anchor, on a line of another patch: as sure of the line, and for the same
+    /// reason. It is for a comment carried from the patch it was sent in to the patch the
+    /// branch holds.
+    pub fn on_line(&self, series: u16, patch_no: u16, line: PatchLine) -> Self {
+        Self::at_line(series, patch_no, line, self.confidence, self.reason)
+    }
+
     fn at_line(
         series: u16,
         patch_no: u16,

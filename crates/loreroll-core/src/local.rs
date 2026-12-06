@@ -9,7 +9,7 @@ use crate::Error;
 use crate::b4::{Refusal, ShowInfo, show_info};
 use crate::diff::{parse_diff, parse_patch};
 use crate::git::{Commit, Cover, Git, SentTag};
-use crate::model::{DiffFile, DiffLineId};
+use crate::model::{DiffFile, DiffLineId, LoreLocator, MsgId};
 
 /// A repository as the contributor works in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +71,10 @@ pub struct Sent {
 pub struct LocalPatch {
     pub commit: String,
     pub subject: String,
+    /// Name and address, as `Name <address>`.
+    pub author: String,
+    /// Author date as unix seconds.
+    pub date: Option<i64>,
     /// The commit message without its title, one entry per line.
     pub message: Vec<String>,
     /// What stands between the first `---` and the end of the message. b4 keeps it there
@@ -108,6 +112,8 @@ fn read_patch(git: &Git, commit: &Commit) -> Result<LocalPatch, Error> {
     Ok(LocalPatch {
         commit: commit.id.clone(),
         subject: commit.subject.clone(),
+        author: commit.author.clone(),
+        date: Some(commit.seconds),
         message: body.message,
         notes: body.notes,
         patch_id: git.patch_id(&files)?,
@@ -212,6 +218,59 @@ pub fn ask(git: &Git, series: &mut Series) -> Result<(), Refusal> {
     }
     series.said = Some(said);
     Ok(())
+}
+
+impl Series {
+    /// The title of the cover letter.
+    pub fn subject(&self) -> &str {
+        self.cover.lines.first().map_or("", String::as_str)
+    }
+
+    /// What the ticks next to the series' comments are kept under: its change-id, or its
+    /// branch while it carries none.
+    pub fn key(&self) -> &str {
+        self.cover
+            .tracking
+            .series
+            .change_id
+            .as_deref()
+            .unwrap_or(&self.branch)
+    }
+
+    /// The versions the cover letter remembers the threads of, ascending.
+    pub fn versions(&self) -> Vec<u32> {
+        let mut versions: Vec<u32> = self
+            .cover
+            .tracking
+            .series
+            .history
+            .keys()
+            .filter_map(|key| key.trim_start_matches('v').parse().ok())
+            .collect();
+        versions.sort_unstable();
+        versions.dedup();
+        versions
+    }
+
+    /// Where the archive keeps the thread of `version`: under the Message-ID its cover
+    /// letter was last sent with, which the letter remembers. `Err` when it remembers none.
+    pub fn thread_of(&self, version: u32) -> Result<LoreLocator, Error> {
+        let sent = self
+            .cover
+            .tracking
+            .series
+            .history
+            .get(&format!("v{version}"));
+        let msgid = sent
+            .and_then(|sent| sent.last())
+            .filter(|msgid| !msgid.is_empty())
+            .ok_or(Error::Unrecorded { version })?;
+        Ok(LoreLocator {
+            base_url: crate::lore::base_url(),
+            inbox: crate::lore::DEFAULT_INBOX.to_string(),
+            msgid: MsgId::new(msgid.as_str()),
+        })
+    }
 }
 
 /// The tags under `sent/` that were made for versions of the series. b4 names them after the

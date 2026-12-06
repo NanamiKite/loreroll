@@ -18,6 +18,17 @@ pub use locator::parse_locator;
 pub const DEFAULT_BASE_URL: &str = "https://lore.kernel.org";
 /// The inbox of that instance that has every list.
 pub const DEFAULT_INBOX: &str = "all";
+
+/// The instance threads are read from when nothing says which: what the environment's
+/// `LORE_BASE_URL` names, when it names one, and else [`DEFAULT_BASE_URL`].
+pub fn base_url() -> String {
+    std::env::var("LORE_BASE_URL")
+        .ok()
+        .map(|url| url.trim().trim_end_matches('/').to_string())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+}
+
 /// How long the archive's last word on a cached copy holds before it is asked again.
 pub const COOLDOWN: Duration = Duration::from_secs(15 * 60);
 /// The pause kept between one request to the archive ending and the next starting.

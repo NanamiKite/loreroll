@@ -128,7 +128,7 @@ impl Git {
         let asked = self.output(&[
             "log",
             "--reverse",
-            "--format=%H%x00%P%x00%an <%ae>%x00%aI%x00%s",
+            "--format=%H%x00%P%x00%an <%ae>%x00%aI%x00%at%x00%s",
             "--end-of-options",
             range,
         ])?;
@@ -137,7 +137,7 @@ impl Git {
             .filter(|line| !line.is_empty())
             .map(|line| {
                 let fields: Vec<&str> = line.split('\0').collect();
-                let [id, parents, author, date, subject] = fields[..] else {
+                let [id, parents, author, date, seconds, subject] = fields[..] else {
                     return Err(Error::Branch {
                         branch: range.into(),
                         message: format!("git described a commit as {line:?}"),
@@ -152,6 +152,7 @@ impl Git {
                         .collect(),
                     author: author.to_string(),
                     date: date.to_string(),
+                    seconds: seconds.parse().unwrap_or(0),
                     subject: subject.to_string(),
                 })
             })
@@ -385,6 +386,8 @@ pub struct Commit {
     pub author: String,
     /// Author date in git's strict ISO 8601.
     pub date: String,
+    /// Author date as unix seconds.
+    pub seconds: i64,
     pub subject: String,
 }
 

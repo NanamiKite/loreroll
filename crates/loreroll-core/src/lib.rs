@@ -35,6 +35,7 @@ pub mod lore;
 pub mod mail;
 pub mod model;
 pub mod project;
+pub mod review;
 pub mod series;
 pub mod store;
 mod text;
@@ -84,6 +85,10 @@ pub enum Error {
         status: Option<i32>,
         message: String,
     },
+    #[error("the cover letter does not say where the thread of v{version} is")]
+    Unrecorded { version: u32 },
+    #[error("the thread holds no version {version} of the series")]
+    NoVersion { version: u32 },
 }
 
 /// Names an I/O failure, or reports it as the size limit when that is what it was.

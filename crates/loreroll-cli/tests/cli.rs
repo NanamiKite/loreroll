@@ -20,8 +20,19 @@ const USER_AGENT: &str = concat!(
 
 #[allow(clippy::expect_used)]
 fn run(args: &[&str], stdin: &[u8]) -> Output {
+    run_with(args, stdin, &[])
+}
+
+#[allow(clippy::expect_used)]
+fn run_with(args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> Output {
+    // A run with no cache directory of its own keeps its copies under one of the test's.
+    // Without a home in the environment the user's own is found all the same.
+    let scratch = tempfile::tempdir().expect("a cache directory for the run");
     let mut child = Command::new(EXE)
         .args(args)
+        .env_clear()
+        .env("XDG_CACHE_HOME", scratch.path())
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -261,6 +272,38 @@ fn a_pause_the_archive_asks_for_is_reported_with_its_length() {
 }
 
 #[test]
+fn a_cache_directory_that_was_just_made_keeps_the_thread() {
+    let archive = Archive::start(Answer::Thread {
+        body: gzipped(&mbox::thread("Needs a comment.")),
+        etag: "\"v1\"",
+    });
+    let dir = tempfile::tempdir().expect("a cache directory");
+    let cache = dir.path().to_str().expect("the path is text");
+    let address = format!("{}/all/{PATCH}", archive.base_url);
+    let args = ["open", "--json", "--cache-dir", cache, &address];
+    // The system's temporary directory is out of reach. A thread is kept by being written
+    // where it ends up, not by being written elsewhere and moved there: a move between two
+    // filesystems is a copy, and fails where the two are far apart.
+    let nowhere = [("TMPDIR", "/nowhere")];
+    let first = run_with(&args, &[], &nowhere);
+    let second = run_with(&args, &[], &nowhere);
+
+    assert_eq!(
+        json(&first)["thread"]["comments"][0]["text"],
+        "Needs a comment."
+    );
+    assert_eq!(
+        json(&second)["thread"]["comments"][0]["text"],
+        "Needs a comment."
+    );
+    assert_eq!(
+        archive.asked().len(),
+        1,
+        "the second run is served from the cache"
+    );
+}
+
+#[test]
 fn an_archive_that_cannot_be_reached_is_a_fetch_error_asked_once() {
     let archive = Archive::start(Answer::Closed);
     let address = format!("{}/all/{PATCH}", archive.base_url);
@@ -301,4 +344,36 @@ fn a_refresh_brings_in_what_the_archive_has_now() {
     assert_eq!(archive.asked().len(), 1);
     assert_eq!(said(&["--refresh"]), "Changed since.");
     assert_eq!(archive.asked().len(), 2);
+}
+
+#[test]
+fn without_a_cache_dir_the_users_cache_directory_is_used() {
+    let home = tempfile::tempdir().expect("a place for the cache");
+    let home = home.path().to_str().expect("text");
+    let archive = Archive::start(Answer::Thread {
+        body: gzipped(&mbox::thread("Needs a comment.")),
+        etag: "\"v1\"",
+    });
+    let address = format!("{}/all/{PATCH}", archive.base_url);
+    let open = || {
+        run_with(
+            &["open", "--json", &address],
+            &[],
+            &[("XDG_CACHE_HOME", home)],
+        )
+    };
+    let first = open();
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    assert!(
+        std::path::Path::new(home).join("loreroll").is_dir(),
+        "the copy lives under `loreroll/` in the user's cache directory"
+    );
+    let again = open();
+    assert!(again.status.success(), "{}", text(&again.stderr));
+    assert_eq!(json(&again)["thread"], json(&first)["thread"]);
+    assert_eq!(
+        archive.asked().len(),
+        1,
+        "the second run is served from the user's cache"
+    );
 }

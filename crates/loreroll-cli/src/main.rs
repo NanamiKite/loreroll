@@ -13,6 +13,8 @@ use std::sync::Arc;
 use loreroll_core::Error;
 use loreroll_core::lore::{Cache, LoadInfo, LoreClient, Revalidate, load};
 use loreroll_core::model::AnchoredThread;
+use loreroll_core::model::ThreadOrigin;
+use tui::render::printable;
 
 use args::{Command, Open};
 
@@ -52,7 +54,7 @@ fn main() -> ExitCode {
         Ok(command) => command,
         Err(sentence) => {
             let mut err = io::stderr().lock();
-            let _ = writeln!(err, "loreroll: {sentence}\n\n{}", args::HELP);
+            let _ = writeln!(err, "loreroll: {}\n\n{}", printable(&sentence), args::HELP);
             return ExitCode::from(2);
         }
     };
@@ -66,6 +68,18 @@ fn main() -> ExitCode {
 /// Brings the thread in and shows it: as the interface on a terminal, as JSON when asked,
 /// as text otherwise.
 fn open_thread(open: Open) -> ExitCode {
+    // The thread cannot be read from a terminal. A read past the end of what was typed
+    // waits for more instead of ending, and the interface would read the keys from the same
+    // place: the thread has to be piped in.
+    if matches!(open.source, ThreadOrigin::Stdin) && io::stdin().is_terminal() {
+        let mut err = io::stderr().lock();
+        let _ = writeln!(
+            err,
+            "loreroll: `-` reads the thread from standard input, which a terminal has nothing \
+             to give: pipe the thread in"
+        );
+        return ExitCode::from(2);
+    }
     let revalidate = || {
         if open.refresh {
             Revalidate::Always
@@ -74,7 +88,7 @@ fn open_thread(open: Open) -> ExitCode {
         }
     };
     if !open.json && io::stdout().is_terminal() {
-        let cache = Arc::new(open.cache_dir.as_deref().map(Cache::at));
+        let cache = Arc::new(cache_for(&open));
         return match tui::run(
             Arc::new(LoreClient::new()),
             open.source,
@@ -88,7 +102,7 @@ fn open_thread(open: Open) -> ExitCode {
             Err(failure) => complain(&failure),
         };
     }
-    let cache = open.cache_dir.as_deref().map(Cache::at);
+    let cache = cache_for(&open);
     let client = LoreClient::new();
     match load(
         &client,
@@ -101,6 +115,14 @@ fn open_thread(open: Open) -> ExitCode {
         Err(error) if open.json => refused(&error.into()),
         Err(error) => complain(&error.into()),
     }
+}
+
+/// Where copies of threads are kept: the directory given, or else the user's cache directory.
+fn cache_for(open: &Open) -> Option<Cache> {
+    open.cache_dir
+        .as_deref()
+        .map(Cache::at)
+        .or_else(Cache::user)
 }
 
 fn shown(open: &Open, thread: &AnchoredThread, info: &LoadInfo) -> ExitCode {
@@ -129,7 +151,7 @@ fn refused(failure: &Failure) -> ExitCode {
 
 fn complain(failure: &Failure) -> ExitCode {
     let mut err = io::stderr().lock();
-    let _ = writeln!(err, "loreroll: {failure}");
+    let _ = writeln!(err, "loreroll: {}", printable(&failure.to_string()));
     ExitCode::from(1)
 }
 

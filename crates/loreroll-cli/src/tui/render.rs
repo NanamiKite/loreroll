@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use loreroll_core::model::{
@@ -14,6 +14,8 @@ use super::view::{CARD_TEXT, DIFF_TEXT, PROSE_TEXT, Row, View};
 
 /// What a tab is shown as.
 const TAB: &str = "    ";
+/// Columns a patch title keeps before the author and the date give way to it.
+const MIN_TITLE_WIDTH: usize = 24;
 
 /// Breaks `text` into lines at most `width` cells wide, tabs shown as [`TAB`]. A word
 /// wider than the line is cut, and an empty line stays one empty line.
@@ -185,15 +187,20 @@ pub fn row_lines<'t>(
             } else {
                 format!("[PATCH] {}", patch.subject)
             };
-            screen.push(vec![
-                mark,
-                dim("── "),
-                title.bold(),
-                "  ".into(),
-                patch.author.to_string().dim(),
-                dim(" · "),
-                dimmed(date(patch.date)),
-            ]);
+            // The title is what the row is for. It keeps the room it needs, and the author
+            // and the date give way when they would leave it less than a line's worth.
+            let after = format!("  {} · {}", patch.author, date(patch.date));
+            let rest =
+                width.saturating_sub(spanned_width(std::slice::from_ref(&mark)) + width_of("── "));
+            let spare = rest.saturating_sub(width_of(&after));
+            let mut spans = vec![mark, dim("── ")];
+            if spare >= MIN_TITLE_WIDTH {
+                spans.push(cut(&title, spare).into_owned().bold());
+                spans.push(dimmed(after));
+            } else {
+                spans.push(cut(&title, rest).into_owned().bold());
+            }
+            screen.push(spans);
         }
         Row::Prose(section) => {
             let label = match section {
@@ -378,23 +385,30 @@ fn reason(reason: AnchorReason) -> &'static str {
 /// Per trailer tag of a series, how many different values it has. The trailers a patch
 /// carries itself and those given in reply count once each.
 fn trailer_counts(series: &SeriesSnapshot) -> Vec<(&str, usize)> {
-    let mut tags: Vec<(&str, BTreeSet<&str>)> = Vec::new();
+    let mut tags: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let trailers = series
         .trailers
         .iter()
         .chain(series.patches.iter().flat_map(|patch| &patch.trailers));
     for trailer in trailers {
-        let at = tags
-            .iter()
-            .position(|(tag, _)| *tag == trailer.tag)
-            .unwrap_or_else(|| {
-                tags.push((&trailer.tag, BTreeSet::new()));
-                tags.len() - 1
-            });
-        tags[at].1.insert(&trailer.value);
+        tags.entry(&trailer.tag).or_default().insert(&trailer.value);
     }
     tags.into_iter()
         .map(|(tag, values)| (tag, values.len()))
+        .collect()
+}
+
+/// The text with every control character but the line break and the tab written out. Mail
+/// is written by other people, and must not give the terminal commands.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                format!("\\u{{{:x}}}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
         .collect()
 }
 
@@ -490,7 +504,7 @@ pub fn dump(thread: &AnchoredThread, width: u16) -> String {
         }
         for row in view.rows() {
             for line in row_lines(&view, thread, *row, false) {
-                let _ = writeln!(out, "{line}");
+                let _ = writeln!(out, "{}", printable(&line.to_string()));
             }
         }
     }
@@ -643,7 +657,35 @@ mod tests {
         let view = page(&thread, 80);
         assert_eq!(
             texts(&view, &thread, Row::PatchHeader, false),
-            ["  ── [PATCH 1/2] frob: check the return value  Dev <dev@example.org> · 1970-01-01"]
+            ["  ── [PATCH 1/2] frob: check the return val…  Dev <dev@example.org> · 1970-01-01"]
+        );
+    }
+
+    #[test]
+    fn a_long_patch_title_is_cut_and_takes_the_room_first() {
+        let mut thread = fixture::thread();
+        thread.series[0].patches[0].subject =
+            "check the return value of the enable call, and report what went wrong".to_string();
+        let view = page(&thread, 80);
+        let lines = texts(&view, &thread, Row::PatchHeader, false);
+        let [wide] = &lines[..] else {
+            panic!("the header is one line")
+        };
+        assert_eq!(width_of(wide), 80, "{wide}");
+        assert!(
+            wide.contains('…') && wide.ends_with("Dev <dev@example.org> · 1970-01-01"),
+            "the title is cut where the author and the date still fit: {wide}"
+        );
+
+        let view = page(&thread, 40);
+        let lines = texts(&view, &thread, Row::PatchHeader, false);
+        let [narrow] = &lines[..] else {
+            panic!("the header is one line")
+        };
+        assert_eq!(width_of(narrow), 40, "{narrow}");
+        assert!(
+            narrow.starts_with("  ── [PATCH 1/2] check the") && narrow.ends_with('…'),
+            "the title alone is cut when they leave it too little: {narrow}"
         );
     }
 
@@ -673,6 +715,19 @@ mod tests {
             "{status}"
         );
         assert!(status.ends_with("? for keys"), "{status}");
+    }
+
+    #[test]
+    fn what_is_written_out_carries_no_terminal_commands() {
+        assert_eq!(
+            printable("a\tb\nc\u{7f}\u{1b}]0;x\u{7}"),
+            "a\tb\nc\\u{7f}\\u{1b}]0;x\\u{7}"
+        );
+        let mut thread = fixture::thread();
+        thread.comments[0].text = "\u{1b}]0;owned\u{7} here".to_string();
+        let shown = dump(&thread, 100);
+        assert!(shown.contains("\\u{1b}]0;owned\\u{7} here"), "{shown:?}");
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
     }
 
     #[test]

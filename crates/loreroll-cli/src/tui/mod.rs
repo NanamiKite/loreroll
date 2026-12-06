@@ -4,6 +4,7 @@
 pub mod render;
 mod view;
 
+use std::cell::Cell;
 use std::io;
 use std::panic;
 use std::sync::Arc;
@@ -37,6 +38,11 @@ const POLL: Duration = Duration::from_millis(50);
 /// The same once nothing is waited for.
 const IDLE_POLL: Duration = Duration::from_millis(500);
 
+thread_local! {
+    /// Whether this is the thread the terminal was taken on. Only that one gives it back.
+    static ON_STAGE: Cell<bool> = const { Cell::new(false) };
+}
+
 /// The keys the column answers to.
 const KEYS: &[(&str, &str)] = &[
     ("j k", "line down, up"),
@@ -48,7 +54,10 @@ const KEYS: &[(&str, &str)] = &[
     ("Tab", "next patch"),
     ("[ ]", "previous, next series version"),
     ("w", "wrap long lines, or cut them"),
-    ("r", "ask the archive about the thread again"),
+    (
+        "r",
+        "ask the archive about the thread again, when it came from there",
+    ),
     ("?", "these keys"),
     ("q", "quit"),
 ];
@@ -76,10 +85,16 @@ pub fn run(
     let previous = Arc::new(panic::take_hook());
     let report = Arc::clone(&previous);
     panic::set_hook(Box::new(move |info| {
-        restore();
+        // A worker's panic is caught and said on the page, and the interface goes on: the
+        // terminal is given back only by the thread that took it.
+        if ON_STAGE.with(|on_stage| on_stage.get()) {
+            restore();
+        }
         report(info);
     }));
+    ON_STAGE.with(|on_stage| on_stage.set(true));
     let outcome = session(&client, source, cache, revalidate);
+    ON_STAGE.with(|on_stage| on_stage.set(false));
     panic::set_hook(Box::new(move |info| previous(info)));
     outcome
 }
@@ -90,12 +105,14 @@ fn session(
     cache: Arc<Option<Cache>>,
     revalidate: Revalidate,
 ) -> Result<Outcome, Failure> {
+    // The signals are caught before the terminal is taken: one that lands in between would
+    // end the program with the terminal still taken.
+    let mut signals = Signals::new([SIGINT, SIGQUIT, SIGTERM, SIGHUP])?;
     enable_raw_mode()?;
     let _raw = RawMode;
     execute!(io::stdout(), EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let (tx, rx) = mpsc::channel();
-    let mut signals = Signals::new([SIGINT, SIGQUIT, SIGTERM, SIGHUP])?;
     let signaled = tx.clone();
     thread::spawn(move || {
         for signal in signals.forever() {
@@ -111,25 +128,27 @@ fn session(
         },
         busy: None,
         notice: None,
+        from_archive: matches!(source, ThreadOrigin::Lore(_)),
         help: false,
     };
     loop {
         let waiting = app.is_waiting();
         terminal.draw(|frame| draw(frame, &mut app))?;
         if event::poll(if waiting { POLL } else { IDLE_POLL })? {
-            let Event::Key(key) = event::read()? else {
-                continue;
-            };
-            if key.kind == KeyEventKind::Release {
-                continue;
-            }
-            match on_key(&mut app, key) {
-                Action::None => {}
-                Action::Refresh => {
-                    app.busy = Some(String::from("checking the archive…"));
-                    start(&tx, client, &source, &cache, Revalidate::Always);
+            let event = event::read()?;
+            // What is not a key, a resize or a mouse movement, changes nothing here, and
+            // the worker's news is still looked for after it.
+            if let Event::Key(key) = event
+                && key.kind != KeyEventKind::Release
+            {
+                match on_key(&mut app, key) {
+                    Action::None => {}
+                    Action::Refresh => {
+                        app.busy = Some(String::from("checking the archive…"));
+                        start(&tx, client, &source, &cache, Revalidate::Always);
+                    }
+                    Action::Quit => return Ok(Outcome::Quit),
                 }
-                Action::Quit => return Ok(Outcome::Quit),
             }
         }
         if let Some(outcome) = inbox(&rx, &mut app)? {
@@ -270,6 +289,8 @@ struct App {
     busy: Option<String>,
     /// Why the thread shown is not the archive's latest word, when it is not.
     notice: Option<String>,
+    /// Whether the archive can be asked about the thread again.
+    from_archive: bool,
     help: bool,
 }
 
@@ -347,7 +368,7 @@ fn on_key(app: &mut App, key: KeyEvent) -> Action {
         }
         KeyCode::Char('t') => view.toggle_top_comments(thread),
         KeyCode::Char('w') => view.toggle_wrap(thread),
-        KeyCode::Char('r') if app.busy.is_none() => return Action::Refresh,
+        KeyCode::Char('r') if app.busy.is_none() && app.from_archive => return Action::Refresh,
         _ => {}
     }
     Action::None
@@ -420,17 +441,23 @@ fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
     if app.help {
-        let area = centered(frame.area(), 72, KEYS.len() as u16 + 2);
-        let keys: Vec<Line> = KEYS
-            .iter()
+        let keys: Vec<Line> = keys(app.from_archive)
             .map(|(keys, does)| Line::from(vec![format!("{keys:>12}  ").bold(), (*does).into()]))
             .collect();
+        let area = centered(frame.area(), 72, keys.len() as u16 + 2);
         frame.render_widget(Clear, area);
         frame.render_widget(
             Paragraph::new(keys).block(Block::bordered().title(" keys ")),
             area,
         );
     }
+}
+
+/// The keys as they are listed in the help: asking the archive about the thread is one of
+/// them only when the thread came from the archive.
+fn keys(from_archive: bool) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    KEYS.iter()
+        .filter(move |(key, _)| from_archive || *key != "r")
 }
 
 /// A box of the given size in the middle of `around`.
@@ -468,6 +495,7 @@ mod tests {
             phase: Phase::Showing { thread, view },
             busy: None,
             notice: None,
+            from_archive: true,
             help: false,
         }
     }
@@ -531,6 +559,7 @@ mod tests {
             },
             busy: None,
             notice: None,
+            from_archive: true,
             help: false,
         };
         assert_eq!(
@@ -559,6 +588,19 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_that_came_from_a_file_is_not_asked_of_the_archive() {
+        let mut app = showing();
+        app.from_archive = false;
+        assert_eq!(
+            on_key(&mut app, pressed(KeyCode::Char('r'))),
+            Action::None,
+            "there is nothing behind the thread to ask"
+        );
+        assert_eq!(keys(false).count() + 1, KEYS.len());
+        assert_eq!(keys(true).count(), KEYS.len());
+    }
+
+    #[test]
     fn a_key_with_alt_or_ctrl_does_nothing() {
         let mut app = showing();
         let before = selected(&app);
@@ -579,6 +621,7 @@ mod tests {
             },
             busy: None,
             notice: None,
+            from_archive: true,
             help: false,
         };
         tx.send(Message::Stage(Stage::Decoding))

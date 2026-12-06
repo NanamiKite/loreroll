@@ -37,11 +37,33 @@ struct Session {
     shown: Arc<Mutex<String>>,
     /// The terminal's settings before the interface started.
     before: String,
+    /// The thread read through a file, kept as long as the interface runs.
+    kept: Option<TempDir>,
 }
 
 #[allow(clippy::expect_used)]
 impl Session {
     fn start(file: &Path) -> Self {
+        Self::spawn(&["open", "--file", &file.to_string_lossy()])
+    }
+
+    /// The program on a terminal nothing else uses, with these arguments.
+    fn spawn(args: &[&str]) -> Self {
+        Self::started(args, None)
+    }
+
+    /// The same with the thread read from a file in place of the terminal's keyboard: the
+    /// program's standard input is no terminal then, as when the thread is piped in.
+    fn spawn_fed(thread: &[u8]) -> Self {
+        let kept = tempfile::tempdir().expect("a directory");
+        let path = kept.path().join("thread.mbox");
+        std::fs::write(&path, thread).expect("the thread is written");
+        let mut session = Self::started(&["open", "-"], Some(path));
+        session.kept = Some(kept);
+        session
+    }
+
+    fn started(args: &[&str], input: Option<std::path::PathBuf>) -> Self {
         let pair = portable_pty::native_pty_system()
             .openpty(PtySize {
                 rows: 24,
@@ -51,10 +73,23 @@ impl Session {
             })
             .expect("a terminal");
         let before = format!("{:?}", pair.master.get_termios());
-        let mut command = CommandBuilder::new(EXE);
-        command.arg("open");
-        command.arg("--file");
-        command.arg(file);
+        // A shell gives the program its input from somewhere else, with the terminal kept
+        // for what it draws.
+        let mut command = input.map_or_else(
+            || {
+                let mut command = CommandBuilder::new(EXE);
+                command.args(args);
+                command
+            },
+            |input| {
+                let mut command = CommandBuilder::new("sh");
+                command.arg("-c");
+                command.arg(format!("exec \"$0\" {} < \"$1\"", args.join(" ")));
+                command.arg(EXE);
+                command.arg(input);
+                command
+            },
+        );
         command.env("TERM", "xterm-256color");
         let child = pair
             .slave
@@ -92,6 +127,7 @@ impl Session {
             keys,
             shown,
             before,
+            kept: None,
         }
     }
 
@@ -117,15 +153,24 @@ impl Session {
         self.keys.flush().expect("the key goes out");
     }
 
-    /// Waits for the interface to end.
-    fn end(mut self) -> Ended {
+    /// Waits for the interface to end, and for the last thing it had to say. The reader goes
+    /// on collecting after the program has ended, so the end of it is waited for, not
+    /// assumed to have arrived.
+    fn end(mut self, last: &str) -> Ended {
         let code = self.child.wait().expect("the interface ends").exit_code();
-        thread::sleep(Duration::from_millis(50));
-        let shown = self
-            .shown
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut shown;
+        loop {
+            shown = self
+                .shown
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if shown.contains(last) || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         Ended {
             code,
             shown,
@@ -171,7 +216,7 @@ fn the_keys_answer_and_quitting_leaves_the_terminal_as_it_was() {
     );
     session.press(b"j");
     session.press(b"q");
-    let ended = session.end();
+    let ended = session.end(LEAVES_THE_SCREEN);
     assert_eq!(ended.code, 0);
     assert!(ended.shown.contains(ENTERS_THE_SCREEN));
     assert!(
@@ -188,7 +233,7 @@ fn the_keys_answer_and_quitting_leaves_the_terminal_as_it_was() {
 fn ctrl_c_on_the_keyboard_closes_the_thread() {
     let (_dir, mut session) = started();
     session.press(b"\x03");
-    let ended = session.end();
+    let ended = session.end(LEAVES_THE_SCREEN);
     assert_eq!(ended.code, 0);
     assert!(ended.shown.trim_end().ends_with(LEAVES_THE_SCREEN));
     assert!(ended.terminal_is_as_it_was);
@@ -206,9 +251,45 @@ fn a_signal_ends_the_thread_with_its_number_and_leaves_the_terminal_as_it_was() 
             .args(["-c", &format!("kill -{signal} {pid}")])
             .status();
         assert!(sent.expect("the signal is sent").success());
-        let ended = session.end();
+        let ended = session.end(LEAVES_THE_SCREEN);
         assert_eq!(ended.code, code, "SIG{signal}");
         assert!(ended.shown.trim_end().ends_with(LEAVES_THE_SCREEN));
         assert!(ended.terminal_is_as_it_was, "SIG{signal} leaves raw mode");
     }
+}
+
+#[test]
+fn a_thread_to_be_read_from_the_terminal_is_refused_before_the_terminal_is_taken() {
+    for args in [&["open", "-"][..], &["open", "--json", "-"][..]] {
+        let session = Session::spawn(args);
+
+        let ended = session.end("pipe the thread in");
+
+        assert_eq!(ended.code, 2, "{args:?}");
+        assert!(
+            ended.shown.contains("pipe the thread in"),
+            "the reader is told what to do:\n{}",
+            ended.shown
+        );
+        assert!(
+            !ended.shown.contains(ENTERS_THE_SCREEN),
+            "the terminal was never taken"
+        );
+        assert!(ended.terminal_is_as_it_was);
+    }
+}
+
+#[test]
+fn a_thread_piped_in_is_shown_on_the_terminal_and_the_keys_still_work() {
+    let mut session = Session::spawn_fed(&mbox::thread("Needs a comment."));
+    assert!(
+        session.shows("comment."),
+        "the piped thread is on the screen"
+    );
+
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+
+    assert_eq!(ended.code, 0);
+    assert!(ended.terminal_is_as_it_was);
 }

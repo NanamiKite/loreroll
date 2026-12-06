@@ -24,6 +24,7 @@ Options:
   --json            Print the placed thread as JSON and exit.
   --refresh         Ask the archive about a thread the cache holds.
   --cache-dir <dir> Keep copies of threads in <dir> instead of the user's cache directory.
+  --                Take the next argument as the thread, even when it starts with `-`.
   -h, --help        Print this help.
   -V, --version     Print the version.
 
@@ -82,6 +83,15 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
                 }
                 target = Some(arg);
             }
+            Some("--") => {
+                let next = args
+                    .next()
+                    .ok_or_else(|| String::from("`--` needs the thread after it"))?;
+                if target.is_some() {
+                    return Err(String::from("two threads were given"));
+                }
+                target = Some(address(next)?);
+            }
             Some(option) if option.starts_with('-') => {
                 return Err(format!("unknown option `{option}`"));
             }
@@ -89,7 +99,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
                 if target.is_some() {
                     return Err(String::from("two threads were given"));
                 }
-                target = Some(arg);
+                target = Some(address(arg)?);
             }
         }
     }
@@ -122,6 +132,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         refresh,
         cache_dir,
     }))
+}
+
+/// The thread's address, which has to be text.
+fn address(arg: OsString) -> Result<OsString, String> {
+    if arg.to_str().is_none() {
+        return Err(String::from("the thread address is not valid Unicode"));
+    }
+    Ok(arg)
 }
 
 fn take(args: &mut impl Iterator<Item = OsString>, option: &str) -> Result<OsString, String> {
@@ -186,6 +204,40 @@ mod tests {
         let open = open(&["open", "--json", MSGID, "--refresh", "--cache-dir", "cache"]);
         assert!(open.json && open.refresh);
         assert_eq!(open.cache_dir, Some(PathBuf::from("cache")));
+    }
+
+    #[test]
+    fn what_comes_after_a_double_dash_is_the_thread() {
+        let open = open(&["open", "--", "-odd@example.org"]);
+        let ThreadOrigin::Lore(locator) = &open.source else {
+            panic!("a Message-ID is looked up on the archive");
+        };
+        assert_eq!(locator.msgid.as_str(), "-odd@example.org");
+        assert_eq!(refused(&["open", "--"]), "`--` needs the thread after it");
+        assert_eq!(
+            refused(&["open", "--", "-odd@example.org", "c@d"]),
+            "two threads were given"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_thread_address_that_is_not_text_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+
+        for args in [
+            vec![OsString::from("open"), OsString::from_vec(vec![b'-', 0xff])],
+            vec![
+                OsString::from("open"),
+                OsString::from("--"),
+                OsString::from_vec(vec![0xff]),
+            ],
+        ] {
+            assert_eq!(
+                parse(args).expect_err("not text"),
+                "the thread address is not valid Unicode"
+            );
+        }
     }
 
     #[test]

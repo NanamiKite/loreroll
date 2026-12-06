@@ -81,5 +81,7 @@ fn kind(error: &Error) -> &'static str {
         Error::InvalidLocator { .. } => "invalid_locator",
         Error::Fetch { .. } => "fetch",
         Error::State { .. } => "state",
+        Error::Branch { .. } => "branch",
+        Error::Command { .. } => "command",
     }
 }

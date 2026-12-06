@@ -2,12 +2,13 @@
 //!
 //! Everything a frontend needs is data. [`model::AnchoredThread`] carries a patch series
 //! together with every review reply placed against the line it talks about. The crate never
-//! touches a terminal and never runs a command, so a TUI, a `--json` CLI, an agent and an IDE
-//! extension all consume the same values.
+//! touches a terminal. It asks `git` and `b4` with argument arrays, and only ever to read, so
+//! a TUI, a `--json` CLI, an agent and an IDE extension all consume the same values.
 //!
 //! A thread moves through stages. [`mail`] decodes the mbox into lines with their quoting
 //! counted, and [`series`] groups the patch mails into series versions and finds the patch each
-//! reply belongs to.
+//! reply belongs to. [`git`] reads the series b4 keeps on the branches of a repository, and
+//! [`b4`] asks for what b4 alone knows of them.
 //!
 //! Two numbers version what comes out. [`SCHEMA_VERSION`] changes when the JSON shape changes;
 //! within one schema version only additive changes are made. [`ENGINE_REVISION`] changes when
@@ -25,7 +26,9 @@ pub const ENGINE_REVISION: u32 = 2;
 pub const MAX_THREAD_BYTES: u64 = 64 * 1024 * 1024;
 
 pub mod anchor;
+pub mod b4;
 pub mod diff;
+pub mod git;
 pub mod lore;
 pub mod mail;
 pub mod model;
@@ -69,6 +72,15 @@ pub enum Error {
     State { path: String, message: String },
     #[error("fetching {url}: {message}")]
     Fetch { url: String, message: String },
+    #[error("{branch}: {message}")]
+    Branch { branch: String, message: String },
+    #[error("{command} in {dir}: {message}")]
+    Command {
+        command: String,
+        dir: String,
+        status: Option<i32>,
+        message: String,
+    },
 }
 
 /// Names an I/O failure, or reports it as the size limit when that is what it was.

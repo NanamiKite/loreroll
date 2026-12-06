@@ -1,0 +1,476 @@
+//! `git` as the one who knows the repository: asked with arguments, never through a shell,
+//! and answered in bytes.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::Error;
+
+/// How long `git` may take with one question. Nothing asked of it here waits for a person
+/// or for the network.
+const PATIENCE: Duration = Duration::from_secs(60);
+/// How far back a cover letter is looked for, as far as b4 looks.
+const MEMORY: &str = "1.year";
+/// The line b4 ends the message of a cover letter commit with; its tracking follows.
+pub const TRACKING: &str = "--- b4-submit-tracking ---";
+
+/// A work tree of a repository, with the environment `git` and `b4` are given there.
+#[derive(Debug, Clone)]
+pub struct Git {
+    root: PathBuf,
+    env: BTreeMap<OsString, OsString>,
+}
+
+impl Git {
+    /// The repository whose work tree holds `dir`. `Err` when none does.
+    pub fn at(dir: &Path) -> Result<Self, Error> {
+        let mut git = Self {
+            root: dir.to_path_buf(),
+            env: BTreeMap::new(),
+        };
+        let top = git.output(&["rev-parse", "--show-toplevel"])?;
+        let top = String::from_utf8(top).map_err(|_| no_repository(dir))?;
+        git.root = PathBuf::from(top.trim_end_matches(['\r', '\n']));
+        Ok(git)
+    }
+
+    /// The top level of the work tree, where every command runs.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The same repository, with a variable added to the environment of every command.
+    pub fn setting(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.env.insert(name.into(), value.into());
+        self
+    }
+
+    pub(crate) fn environment(&self) -> &BTreeMap<OsString, OsString> {
+        &self.env
+    }
+
+    /// The address git is configured with for the person who commits here. `None` when it
+    /// is configured with none.
+    pub fn user_email(&self) -> Result<Option<String>, Error> {
+        // An unset variable is no answer, with status 1.
+        match self.output(&["config", "--get", "user.email"]) {
+            Ok(address) => Ok(match text(address).trim() {
+                "" => None,
+                address => Some(address.to_string()),
+            }),
+            Err(Error::Command {
+                status: Some(1), ..
+            }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The cover letter of `branch`: the newest commit on it that carries b4's tracking, as
+    /// far back as b4 looks and committed by the person whose series it is. `None` when the
+    /// branch is not one b4 prep manages.
+    pub fn cover_of(&self, branch: &str) -> Result<Option<Cover>, Error> {
+        let committer = self.user_email()?;
+        let asked: Vec<String> = [
+            "log",
+            "--max-count=1",
+            "--since",
+            MEMORY,
+            "-F",
+            "--grep",
+            TRACKING,
+            "--format=%H",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        // b4 passes by a cover letter that wandered into the history from someone else's
+        // series, by looking for its own committer.
+        .chain(
+            committer
+                .iter()
+                .flat_map(|email| ["--committer".to_string(), email.clone()]),
+        )
+        // A branch is named after the options: whatever it is called is not read as one.
+        .chain(["--end-of-options".to_string(), branch.to_string()])
+        .collect();
+        let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+        let found = text(self.output(&asked)?);
+        let Some(commit) = found.lines().next() else {
+            return Ok(None);
+        };
+        self.cover(commit.trim())
+            .map(Some)
+            .map_err(|damage| Error::Branch {
+                branch: branch.into(),
+                message: damage.to_string(),
+            })
+    }
+
+    /// The cover letter kept on `commit`.
+    pub fn cover(&self, commit: &str) -> Result<Cover, CoverDamage> {
+        let message = text(
+            self.output(&["show", "-s", "--format=%B", commit])
+                .map_err(CoverDamage::NotRead)?,
+        );
+        Cover::read(commit, &message)
+    }
+
+    /// The commits of `range`, oldest first.
+    pub fn commits(&self, range: &str) -> Result<Vec<Commit>, Error> {
+        let asked = self.output(&[
+            "log",
+            "--reverse",
+            "--format=%H%x00%P%x00%an <%ae>%x00%aI%x00%s",
+            "--end-of-options",
+            range,
+        ])?;
+        text(asked)
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\0').collect();
+                let [id, parents, author, date, subject] = fields[..] else {
+                    return Err(Error::Branch {
+                        branch: range.into(),
+                        message: format!("git described a commit as {line:?}"),
+                    });
+                };
+                Ok(Commit {
+                    id: id.to_string(),
+                    parents: parents
+                        .split(' ')
+                        .filter(|parent| !parent.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    author: author.to_string(),
+                    date: date.to_string(),
+                    subject: subject.to_string(),
+                })
+            })
+            .collect()
+    }
+
+    /// `git` with these arguments, and what it wrote to standard output.
+    fn output(&self, args: &[&str]) -> Result<Vec<u8>, Error> {
+        run("git", args, &self.root, &self.env, PATIENCE)
+    }
+}
+
+/// One commit of a series.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commit {
+    pub id: String,
+    pub parents: Vec<String>,
+    /// Name and address, as `Name <address>`.
+    pub author: String,
+    /// Author date in git's strict ISO 8601.
+    pub date: String,
+    pub subject: String,
+}
+
+/// The cover letter of a series, as b4 keeps it on the branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cover {
+    /// The commit whose message the letter is.
+    pub commit: String,
+    /// The letter as it goes out, its title first: without the notes b4 shows while it is
+    /// edited, and without the tracking.
+    pub lines: Vec<String>,
+    pub tracking: Tracking,
+}
+
+/// What b4 writes under the cover letter, in the commit message.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tracking {
+    #[serde(default)]
+    pub series: TrackedSeries,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct TrackedSeries {
+    /// The version being worked on: 1 until the series is sent, then one more than the last
+    /// version sent.
+    pub revision: u32,
+    pub change_id: Option<String>,
+    pub prefixes: Vec<String>,
+    /// The branch the series was made against, when b4 knew it.
+    pub base_branch: Option<String>,
+    /// The Message-IDs of the cover letters sent, by version.
+    pub history: BTreeMap<String, Vec<String>>,
+}
+
+/// Why a commit that carries the tracking is no cover letter b4 can work with.
+#[derive(Debug, thiserror::Error)]
+pub enum CoverDamage {
+    #[error("the commit could not be read: {0}")]
+    NotRead(#[source] Error),
+    #[error("the commit carries b4's tracking marker with nothing after it")]
+    NoTracking,
+    #[error("b4's tracking is not JSON: {0}")]
+    Tracking(#[source] serde_json::Error),
+}
+
+impl Cover {
+    fn read(commit: &str, message: &str) -> Result<Self, CoverDamage> {
+        let (letter, after) = message
+            .split_once(TRACKING)
+            .ok_or(CoverDamage::NoTracking)?;
+        let tracking = after
+            .split_once('{')
+            .map(|(_, json)| format!("{{{json}"))
+            .ok_or(CoverDamage::NoTracking)?;
+        Ok(Self {
+            commit: commit.to_string(),
+            lines: outgoing(letter),
+            tracking: serde_json::from_str(&tracking).map_err(CoverDamage::Tracking)?,
+        })
+    }
+}
+
+/// The letter as it goes out. Lines starting with `#` are the notes b4 shows while the letter
+/// is edited; a header written as `>#` is a header.
+fn outgoing(letter: &str) -> Vec<String> {
+    // The notes go first: a header is still written as `>#` while they are there.
+    let unnoted = letter
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            line.strip_prefix('>')
+                .filter(|rest| rest.starts_with('#'))
+                .unwrap_or(line)
+        });
+    let mut lines: Vec<&str> = unnoted.collect();
+    // Where the notes stood there is nothing left to separate: one blank line between two
+    // paragraphs is what goes out.
+    lines.dedup_by(|below, above| below.trim().is_empty() && above.trim().is_empty());
+    let first = lines
+        .iter()
+        .take_while(|line| line.trim().is_empty())
+        .count();
+    let last = lines
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map_or(first, |at| at + 1);
+    lines[first..last]
+        .iter()
+        .map(|line| line.to_string())
+        .collect()
+}
+
+fn no_repository(dir: &Path) -> Error {
+    Error::Command {
+        command: "git rev-parse --show-toplevel".to_string(),
+        dir: dir.display().to_string(),
+        status: None,
+        message: String::from("not inside a work tree of a repository"),
+    }
+}
+
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
+/// Runs the program with its arguments in `dir` — no shell in between — and returns what it
+/// wrote to standard output. It is given nothing to read, and is ended when it runs for
+/// longer than `patience`. Whatever it complained about on standard error is in the error.
+pub(crate) fn run(
+    program: &str,
+    args: &[&str],
+    dir: &Path,
+    env: &BTreeMap<OsString, OsString>,
+    patience: Duration,
+) -> Result<Vec<u8>, Error> {
+    let command = format!("{program} {}", args.join(" "));
+    let refused = |status: Option<i32>, message: String| Error::Command {
+        command: command.clone(),
+        dir: dir.display().to_string(),
+        status,
+        message,
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        // Nothing here may stop to ask the person at the terminal, or wait on the network.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // A status asked in passing must not take the index lock from under the person's
+        // own git.
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_PAGER", "cat")
+        // A hook or a rebase names its repository in these; the one asked about is the one
+        // around `dir`.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| refused(None, format!("could not be run: {error}")))?;
+    // Both pipes are read as they fill, or a full one keeps the program from ending.
+    let out = reader(child.stdout.take());
+    let err = reader(child.stderr.take());
+    let deadline = Instant::now() + patience;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(refused(
+                    None,
+                    format!("was ended after {} s", patience.as_secs()),
+                ));
+            }
+            Err(error) => return Err(refused(None, format!("could not be waited for: {error}"))),
+        }
+    };
+    let complaint = text(err.join().unwrap_or_default());
+    if status.success() {
+        Ok(out.join().unwrap_or_default())
+    } else {
+        Err(refused(
+            status.code(),
+            format!("{}: {}", ended(&status), tail(&complaint)),
+        ))
+    }
+}
+
+fn reader(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
+/// How the program ended, in the words of the shell.
+fn ended(status: &ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("exited with status {code}"),
+        None => String::from("was ended by a signal"),
+    }
+}
+
+/// The end of what the program complained about: the lines that say why.
+fn tail(complaint: &str) -> String {
+    let lines: Vec<&str> = complaint
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(4)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LETTER: &str = "EDITME: cover title for probe
+
+# A note to the person writing the series.
+# Another one.
+
+># A header
+
+Signed-off-by: Probe <probe@example.org>
+
+--- b4-submit-tracking ---
+# This section is used internally by b4 prep for tracking purposes.
+{
+  \"series\": {
+    \"revision\": 3,
+    \"change-id\": \"20261207-probe-dfecd3601f64\",
+    \"prefixes\": [\"RFC\"],
+    \"history\": {\"v1\": [\"<cover-v1@example.org>\"]}
+  }
+}
+";
+
+    #[test]
+    fn the_letter_goes_out_without_the_notes_and_the_tracking_stays() {
+        let cover = Cover::read("abc", LETTER).expect("the cover letter is read");
+
+        assert_eq!(cover.commit, "abc");
+        assert_eq!(
+            cover.lines,
+            [
+                "EDITME: cover title for probe",
+                "",
+                "# A header",
+                "",
+                "Signed-off-by: Probe <probe@example.org>",
+            ]
+        );
+        assert_eq!(cover.tracking.series.revision, 3);
+        assert_eq!(
+            cover.tracking.series.change_id.as_deref(),
+            Some("20261207-probe-dfecd3601f64")
+        );
+        assert_eq!(cover.tracking.series.prefixes, ["RFC"]);
+        assert_eq!(
+            cover.tracking.series.history,
+            BTreeMap::from([(
+                String::from("v1"),
+                vec![String::from("<cover-v1@example.org>")]
+            )])
+        );
+        assert_eq!(cover.tracking.series.base_branch, None);
+    }
+
+    #[test]
+    fn tracking_that_is_not_b4_s_is_refused() {
+        let bare = format!("Title\n\n{TRACKING}\n");
+        let refused = Cover::read("abc", &bare).expect_err("nothing follows the marker");
+        assert!(matches!(refused, CoverDamage::NoTracking), "{refused}");
+
+        let damaged = format!("Title\n\n{TRACKING}\n# used internally\n{{ not json\n");
+        let refused = Cover::read("abc", &damaged).expect_err("the tracking is not JSON");
+        assert!(matches!(refused, CoverDamage::Tracking(_)), "{refused}");
+
+        // What b4 keeps changes; what is not there is not an error.
+        let least = format!(
+            "Title\n\n{TRACKING}\n# used internally\n{{\"series\": {{\"revision\": 1}}}}\n"
+        );
+        let cover = Cover::read("abc", &least).expect("revision is all it needs");
+        assert_eq!(cover.tracking.series.revision, 1);
+        assert_eq!(cover.tracking.series.change_id, None);
+        assert!(cover.tracking.series.prefixes.is_empty());
+        assert!(cover.tracking.series.history.is_empty());
+    }
+
+    #[test]
+    fn a_command_that_fails_says_how() {
+        let dir = tempfile::tempdir().expect("a directory");
+
+        let git = Git::at(dir.path()).expect_err("no repository here");
+
+        let Error::Command {
+            command,
+            status,
+            message,
+            ..
+        } = &git
+        else {
+            panic!("{git}")
+        };
+        assert_eq!(command, "git rev-parse --show-toplevel");
+        assert_eq!(*status, Some(128));
+        assert!(message.contains("not a git repository"), "{message}");
+        assert!(
+            git.to_string().contains(&dir.path().display().to_string()),
+            "{git}"
+        );
+    }
+}

@@ -16,10 +16,10 @@ dirs = "7"
 ureq = { version = "3", default-features = false, features = ["rustls", "socks-proxy"] }
 httpdate = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
+serde_json = "1"
 
 [dev-dependencies]
 rusqlite = { version = "0.43", features = ["bundled"] }
-serde_json = "1"
 
 [lints]
 workspace = true

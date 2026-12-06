@@ -234,7 +234,7 @@ When the thread cannot be brought in or shown, the document is one line instead 
 {"kind":"backoff","message":"fetching <url>: the archive asked for a pause (HTTP 503), retry after 120 s","status":503,"retry_after":120}
 ```
 
-`kind` is `backoff`, `empty_thread`, `too_large` (the thread is over 64 MiB once decompressed), `io`, `invalid_locator`, `fetch` or `state` (the state file could not be opened). `status` and `retry_after` are set for `backoff` only.
+`kind` is `backoff`, `empty_thread`, `too_large` (the thread is over 64 MiB once decompressed), `io`, `invalid_locator`, `fetch`, `state` (the state file could not be opened), `branch` (a branch cannot be read as a series) or `command` (`git` or `b4` could not answer). `status` and `retry_after` are set for `backoff` only.
 
 ## Exit codes
 

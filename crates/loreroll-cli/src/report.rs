@@ -4,9 +4,9 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use loreroll_core::b4::ShowInfo;
+use loreroll_core::b4::{Collected, ShowInfo};
 use loreroll_core::local::{LocalPatch, Series};
-use loreroll_core::model::AnchoredThread;
+use loreroll_core::model::{AnchoredThread, MsgId};
 use loreroll_core::review::{Review, Summary};
 use loreroll_core::{ENGINE_REVISION, Error, SCHEMA_VERSION};
 
@@ -73,6 +73,12 @@ pub fn refused(failure: &Failure) -> serde_json::Result<String> {
             status: None,
             retry_after: None,
         },
+        Failure::Said(sentence) => Refused {
+            kind: "refused",
+            message: sentence.clone(),
+            status: None,
+            retry_after: None,
+        },
     };
     serde_json::to_string(&refused)
 }
@@ -90,6 +96,7 @@ fn kind(error: &Error) -> &'static str {
         Error::Command { .. } => "command",
         Error::Unrecorded { .. } => "unrecorded",
         Error::NoVersion { .. } => "no_version",
+        Error::Uncached { .. } => "uncached",
     }
 }
 
@@ -283,6 +290,79 @@ impl<'a> Found<'a> {
                 .as_ref()
                 .and_then(|review| review.notice.as_deref()),
         }
+    }
+}
+
+/// What came of asking b4 about the trailers of a series, as lines or as one JSON document.
+#[derive(Serialize)]
+pub struct Trailers<'a> {
+    schema_version: u16,
+    engine_revision: u32,
+    /// The branch the trailers go on.
+    pub branch: &'a str,
+    /// The sent version whose review collected them.
+    pub version: u32,
+    /// The Message-ID the thread is under.
+    pub msgid: &'a MsgId,
+    /// `would_add` when b4 lists trailers it would add, `nothing_to_add` when it found
+    /// none, `done` when it was let to add them.
+    pub result: &'static str,
+    /// What b4 said, when it had something to list or to report.
+    pub b4: Option<&'a str>,
+}
+
+impl<'a> Trailers<'a> {
+    /// What came of `collected`, asked of the review of `version` of the series on
+    /// `branch`.
+    pub fn of(branch: &'a str, version: u32, msgid: &'a MsgId, collected: &'a Collected) -> Self {
+        let (result, b4) = match collected {
+            Collected::WouldAdd { listed, .. } => ("would_add", Some(listed.as_str())),
+            Collected::NothingToAdd => ("nothing_to_add", None),
+            Collected::Done(said) => ("done", Some(said.as_str())),
+        };
+        Self {
+            schema_version: SCHEMA_VERSION,
+            engine_revision: ENGINE_REVISION,
+            branch,
+            version,
+            msgid,
+            result,
+            b4,
+        }
+    }
+
+    /// The same, as one JSON text.
+    pub fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// The same, as lines for a terminal or a pipe, with no newline after the last.
+    pub fn text(&self) -> String {
+        let head = format!("{}, review of v{}", self.branch, self.version);
+        let mut lines = Vec::new();
+        match (self.result, self.b4) {
+            ("would_add", Some(listed)) => {
+                lines.push(format!("{head}: b4 would add:"));
+                lines.push(String::new());
+                lines.extend(listed.lines().map(String::from));
+                lines.push(String::new());
+                lines.push(format!(
+                    "To add them to the patches, run `loreroll trailers --apply {}`: b4 \
+                     rewrites the commits of the branch.",
+                    self.branch
+                ));
+            }
+            ("nothing_to_add", _) => {
+                lines.push(format!("{head}: b4 found no trailer to add."));
+            }
+            (_, Some(said)) => {
+                lines.push(format!("{head}:"));
+                lines.push(String::new());
+                lines.extend(said.lines().map(String::from));
+            }
+            _ => {}
+        }
+        lines.join("\n")
     }
 }
 

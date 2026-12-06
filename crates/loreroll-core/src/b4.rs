@@ -1,10 +1,12 @@
-//! `b4` asked for what it alone knows of a branch.
+//! `b4` asked for what it alone knows of a branch, and for what it alone does to one.
 
+use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::git::{Git, run};
+use crate::git::{Git, Said, run};
+use crate::model::{ActionPlan, ActionStep, MsgId, Risk};
 
 /// How long `b4` may take with one branch. It is Python, and it formats every patch of the
 /// series before it answers.
@@ -98,16 +100,21 @@ fn is_true(said: &str) -> bool {
 }
 
 /// Why `b4` said nothing about a branch.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
-    /// `b4` is not installed, or cannot run `prep` here.
-    #[error("`b4 prep` could not be run: {0}")]
+    /// `b4` is not installed, or cannot run here.
+    #[error("`b4` could not be run: {0}")]
     Unavailable(String),
-    /// `b4 prep` reads a branch only from a work tree without uncommitted changes.
-    #[error("`b4 prep` reads a branch only from a work tree without uncommitted changes")]
+    /// The work tree of the branch has changes that were not committed.
+    #[error("`b4` works on a branch only in a work tree without uncommitted changes")]
     Dirty,
     #[error("`b4` does not manage this branch")]
     NotManaged,
+    /// The branch is checked out in no work tree.
+    #[error(
+        "is checked out in no work tree, and `b4 trailers` works on the branch where it is checked out"
+    )]
+    UncheckedOut,
     #[error("{0}")]
     Other(String),
 }
@@ -129,6 +136,129 @@ impl From<crate::Error> for Refusal {
             Refusal::Other(said)
         }
     }
+}
+
+/// What is done about the trailers a series' review collected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trailers {
+    /// `b4 trailers -u` stopped before it changes anything: it says which trailers it would
+    /// add.
+    pub preview: ActionPlan,
+    /// The same let to run: it adds them to the patches, rewriting the commits of the branch.
+    pub apply: ActionPlan,
+}
+
+impl Trailers {
+    /// The two, for the series on `branch` as its work tree `worktree` holds it. b4 reads
+    /// the review from the mailbox `mbox`, the thread that starts at `msgid`, and is asked
+    /// for nothing else.
+    pub fn on(branch: &str, worktree: &Path, msgid: &MsgId, mbox: &Path) -> Self {
+        let asked = |answered: bool| {
+            let mut argv = vec![String::from("b4")];
+            if !answered {
+                // b4 asks before it rewrites anything, unless it is told not to.
+                argv.push(String::from("-n"));
+            }
+            argv.extend(
+                [
+                    "--offline-mode",
+                    "--no-stdin",
+                    "trailers",
+                    "-u",
+                    "--use-local-mbox",
+                ]
+                .map(String::from),
+            );
+            argv.push(mbox.display().to_string());
+            argv.push(msgid.as_str().to_string());
+            argv
+        };
+        let plan = |step| ActionPlan {
+            title: format!("add the trailers the review of {branch} collected"),
+            steps: vec![step],
+        };
+        let cwd = worktree.to_path_buf();
+        Self {
+            preview: plan(ActionStep {
+                argv: asked(true),
+                // Answered so, b4 only lists what it found.
+                stdin: Some(String::from("n\n")),
+                cwd,
+                risk: Risk::ReadOnly,
+                summary: String::from(
+                    "b4 trailers -u, declined: says which trailers the review collected",
+                ),
+            }),
+            apply: plan(ActionStep {
+                argv: asked(false),
+                stdin: None,
+                cwd: worktree.to_path_buf(),
+                risk: Risk::LocalMutate,
+                summary: String::from(
+                    "b4 trailers -u: adds the trailers the review collected to the patches",
+                ),
+            }),
+        }
+    }
+
+    /// Reads what b4 came to once [`Self::apply`] or [`Self::preview`] ran and said what
+    /// `said` holds. `Err` when it refused, with its own reason.
+    pub(crate) fn read(&self, apply: bool, said: &Said) -> Result<Collected, Refusal> {
+        let step = |apply| {
+            if apply {
+                &self.apply.steps[0]
+            } else {
+                &self.preview.steps[0]
+            }
+        };
+        match (apply, said.status) {
+            (true, Some(0)) => Ok(Collected::Done(listing(&said.stderr()))),
+            // b4 ends with 130 when its question is answered with anything but yes.
+            (false, Some(130)) => Ok(Collected::WouldAdd {
+                listed: listing(&said.stderr())
+                    .trim_end_matches('\n')
+                    .trim_end_matches("---")
+                    .trim_end()
+                    .to_string(),
+                apply: self.apply.clone(),
+            }),
+            (false, Some(0)) => Ok(Collected::NothingToAdd),
+            (apply, _) => Err(refused(step(apply), said)),
+        }
+    }
+}
+
+/// What `b4 trailers -u` came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Collected {
+    /// Stopped short, b4 lists the trailers it would add. `apply` is what adds them.
+    WouldAdd { listed: String, apply: ActionPlan },
+    /// Stopped short, b4 found nothing to add.
+    NothingToAdd,
+    /// b4 was let to run, and says what it did: `Trailers updated.`, or that there was
+    /// nothing to update.
+    Done(String),
+}
+
+/// b4's words without what comes of how loreroll runs it: that it is offline, and that it
+/// left without changing anything when it was stopped.
+fn listing(said: &str) -> String {
+    said.lines()
+        .filter(|line| {
+            !line.starts_with("Running in OFFLINE mode") && *line != "Exiting without changes."
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// b4's refusal, told apart from what only comes of the way it was run.
+fn refused(step: &ActionStep, said: &Said) -> Refusal {
+    Refusal::from(crate::Error::Command {
+        command: step.shown(),
+        dir: step.cwd.display().to_string(),
+        status: said.status,
+        message: said.stderr().trim().to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -220,5 +350,106 @@ commit-425669b: probe: add a variable
             message: String::from("could not be run: No such file or directory (os error 2)"),
         };
         assert!(matches!(Refusal::from(missing), Refusal::Unavailable(_)));
+    }
+
+    fn trailers() -> Trailers {
+        Trailers::on(
+            "b4/probe",
+            Path::new("/work tree"),
+            &MsgId::new("p1@example.org"),
+            Path::new("/kept/thread.mbox"),
+        )
+    }
+
+    fn said(status: Option<i32>, err: &str) -> Said {
+        Said {
+            status,
+            out: Vec::new(),
+            err: err.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn the_preview_is_declined_and_adds_nothing_and_the_apply_is_let_to() {
+        let trailers = trailers();
+        let [preview] = &trailers.preview.steps[..] else {
+            panic!("the preview is one step");
+        };
+        let [apply] = &trailers.apply.steps[..] else {
+            panic!("the apply is one step");
+        };
+        assert_eq!(
+            preview.argv,
+            [
+                "b4",
+                "--offline-mode",
+                "--no-stdin",
+                "trailers",
+                "-u",
+                "--use-local-mbox",
+                "/kept/thread.mbox",
+                "p1@example.org",
+            ]
+            .map(String::from)
+        );
+        assert_eq!(preview.stdin.as_deref(), Some("n\n"));
+        // Told not to ask, b4 needs no answer.
+        assert_eq!(apply.stdin, None);
+        assert_eq!(apply.argv[1], "-n");
+        assert_eq!(&apply.argv[2..], &preview.argv[1..]);
+        assert_eq!(
+            (preview.risk, apply.risk),
+            (Risk::ReadOnly, Risk::LocalMutate)
+        );
+        assert_eq!(preview.cwd, Path::new("/work tree"));
+        assert_eq!(preview.cwd, apply.cwd);
+        assert!(!trailers.preview.needs_confirm());
+        assert!(trailers.apply.needs_confirm());
+    }
+
+    #[test]
+    fn what_b4_came_to_is_read_from_how_it_ended_and_from_what_it_said() {
+        let trailers = trailers();
+        let listed = said(
+            Some(130),
+            "Running in OFFLINE mode\nFinding code-review trailers for 1 commits...\n---\nprobe: check the return value\n  + Reviewed-by: Rev <rev@example.org>\n    via: https://lore.kernel.org/all/r1@example.org\n---\nExiting without changes.\n",
+        );
+        let Collected::WouldAdd { listed, apply } =
+            trailers.read(false, &listed).expect("b4 looked")
+        else {
+            panic!("b4 found trailers");
+        };
+        assert_eq!(
+            listed,
+            "Finding code-review trailers for 1 commits...\n---\nprobe: check the return value\n  + Reviewed-by: Rev <rev@example.org>\n    via: https://lore.kernel.org/all/r1@example.org"
+        );
+        assert_eq!(apply, trailers.apply, "what is offered is what was planned");
+        assert_eq!(
+            trailers.read(false, &said(Some(0), "No trailer updates found.")),
+            Ok(Collected::NothingToAdd)
+        );
+        assert!(matches!(
+            trailers.read(
+                false,
+                &said(Some(1), "CRITICAL: git-filter-repo is not installed")
+            ),
+            Err(Refusal::Unavailable(_))
+        ));
+
+        let done = "Invoking git-filter-repo to update trailers.\nTrailers updated.";
+        assert_eq!(
+            trailers.read(true, &said(Some(0), done)),
+            Ok(Collected::Done(String::from(done)))
+        );
+        assert!(matches!(
+            trailers.read(
+                true,
+                &said(
+                    Some(1),
+                    "CRITICAL: Repository contains uncommitted changes."
+                )
+            ),
+            Err(Refusal::Dirty)
+        ));
     }
 }

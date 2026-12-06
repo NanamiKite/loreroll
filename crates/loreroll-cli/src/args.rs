@@ -15,6 +15,7 @@ Usage:
   loreroll open --json --file <thread.mbox>
   loreroll open --json < thread.mbox
   loreroll status [--json] [--refresh] [--cache-dir <dir>]
+  loreroll trailers [--apply] [--json] [--refresh] [--cache-dir <dir>] [<branch>]
   loreroll --help | --version
 
   <branch>       The series to open on, among those b4 prep manages in the repository
@@ -26,9 +27,14 @@ Usage:
   -              Read the thread from stdin.
   status         The series b4 prep manages in the repository around the current directory,
                 each with what b4 says of it and the review of the version it sent last.
+  trailers       The trailers the review of the version a series sent last collected, as b4
+                 finds them: which it would add, or with --apply, adds to the patches.
 
 Options:
-  --json            Print the placed thread, or the status, as JSON and exit.
+  --json            Print the placed thread, the status or the trailers as JSON and exit.
+  --apply           Have b4 add the trailers to the patches, rewriting the commits of the
+                    branch. The branch has to be checked out in a work tree without
+                    uncommitted changes.
   --refresh         Ask the archive about a thread the cache holds.
   --cache-dir <dir> Keep copies of threads in <dir> instead of the user's cache directory.
   --                Take the next argument as the thread, even when it starts with `-`.
@@ -47,6 +53,7 @@ pub enum Command {
     Bench(Bench),
     Open(Open),
     Status(Status),
+    Trailers(Trailers),
     Help,
     Version,
 }
@@ -72,6 +79,21 @@ pub struct Status {
     pub refresh: bool,
     /// Where to keep copies of threads; the user's cache directory unless given.
     pub cache_dir: Option<PathBuf>,
+}
+
+/// The trailers the review of a series collected, and what is done with them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Trailers {
+    /// Have b4 add them to the patches; it only says which it would add otherwise.
+    pub apply: bool,
+    /// Print what came of it as JSON instead of as text.
+    pub json: bool,
+    /// Ask the archive about the thread the cache holds.
+    pub refresh: bool,
+    /// Where to keep copies of threads; the user's cache directory unless given.
+    pub cache_dir: Option<PathBuf>,
+    /// The series; the one committed to last when `None`.
+    pub branch: Option<String>,
 }
 
 /// The workbench: the series of the repository, each with the review of what it sent.
@@ -129,6 +151,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
     match first.to_str() {
         Some("open") => parse_open(args),
         Some("status") => parse_status(args),
+        Some("trailers") => parse_trailers(args),
         // Anything else is the branch to open the workbench on, or one of its options.
         _ => parse_bench(first, args),
     }
@@ -233,6 +256,46 @@ fn parse_status(mut args: impl Iterator<Item = OsString>) -> Result<Command, Str
         json: options.json,
         refresh: options.refresh,
         cache_dir: options.cache_dir,
+    }))
+}
+
+/// `trailers`: the trailers the review of a series collected, and whether to add them. The
+/// series is the one on `branch`, or the one committed to last.
+fn parse_trailers(mut rest: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut options = Options::default();
+    let mut apply = false;
+    let mut branch: Option<String> = None;
+    while let Some(arg) = rest.next() {
+        if arg == "--help" || arg == "-h" {
+            return Ok(Command::Help);
+        }
+        if arg == "--version" || arg == "-V" {
+            return Ok(Command::Version);
+        }
+        if arg == "--apply" {
+            apply = true;
+        } else if options.absorb(&mut rest, arg.clone())? {
+            continue;
+        } else {
+            match arg.to_str() {
+                Some(option) if option.starts_with('-') => {
+                    return Err(format!("unknown option `{option}`"));
+                }
+                Some(name) => {
+                    if branch.replace(name.to_string()).is_some() {
+                        return Err(String::from("trailers takes one branch at most"));
+                    }
+                }
+                None => return Err(String::from("the branch name is not valid Unicode")),
+            }
+        }
+    }
+    Ok(Command::Trailers(Trailers {
+        apply,
+        json: options.json,
+        refresh: options.refresh,
+        cache_dir: options.cache_dir,
+        branch,
     }))
 }
 
@@ -451,6 +514,40 @@ mod tests {
         assert_eq!(
             refused(&["a", "b"]),
             "the workbench takes one branch at most"
+        );
+    }
+
+    #[test]
+    fn trailers_takes_a_branch_and_says_whether_to_add_them() {
+        let trailers = match parse_words(&[
+            "trailers",
+            "--apply",
+            "--json",
+            "b4/probe",
+            "--refresh",
+            "--cache-dir",
+            "cache",
+        ]) {
+            Ok(Command::Trailers(trailers)) => trailers,
+            other => panic!("{other:?}"),
+        };
+        assert!(trailers.apply && trailers.json && trailers.refresh);
+        assert_eq!(trailers.branch.as_deref(), Some("b4/probe"));
+        assert_eq!(trailers.cache_dir, Some(PathBuf::from("cache")));
+        assert!(matches!(
+            parse_words(&["trailers"]),
+            Ok(Command::Trailers(Trailers {
+                apply: false,
+                json: false,
+                refresh: false,
+                cache_dir: None,
+                branch: None,
+            }))
+        ));
+        assert_eq!(refused(&["trailers", "--nope"]), "unknown option `--nope`");
+        assert_eq!(
+            refused(&["trailers", "a", "b"]),
+            "trailers takes one branch at most"
         );
     }
 }

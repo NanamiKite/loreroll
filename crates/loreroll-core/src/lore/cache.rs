@@ -107,6 +107,18 @@ impl Cache {
         Some(thread)
     }
 
+    /// The mail of the thread `locator` names, as the archive sent it, for a program that
+    /// reads a mailbox. `None` when the cache holds no whole copy of it.
+    pub fn mbox(&self, locator: &LoreLocator) -> Option<Vec<u8>> {
+        let entry = self.entry(locator);
+        let blob = read_bounded(&self.file("mbox", &entry.key, "mbox.gz"))?;
+        if entry.meta?.blob_sha256 != format!("{:x}", Sha256::digest(&blob)) {
+            return None;
+        }
+        let mail = Vec::with_capacity(blob.len().min(1 << 20));
+        read_all(decoded(Cursor::new(blob)).ok()?, mail)
+    }
+
     /// Keeps a fetched thread and the parse made of it, and has the index say which
     /// Message-IDs are in it. A cache that cannot be written to is no reason to fail: the
     /// thread is loaded all the same, and the index says nothing of what is not there.
@@ -256,14 +268,21 @@ fn read_postcard<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 /// others may have written to: a file that is endless or damaged is a miss.
 fn read_bounded(path: &Path) -> Option<Vec<u8>> {
     let file = File::open(path).ok()?;
-    let mut bytes = Vec::with_capacity(
+    let bytes = Vec::with_capacity(
         file.metadata()
             .ok()?
             .len()
             .min(MAX_THREAD_BYTES)
             .min(1 << 20) as usize,
     );
-    file.take(MAX_THREAD_BYTES + 1)
+    read_all(file, bytes)
+}
+
+/// Everything `reader` has, read into `bytes`, when the whole is no larger than a thread may
+/// be: one byte more than that says it is larger.
+fn read_all(reader: impl Read, mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+    reader
+        .take(MAX_THREAD_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
     (bytes.len() as u64 <= MAX_THREAD_BYTES).then_some(bytes)

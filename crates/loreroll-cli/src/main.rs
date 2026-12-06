@@ -12,16 +12,16 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use loreroll_core::Error;
+use loreroll_core::b4::Collected;
 use loreroll_core::git::Git;
 use loreroll_core::local::{self, Series};
 use loreroll_core::lore::{Cache, LoadInfo, LoreClient, Revalidate, load};
-use loreroll_core::model::AnchoredThread;
-use loreroll_core::model::ThreadOrigin;
+use loreroll_core::model::{AnchoredThread, MsgId, ThreadOrigin};
 use loreroll_core::review::{self, Sources};
 use loreroll_core::store::Store;
 use tui::render::printable;
 
-use args::{Bench, Command, Open, Status};
+use args::{Bench, Command, Open, Status, Trailers};
 
 /// Width of the text printed when there is no terminal to draw on.
 const TEXT_WIDTH: u16 = 100;
@@ -31,6 +31,8 @@ const TEXT_WIDTH: u16 = 100;
 enum Failure {
     Core(Error),
     Io(io::Error),
+    /// A sentence of loreroll's own.
+    Said(String),
 }
 
 impl fmt::Display for Failure {
@@ -38,6 +40,7 @@ impl fmt::Display for Failure {
         match self {
             Self::Core(error) => write!(f, "{error}"),
             Self::Io(error) => write!(f, "{error}"),
+            Self::Said(sentence) => write!(f, "{sentence}"),
         }
     }
 }
@@ -69,6 +72,7 @@ fn main() -> ExitCode {
         Command::Open(open) => open_thread(open),
         Command::Bench(bench) => open_bench(bench),
         Command::Status(status) => show_status(status),
+        Command::Trailers(asked) => show_trailers(asked),
     }
 }
 
@@ -251,6 +255,97 @@ fn read_series(series: &Series, sources: &Sources<'_>) -> Result<report::Read, F
             report::Read::unreviewed(patches, Some(version), Some(error.to_string()))
         }
     })
+}
+
+/// Asks b4 what the review of the version a series sent last collected, and has it add the
+/// trailers when `--apply` is given: as JSON when asked for, as text otherwise.
+fn show_trailers(asked: Trailers) -> ExitCode {
+    let AskedOf {
+        branch,
+        version,
+        msgid,
+        collected,
+    } = match asked_of(&asked) {
+        Ok(asked_of) => asked_of,
+        Err(failure) => return complain(&failure),
+    };
+    let told = report::Trailers::of(&branch, version, &msgid, &collected);
+    if asked.json {
+        match told.json() {
+            Ok(text) => print(&text),
+            Err(error) => complain(&io::Error::other(error).into()),
+        }
+    } else {
+        print(&told.text())
+    }
+}
+
+/// What was asked of b4, and what it came to.
+struct AskedOf {
+    branch: String,
+    version: u32,
+    msgid: MsgId,
+    collected: Collected,
+}
+
+/// Asks b4 about the trailers of the series `branch` names, or of the one committed to last:
+/// which it would add, or — with `apply` — has it add them.
+fn asked_of(asked: &Trailers) -> Result<AskedOf, Failure> {
+    let git = Git::at(&std::env::current_dir()?)?;
+    let workspace = local::find(&git)?;
+    let series = the_series(&workspace, asked.branch.as_deref())?;
+    // b4 reads the trailers from the thread of the version sent last.
+    let version = series.last_sent().ok_or_else(|| {
+        Failure::Said(format!(
+            "{} has not been sent yet: there is no review to collect trailers from",
+            series.branch
+        ))
+    })?;
+    let where_at = series.thread_of(version)?;
+    let cache = cache_for(&asked.cache_dir).ok_or(Error::Uncached {
+        msgid: where_at.msgid.clone(),
+    })?;
+    // The thread is brought in as the review brings it, so that b4 reads what loreroll
+    // holds of it.
+    load(
+        &LoreClient::new(),
+        &ThreadOrigin::Lore(where_at.clone()),
+        Some(&cache),
+        asks_again(asked.refresh),
+        &mut |_| {},
+    )?;
+    let mailbox = review::mailbox(&cache, &where_at)?;
+    let collected = review::trailers(series, &mailbox, &git, asked.apply)?;
+    Ok(AskedOf {
+        branch: series.branch.clone(),
+        version,
+        msgid: where_at.msgid,
+        collected,
+    })
+}
+
+/// The series on `branch`, or the one committed to last.
+fn the_series<'a>(
+    workspace: &'a local::Workspace,
+    branch: Option<&str>,
+) -> Result<&'a Series, Failure> {
+    match branch {
+        Some(branch) => workspace
+            .series
+            .iter()
+            .find(|series| series.branch == branch)
+            .ok_or_else(|| {
+                Failure::Said(format!(
+                    "no series b4 prep manages is on a branch named `{branch}`"
+                ))
+            }),
+        None => workspace.series.first().ok_or_else(|| {
+            Failure::Said(format!(
+                "no series b4 prep manages in {}",
+                workspace.root.display()
+            ))
+        }),
+    }
 }
 
 fn shown(open: &Open, thread: &AnchoredThread, info: &LoadInfo) -> ExitCode {

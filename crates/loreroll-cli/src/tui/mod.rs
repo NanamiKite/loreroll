@@ -15,11 +15,12 @@ use std::thread;
 use std::time::Duration;
 
 use loreroll_core::Error;
+use loreroll_core::b4::Collected;
 use loreroll_core::git::Git;
 use loreroll_core::local::{self, Series};
 use loreroll_core::lore::{Cache, LoadInfo, LoreClient, Revalidate, Stage, load};
-use loreroll_core::model::{AnchorTarget, AnchoredThread, ThreadOrigin};
-use loreroll_core::review::{self, Sources};
+use loreroll_core::model::{ActionPlan, AnchorTarget, AnchoredThread, LoreLocator, ThreadOrigin};
+use loreroll_core::review::{self, Mailbox, Sources};
 use loreroll_core::store::Store;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -76,6 +77,10 @@ const BENCH_KEYS: &[(&str, &str)] = &[
     ("[ ]", "previous, next version sent"),
     ("h l", "previous, next series"),
     ("r", "ask b4 and the archive about every series again"),
+    (
+        "T",
+        "trailers the review collected: ask b4 which, and add them",
+    ),
 ];
 
 /// How a session ended.
@@ -190,8 +195,11 @@ fn session(
     // One worker, one job at a time: neither b4 nor the archive is asked of at once.
     let (jobs, work) = mpsc::channel::<Job>();
     thread::spawn(move || {
+        // The thread written out for b4 by the last offer of trailers: what adds them reads
+        // the one the offer was made from.
+        let mut written = None;
         for job in work {
-            job.run(&tx, &client, cache.as_ref().as_ref());
+            job.run(&tx, &client, cache.as_ref().as_ref(), &mut written);
         }
     });
     let mut app = App::start(mode, asks, jobs);
@@ -236,7 +244,17 @@ enum Message {
     Loaded(Box<Result<(AnchoredThread, LoadInfo), Error>>),
     Surveyed(Box<Result<(local::Workspace, Vec<Read>), Error>>),
     Read(Box<Read>),
+    Trailers(Box<Asked>),
     Signal(i32),
+}
+
+/// What b4 came to about the trailers of a series' review, as the worker brings it in.
+#[derive(Debug)]
+struct Asked {
+    branch: String,
+    version: u32,
+    /// What came of it, or why b4 was not asked.
+    result: Result<Collected, String>,
 }
 
 /// What the worker is asked to do. It does one at a time, in the order given.
@@ -260,6 +278,15 @@ enum Job {
         version: u32,
         revalidate: Revalidate,
     },
+    /// Ask `b4` which trailers the review of `version` of the series collected, from the
+    /// thread the cache holds at `where_at`; with `apply`, have it add them.
+    Trailers {
+        dir: PathBuf,
+        series: Box<Series>,
+        version: u32,
+        where_at: LoreLocator,
+        apply: bool,
+    },
 }
 
 impl Job {
@@ -273,12 +300,20 @@ impl Job {
             Self::Open { .. } => "loading the thread",
             Self::Survey { .. } => "asking b4 and the archive about the series",
             Self::Review { .. } => "reading the review of a version",
+            Self::Trailers { apply: false, .. } => "asking b4 about the trailers",
+            Self::Trailers { .. } => "adding the trailers",
         }
     }
 
     /// Does it on the worker's thread. Whatever comes of it, a panic included, is one message:
     /// the interface must not be left waiting for news that never comes.
-    fn run(self, tx: &Sender<Message>, client: &LoreClient, cache: Option<&Cache>) {
+    fn run(
+        self,
+        tx: &Sender<Message>,
+        client: &LoreClient,
+        cache: Option<&Cache>,
+        written: &mut Option<Mailbox>,
+    ) {
         let said = tx.clone();
         let mut report = move |stage| {
             let _ = said.send(Message::Stage(stage));
@@ -314,6 +349,21 @@ impl Job {
                             &mut report,
                         )
                     })
+                })
+                .map_err(|error| error.to_string()),
+            })),
+            Job::Trailers {
+                dir,
+                series,
+                version,
+                where_at,
+                apply,
+            } => Message::Trailers(Box::new(Asked {
+                branch: series.branch.clone(),
+                version,
+                result: caught("the trailers", || {
+                    Git::at(&dir)
+                        .and_then(|git| trailers(&git, &series, &where_at, cache, written, apply))
                 })
                 .map_err(|error| error.to_string()),
             })),
@@ -404,6 +454,35 @@ fn read(
     )
 }
 
+/// Asks `b4` about the trailers the review of the thread at `where_at` collected, and has it
+/// add them when `apply` is set. b4 reads the thread from a mailbox written out of the cache;
+/// what adds the trailers reads the one the offer was made from.
+fn trailers(
+    git: &Git,
+    series: &Series,
+    where_at: &LoreLocator,
+    cache: Option<&Cache>,
+    written: &mut Option<Mailbox>,
+    apply: bool,
+) -> Result<Collected, Error> {
+    match (
+        apply,
+        written.as_ref().filter(|mailbox| mailbox.holds(where_at)),
+    ) {
+        // What was listed is what is added: the mailbox the offer was made from.
+        (true, Some(mailbox)) => review::trailers(series, mailbox, git, true),
+        (apply, _) => {
+            let cache = cache.ok_or(Error::Uncached {
+                msgid: where_at.msgid.clone(),
+            })?;
+            let mailbox = review::mailbox(cache, where_at)?;
+            let collected = review::trailers(series, &mailbox, git, apply)?;
+            *written = Some(mailbox);
+            Ok(collected)
+        }
+    }
+}
+
 /// How far the worker is through a job, as the page says of it. Empty when it is nothing
 /// to say.
 fn said(stage: Stage) -> &'static str {
@@ -438,6 +517,10 @@ fn inbox(rx: &Receiver<Message>, app: &mut App) -> Result<Option<Outcome>, Failu
                 app.done();
                 app.read(*read);
             }
+            Ok(Message::Trailers(asked)) => {
+                app.done();
+                app.offered(*asked);
+            }
             Ok(Message::Signal(signal)) => return Ok(Some(Outcome::Signal(signal))),
             Err(TryRecvError::Empty) => return Ok(None),
             Err(TryRecvError::Disconnected) => {
@@ -465,6 +548,35 @@ enum Phase {
     },
 }
 
+/// What b4 said of the trailers of a series' review, over the page, and what adds what it
+/// found.
+struct Offer {
+    /// Of the series on this branch.
+    branch: String,
+    version: u32,
+    /// b4's words.
+    said: String,
+    /// What adds the trailers, when there are some to add and they were not added.
+    apply: Option<ActionPlan>,
+    /// How far `said` is scrolled.
+    top: u16,
+}
+
+impl Offer {
+    /// What the box shows: b4's words, and the command that adds what it found.
+    fn text(&self) -> String {
+        let Some([step]) = self.apply.as_ref().map(|plan| plan.steps.as_slice()) else {
+            return self.said.clone();
+        };
+        format!(
+            "{}\n\ny adds them to the patches, running in {}:\n{}",
+            self.said,
+            step.cwd.display(),
+            step.shown()
+        )
+    }
+}
+
 struct App {
     /// What the page is about.
     mode: Mode,
@@ -486,6 +598,8 @@ struct App {
     /// Whether nothing was shown yet: a failure before then is the end.
     first: bool,
     help: bool,
+    /// The box over the page that says what b4 found of the trailers of a series.
+    offer: Option<Offer>,
 }
 
 impl App {
@@ -523,6 +637,7 @@ impl App {
             remark: None,
             first: true,
             help: false,
+            offer: None,
         };
         app.give(first);
         app
@@ -789,6 +904,134 @@ impl App {
     fn can_refresh(&self) -> bool {
         self.out.is_empty() && (self.is_bench() || self.is_archived())
     }
+
+    /// Asks b4 which trailers the review of the version shown collected. What comes of it is
+    /// said in a box over the page.
+    fn ask_trailers(&mut self) {
+        let Mode::Bench(bench) = &mut self.mode else {
+            return;
+        };
+        let Some(series) = bench.current() else {
+            return;
+        };
+        if !self.out.is_empty() {
+            self.remark = Some(String::from(
+                "b4 is being asked something else: wait for its answer",
+            ));
+            return;
+        }
+        // Of the version whose review the page shows.
+        let version = self
+            .about
+            .as_ref()
+            .map(|(_, version)| *version)
+            .or_else(|| series.last_sent());
+        let Some(version) = version else {
+            self.remark = Some(format!(
+                "{} has not been sent yet: there is no review to collect trailers from",
+                series.branch
+            ));
+            return;
+        };
+        match series.thread_of(version) {
+            Ok(where_at) => {
+                self.offer = Some(Offer {
+                    branch: series.branch.clone(),
+                    version,
+                    said: String::from("asking b4…"),
+                    apply: None,
+                    top: 0,
+                });
+                let job = Job::Trailers {
+                    dir: bench.root().to_path_buf(),
+                    series: Box::new(series.clone()),
+                    version,
+                    where_at,
+                    apply: false,
+                };
+                self.give(job);
+            }
+            Err(error) => self.remark = Some(error.to_string()),
+        }
+    }
+
+    /// b4's answer about the trailers of a series: the box over the page says what came of
+    /// it, and offers to add what was found.
+    fn offered(&mut self, asked: Asked) {
+        let Asked {
+            branch,
+            version,
+            result,
+        } = asked;
+        let offer = |said: String, apply: Option<ActionPlan>| Offer {
+            branch: branch.clone(),
+            version,
+            said,
+            apply,
+            top: 0,
+        };
+        self.offer = Some(match result {
+            Ok(Collected::WouldAdd { listed, apply }) => offer(listed, Some(apply)),
+            Ok(Collected::NothingToAdd) => offer(String::from("No trailer updates found."), None),
+            Ok(Collected::Done(said)) => {
+                // The commits changed: what b4 and the branch say of the series is read
+                // again.
+                self.read_again();
+                offer(said, None)
+            }
+            Err(why) => offer(why, None),
+        });
+    }
+
+    /// Lets b4 add the trailers the box offers.
+    fn add_trailers(&mut self) {
+        let Mode::Bench(bench) = &mut self.mode else {
+            return;
+        };
+        let Some(offer) = self.offer.as_mut() else {
+            return;
+        };
+        // Offered once: b4 is not let to rewrite the branch twice.
+        if offer.apply.take().is_none() {
+            return;
+        }
+        let Some(series) = bench.named(&offer.branch).cloned() else {
+            return;
+        };
+        let Ok(where_at) = series.thread_of(offer.version) else {
+            return;
+        };
+        let version = offer.version;
+        offer.said = String::from("adding the trailers…");
+        let job = Job::Trailers {
+            dir: bench.root().to_path_buf(),
+            series: Box::new(series),
+            version,
+            where_at,
+            apply: true,
+        };
+        self.give(job);
+    }
+
+    /// Scrolls what the box over the page says.
+    fn scroll_offer(&mut self, by: i16) {
+        if let Some(offer) = self.offer.as_mut() {
+            offer.top = offer.top.saturating_add_signed(by);
+        }
+    }
+
+    /// Reads the series again as the repository holds them now, asking the archive only
+    /// about a thread whose copy is stale.
+    fn read_again(&mut self) {
+        let Mode::Bench(bench) = &self.mode else {
+            return;
+        };
+        let job = Job::Survey {
+            dir: bench.root().to_path_buf(),
+            revalidate: Revalidate::WhenStale,
+        };
+        self.give(job);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -805,6 +1048,9 @@ fn on_key(app: &mut App, key: KeyEvent) -> Action {
     let pressed = key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT;
     if !pressed {
         return Action::None;
+    }
+    if app.offer.is_some() {
+        return offered(app, key.code);
     }
     if key.code == KeyCode::Char('q') || key.code == KeyCode::Esc {
         return Action::Quit;
@@ -824,6 +1070,7 @@ fn on_key(app: &mut App, key: KeyEvent) -> Action {
             KeyCode::Char('H') => app.step_series(false),
             KeyCode::Char('L') => app.step_series(true),
             KeyCode::Char('r') if app.can_refresh() => app.refresh(),
+            KeyCode::Char('T') => app.ask_trailers(),
             _ => {}
         }
     } else if key.code == KeyCode::Char('r') && app.can_refresh() {
@@ -862,6 +1109,24 @@ fn on_key(app: &mut App, key: KeyEvent) -> Action {
     Action::None
 }
 
+/// What a key does while the box of trailers is over the page: the page under it answers
+/// nothing until the box is gone.
+fn offered(app: &mut App, key: KeyCode) -> Action {
+    if app.help {
+        app.help = false;
+        return Action::None;
+    }
+    match key {
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('T') => app.offer = None,
+        KeyCode::Char('?') => app.help = true,
+        KeyCode::Char('y') => app.add_trailers(),
+        KeyCode::Char('j') | KeyCode::Down => app.scroll_offer(1),
+        KeyCode::Char('k') | KeyCode::Up => app.scroll_offer(-1),
+        _ => {}
+    }
+    Action::None
+}
+
 /// The lines of the page the reader is looking at, cut to the body's height.
 fn column<'t>(
     thread: &'t AnchoredThread,
@@ -893,6 +1158,14 @@ fn column<'t>(
 fn state(app: &App) -> Vec<Span<'static>> {
     if let Some(busy) = app.busy() {
         return vec![busy.into()];
+    }
+    if let Some(offer) = &app.offer {
+        let adding = if offer.apply.is_some() {
+            "y adds them to the patches · "
+        } else {
+            ""
+        };
+        return vec![format!("{adding}j k scroll · Esc closes").dim()];
     }
     if let Some(remark) = &app.remark {
         return vec![remark.clone().yellow()];
@@ -960,6 +1233,9 @@ fn draw(frame: &mut Frame, app: &mut App) {
             );
         }
     }
+    if let Some(offer) = &app.offer {
+        draw_offer(frame, offer);
+    }
     if app.help {
         let keys: Vec<Line> = app
             .keys()
@@ -1000,6 +1276,35 @@ fn centered(around: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
+/// The box over the page that says what b4 found of the trailers of a series, and the command
+/// that adds them.
+fn draw_offer(frame: &mut Frame, offer: &Offer) {
+    let width = 100.min(frame.area().width);
+    let text = offer.text();
+    let lines = render::wrap(&text, usize::from(width.saturating_sub(2)));
+    let shown = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    // The box leaves a line above and below it.
+    let height = shown
+        .saturating_add(2)
+        .min(frame.area().height.saturating_sub(2));
+    // Scrolled no further than its last line.
+    let top = offer
+        .top
+        .min(shown.saturating_sub(height.saturating_sub(2)));
+    let area = centered(frame.area(), width, height);
+    let lines: Vec<Line> = lines.iter().map(|line| Line::from(line.as_str())).collect();
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((top, 0))
+            .block(Block::bordered().title(format!(
+                " trailers of {}, review of v{} ",
+                offer.branch, offer.version
+            ))),
+        area,
+    );
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -1007,7 +1312,7 @@ mod tests {
     use crate::fixture;
     use crate::tui::bench::{review, series};
     use crate::tui::view::Row;
-    use loreroll_core::model::{LoreLocator, MsgId};
+    use loreroll_core::model::{ActionPlan, ActionStep, LoreLocator, MsgId, Risk};
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
@@ -1512,5 +1817,220 @@ mod tests {
             };
             view.is_folded(comment)
         }
+    }
+
+    /// What b4 runs to add the trailers it listed, as the box offers it.
+    fn adding() -> ActionPlan {
+        ActionPlan {
+            title: String::from("add the trailers the review of b4/probe collected"),
+            steps: vec![ActionStep {
+                argv: [
+                    "b4",
+                    "-n",
+                    "--offline-mode",
+                    "--no-stdin",
+                    "trailers",
+                    "-u",
+                    "--use-local-mbox",
+                    "/kept/thread.mbox",
+                    "b4/probe-v1@example.org",
+                ]
+                .map(String::from)
+                .to_vec(),
+                stdin: None,
+                cwd: PathBuf::from("/repo"),
+                risk: Risk::LocalMutate,
+                summary: String::from("adds them"),
+            }],
+        }
+    }
+
+    /// b4's answer about the trailers of the series on `branch`, as the worker brings it in.
+    fn answered(result: Result<Collected, String>) -> Message {
+        Message::Trailers(Box::new(Asked {
+            branch: String::from("b4/probe"),
+            version: 1,
+            result,
+        }))
+    }
+
+    /// What the status line says.
+    fn said(app: &App) -> String {
+        state(app)[0].to_string()
+    }
+
+    #[test]
+    fn the_trailers_are_asked_of_b4_and_added_from_the_box_over_the_page() {
+        let (mut app, given) = workbench(vec![series("b4/probe", &[1])], None);
+        let (tx, rx) = mpsc::channel();
+
+        on_key(&mut app, pressed(KeyCode::Char('T')));
+        assert!(
+            matches!(
+                given.try_recv(),
+                Ok(Job::Trailers {
+                    apply: false,
+                    version: 1,
+                    ..
+                })
+            ),
+            "b4 is asked which trailers it would add"
+        );
+        let offer = app.offer.as_ref().expect("the box is over the page");
+        assert_eq!(
+            (offer.branch.as_str(), offer.version, offer.said.as_str()),
+            ("b4/probe", 1, "asking b4…")
+        );
+        assert_eq!(said(&app), "asking b4 about the trailers…");
+        // b4 is asked one thing at a time.
+        app.offer = None;
+        on_key(&mut app, pressed(KeyCode::Char('T')));
+        assert_eq!(given.try_recv(), Err(TryRecvError::Empty));
+        assert!(
+            app.remark
+                .as_deref()
+                .is_some_and(|remark| remark.starts_with("b4 is being asked something else")),
+            "and the page says why nothing happened"
+        );
+
+        // b4 lists what it would add: the box says so, with the command that adds them.
+        let listed =
+            String::from("probe: check the return value\n  + Reviewed-by: Rev <rev@example.org>");
+        tx.send(answered(Ok(Collected::WouldAdd {
+            listed: listed.clone(),
+            apply: adding(),
+        })))
+        .expect("the answer arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert!(!app.is_waiting());
+        let offer = app.offer.as_ref().expect("the box stays over the page");
+        assert!(offer.said.contains("+ Reviewed-by: Rev <rev@example.org>"));
+        assert!(
+            offer.text().contains(
+                "y adds them to the patches, running in /repo:\nb4 -n --offline-mode --no-stdin trailers -u --use-local-mbox /kept/thread.mbox b4/probe-v1@example.org"
+            ),
+            "{}",
+            offer.text()
+        );
+        assert_eq!(
+            said(&app),
+            "y adds them to the patches · j k scroll · Esc closes"
+        );
+
+        // The box takes the keys the page under it would answer to.
+        on_key(&mut app, pressed(KeyCode::Char('j')));
+        assert_eq!(
+            app.offer.as_ref().map(|offer| offer.top),
+            Some(1),
+            "j scrolls the box"
+        );
+        on_key(&mut app, pressed(KeyCode::Char('k')));
+        assert_eq!(app.offer.as_ref().map(|offer| offer.top), Some(0));
+        assert_eq!(
+            on_key(&mut app, pressed(KeyCode::Char('q'))),
+            Action::None,
+            "q closes the box, not the workbench"
+        );
+        assert!(app.offer.is_none());
+
+        // `y` lets b4 add them, once.
+        on_key(&mut app, pressed(KeyCode::Char('T')));
+        assert!(matches!(
+            given.try_recv(),
+            Ok(Job::Trailers { apply: false, .. })
+        ));
+        tx.send(answered(Ok(Collected::WouldAdd {
+            listed,
+            apply: adding(),
+        })))
+        .expect("the answer arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        on_key(&mut app, pressed(KeyCode::Char('y')));
+        assert!(
+            matches!(
+                given.try_recv(),
+                Ok(Job::Trailers {
+                    apply: true,
+                    version: 1,
+                    ..
+                })
+            ),
+            "b4 is let to add them"
+        );
+        assert_eq!(
+            app.offer
+                .as_ref()
+                .map(|offer| (offer.apply.is_none(), offer.said.as_str())),
+            Some((true, "adding the trailers…"))
+        );
+        assert_eq!(said(&app), "adding the trailers…");
+        on_key(&mut app, pressed(KeyCode::Char('y')));
+        assert_eq!(given.try_recv(), Err(TryRecvError::Empty), "offered once");
+
+        // b4 says it added them: the box says so, and the series are read again.
+        tx.send(answered(Ok(Collected::Done(String::from(
+            "Trailers updated.",
+        )))))
+        .expect("the answer arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert_eq!(
+            app.offer.as_ref().map(|offer| offer.said.as_str()),
+            Some("Trailers updated.")
+        );
+        assert!(
+            matches!(
+                given.try_recv(),
+                Ok(Job::Survey {
+                    revalidate: Revalidate::WhenStale,
+                    ..
+                })
+            ),
+            "what the branch says is read again, without asking the archive about a fresh copy"
+        );
+        assert_eq!(said(&app), "asking b4 and the archive about the series…");
+        app.done();
+        assert_eq!(said(&app), "j k scroll · Esc closes");
+
+        // Why b4 refused is said in the box, and nothing is offered.
+        app.offer = None;
+        on_key(&mut app, pressed(KeyCode::Char('T')));
+        assert!(matches!(
+            given.try_recv(),
+            Ok(Job::Trailers { apply: false, .. })
+        ));
+        tx.send(answered(Err(String::from(
+            "b4/probe: is checked out in no work tree, and `b4 trailers` works on the branch \
+             where it is checked out",
+        ))))
+        .expect("the answer arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        let offer = app.offer.as_ref().expect("the box says why");
+        assert!(
+            offer
+                .said
+                .starts_with("b4/probe: is checked out in no work tree")
+        );
+        assert!(offer.apply.is_none());
+        on_key(&mut app, pressed(KeyCode::Char('y')));
+        assert_eq!(given.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Esc)), Action::None);
+        assert!(app.offer.is_none());
+        assert_eq!(
+            on_key(&mut app, pressed(KeyCode::Char('q'))),
+            Action::Quit,
+            "with the box gone, q quits again"
+        );
+    }
+
+    #[test]
+    fn a_series_that_sent_nothing_is_not_asked_of_b4_for_trailers() {
+        let (mut app, given) = workbench(vec![series("b4/probe", &[])], None);
+        on_key(&mut app, pressed(KeyCode::Char('T')));
+        assert_eq!(given.try_recv(), Err(TryRecvError::Empty));
+        assert!(app.offer.is_none());
+        assert_eq!(
+            app.remark.as_deref(),
+            Some("b4/probe has not been sent yet: there is no review to collect trailers from")
+        );
     }
 }

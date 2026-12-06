@@ -1,10 +1,14 @@
-//! A series as its branch holds it, with the review of one sent version placed on it.
+//! A series as its branch holds it, with the review of one sent version placed on it, and
+//! the trailers the review collected, for b4 to add.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::Error;
+use crate::action::execute;
+use crate::b4::{Collected, Refusal};
 use crate::git::Git;
 use crate::local::{LocalPatch, Series, patches};
 use crate::lore::{Cache, LoreClient, Revalidate, Stage, load};
@@ -14,6 +18,7 @@ use crate::model::{
 };
 use crate::project::{Place, Placed, Projection, on_series, patch_ids, project};
 use crate::store::Store;
+use crate::{Error, explain_io};
 
 /// A series as its branch holds it, with the review of one sent version placed on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,4 +283,78 @@ fn fallback(reason: AnchorReason) -> PatchFallback {
         AnchorReason::AmbiguousQuote => PatchFallback::AmbiguousQuote,
         _ => PatchFallback::QuoteNotFound,
     }
+}
+
+/// The mail of a thread as the cache holds it, written out where b4 reads it. It is there
+/// for as long as this lives.
+#[derive(Debug)]
+pub struct Mailbox {
+    path: PathBuf,
+    /// The thread whose mail is in it, as the cache names it.
+    where_at: LoreLocator,
+    /// The directory `path` is in.
+    _kept: tempfile::TempDir,
+}
+
+impl Mailbox {
+    /// The mailbox, as b4 is told of it.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The thread whose mail is in it, which starts at the Message-ID b4 is told of.
+    pub fn where_at(&self) -> &LoreLocator {
+        &self.where_at
+    }
+
+    /// Whether it was written for the thread at `where_at`.
+    pub fn holds(&self, where_at: &LoreLocator) -> bool {
+        self.where_at == *where_at
+    }
+}
+
+/// Writes the mail of the thread at `where_at`, as the cache holds it, out for b4 to read.
+/// `Err` when the cache holds no whole copy of it.
+pub fn mailbox(cache: &Cache, where_at: &LoreLocator) -> Result<Mailbox, Error> {
+    let mail = cache.mbox(where_at).ok_or(Error::Uncached {
+        msgid: where_at.msgid.clone(),
+    })?;
+    let kept =
+        tempfile::tempdir().map_err(|error| explain_io(error, "a directory for the mailbox"))?;
+    let path = kept.path().join("thread.mbox");
+    fs::write(&path, mail).map_err(|error| explain_io(error, "the mailbox for b4"))?;
+    Ok(Mailbox {
+        path,
+        where_at: where_at.clone(),
+        _kept: kept,
+    })
+}
+
+/// Asks `b4` about the trailers the review of the thread in `mailbox` collected, and has it
+/// add them to the patches when `apply` is set; otherwise b4 is stopped short of that and
+/// only lists them. b4 is run in the work tree the branch of the series is checked out in,
+/// and is asked for nothing else. `Err` when b4 refused, in its own words.
+pub fn trailers(
+    series: &Series,
+    mailbox: &Mailbox,
+    git: &Git,
+    apply: bool,
+) -> Result<Collected, Error> {
+    let refused = |refusal: Refusal| Error::Branch {
+        branch: series.branch.clone(),
+        message: refusal.to_string(),
+    };
+    let trailers = series
+        .trailers(&mailbox.where_at.msgid, mailbox.path())
+        .map_err(refused)?;
+    let step = |apply| {
+        if apply {
+            &trailers.apply.steps[0]
+        } else {
+            &trailers.preview.steps[0]
+        }
+    };
+    let said =
+        execute(step(apply), git.environment()).map_err(|error| refused(Refusal::from(error)))?;
+    trailers.read(apply, &said).map_err(refused)
 }

@@ -59,12 +59,13 @@ Pre-release. What works:
 - The archive client and its cache: one request at a time, and a local copy of each thread.
 - A personal `[x]` checklist of review comments, kept in the state file.
 - Outdated comments: a comment that cannot stand where it was sent says why.
+- Collecting the trailers a review collected with `b4 trailers`: which `b4` would add, and adding them to the patches.
 
-loreroll reads: it sends nothing and changes nothing in the repository. To read a series it runs `git` and `b4 prep --show-info`, which read only.
+loreroll never sends mail. The workbench and `status` read only: to read a series they run `git` and `b4 prep --show-info`. `trailers` lists the trailers `b4` would add. `trailers --apply`, and `y` in the box of trailers, have `b4` rewrite the commits of the branch.
 
 Planned, not there yet:
 
-- The rest of the local `b4` loop: the `b4 prep` checks (`b4 prep --check`), collecting recipients, editing the cover letter, collecting trailers with `b4 trailers`, sending, rerolls end to end.
+- The rest of the local `b4` loop: the `b4 prep` checks (`b4 prep --check`), collecting recipients, editing the cover letter, sending, rerolls end to end.
 - An MCP server for coding agents.
 
 ## Install
@@ -85,12 +86,13 @@ loreroll open [--json] [--refresh] [--cache-dir <dir>] <url | msgid>
 loreroll open --json --file <thread.mbox>
 loreroll open --json < thread.mbox
 loreroll status [--json] [--refresh] [--cache-dir <dir>]
+loreroll trailers [--apply] [--json] [--refresh] [--cache-dir <dir>] [<branch>]
 loreroll --help | --version
 ```
 
 `<url>` is a thread address on a public-inbox instance, for example `https://lore.kernel.org/all/<msgid>/T/#u`. A `<msgid>` on its own is looked up on lore.kernel.org/all; `--` before it takes it as it is, so that one starting with `-` can be given. `--file` reads the thread from an mbox or mbox.gz file and `-` from stdin; neither touches the archive. `-` needs the thread piped in: with the terminal as its input the command is refused and the exit code is 2, whatever the output.
 
-With no command, loreroll is the workbench: it shows the series that `b4 prep` manages in the repository around the current directory, and opens on the one committed to last, or on `<branch>` when it is named. `status` tells of the same series and takes no thread. With `--refresh`, the workbench and `status` ask the archive about every thread the cache holds. `--json` is refused for the workbench, which draws on a terminal; `status --json` prints the series as JSON.
+With no command, loreroll is the workbench: it shows the series that `b4 prep` manages in the repository around the current directory, and opens on the one committed to last, or on `<branch>` when it is named. `status` tells of the same series and takes no thread. `trailers` is about one series: the one on `<branch>`, or the one committed to last when no branch is named. With `--refresh`, the workbench and `status` ask the archive about every thread the cache holds, and `trailers` about the one it reads. `--json` is refused for the workbench, which draws on a terminal; `status --json` and `trailers --json` print as JSON.
 
 A thread is shown in one of three ways:
 
@@ -111,11 +113,42 @@ b4/frob v2 1 patch
   b4: recipients to collect; patch checks to run
   review of v1: 3 comments, 1 ticked, 1 outdated, Signed-off-by: 1
 b4/poll v1 0 patches
-  b4 said nothing: `b4 prep` reads a branch only from a work tree without uncommitted changes
+  b4 said nothing: `b4` works on a branch only in a work tree without uncommitted changes
   not sent yet
 ```
 
 Both are said in brackets after the patch count: `in a work tree of its own` for a series checked out in another work tree, `with changes not committed` for one whose work tree has changes to tracked files that were not committed. What `b4` asks is a list joined with `; `: `cover letter to edit`, `recipients to collect`, `recipients to collect with --auto-to-cc`, `prerequisite series to be merged first`, `patch checks to run`, `dependencies to check`, `patch checks failing`. A series that sent nothing says `not sent yet`. One whose review could not be read says `the review of v1 could not be read:` and the reason. After the series come the branches `b4` manages whose cover letter cannot be read, each with the reason.
+
+### `trailers`
+
+`trailers` has `b4 trailers -u` say which trailers the review of the version a series sent last collected, and adds them with `--apply`. `b4` reads the thread from the copy loreroll keeps in its cache: the thread is brought in as `status` brings it, so the archive is asked only when the copy is stale, or always with `--refresh`. `b4` is asked for nothing else: it runs offline, on a mailbox written out of the cache.
+
+Without `--apply`, `b4` is stopped short of changing anything and lists what it would add. The listing is printed as `b4` says it:
+
+```text
+b4/probe, review of v1: b4 would add:
+
+Finding code-review trailers for 2 commits...
+---
+frobnicator: check the return value
+  + Reviewed-by: Rev <rev@example.org>
+    via: https://lore.kernel.org/all/r1@example.org
+
+To add them to the patches, run `loreroll trailers --apply b4/probe`: b4 rewrites the commits of the branch.
+```
+
+When `b4` found none, the one line is `b4/probe, review of v1: b4 found no trailer to add.` With `--apply`, `b4` adds the trailers to the patches, rewriting the commits of the branch. That needs `git-filter-repo`, as `b4` does. What is printed then is `b4/probe, review of v1:`, an empty line, then what `b4` said, which ends in `Trailers updated.` or says `No trailer updates found.`
+
+`b4` works on the branch where it is checked out, in a work tree without uncommitted changes. When that is not so, the exit code is 1 and one sentence is on stderr, with `--json` too. The same goes for a series that sent nothing and for a `<branch>` that is none of the series:
+
+```text
+loreroll: b4/probe: is checked out in no work tree, and `b4 trailers` works on the branch where it is checked out
+loreroll: b4/probe: `b4` works on a branch only in a work tree without uncommitted changes
+loreroll: b4/probe has not been sent yet: there is no review to collect trailers from
+loreroll: no series b4 prep manages is on a branch named `b4/none`
+```
+
+With no branch named and no series in the repository, the sentence is `loreroll: no series b4 prep manages in /home/ada/linux`.
 
 ## The interface
 
@@ -132,6 +165,8 @@ Each series is shown as its branch holds it now: every patch as a column like `o
 The bar above starts with the branch, the version the series works towards (one more than the last one sent) and the title. It goes on with `patch N of M` when the series has more than one patch, `review of vN`, and the trailer counts as for a thread. The bar below counts the comments, those ticked and those outdated, then says what `b4` asks of the series (`b4 asks: recipients to collect; patch checks to run`) or what the program is doing.
 
 `x` ticks or unticks the comment under the mark. The ticks are a personal checklist of what was seen to. They are kept in the state file under the series, by its change-id or by its branch when it carries none, and under the version: a tick on v2 says nothing of v3. For that every card in the workbench starts with a `[ ]` box, `[x]` once the comment is ticked. A thread opened with `open` has no box.
+
+`T` asks `b4` which trailers the review of the version shown collected. A box over the page says what came of it: the trailers `b4` would add, and the command that adds them, `b4 -n --offline-mode --no-stdin trailers -u --use-local-mbox <mailbox> <Message-ID>`, as it runs, in the work tree the branch is checked out in. `<mailbox>` is the thread written out of the cache into a temporary directory, removed when loreroll ends. `y` lets `b4` add them, which rewrites the commits of the branch; they are offered once. `j` `k` scroll the box and `Esc` closes it, as `q` and `T` do. The page under the box answers no key until the box is gone. After `b4` added them, the series are read again. When `b4` refused, the box says why.
 
 ### Keys
 
@@ -160,6 +195,7 @@ The workbench answers to the same keys, but `[` `]` and `r` do what follows, and
 | `[` `]` | previous, next version sent |
 | `h` `H`, `l` `L` | previous, next series |
 | `r` | ask `b4` and the archive about every series again |
+| `T` | the trailers the review collected: ask `b4` which, and add them |
 
 Inside the interface, `?` shows the keys of the page without the alternative keys.
 
@@ -366,7 +402,7 @@ When the thread cannot be brought in or shown, the document is one line instead 
       "elsewhere": true,
       "dirty": true,
       "b4": null,
-      "refused": "`b4 prep` reads a branch only from a work tree without uncommitted changes",
+      "refused": "`b4` works on a branch only in a work tree without uncommitted changes",
       "sent": null,
       "review": null,
       "unreviewed": null,
@@ -389,13 +425,36 @@ When the thread cannot be brought in or shown, the document is one line instead 
 
 When the repository cannot be read, nothing is printed as JSON: the exit code is 1 and one sentence is on stderr, as without `--json`.
 
+### `trailers`
+
+`trailers --json` prints one document:
+
+```json
+{
+  "schema_version": 1,
+  "engine_revision": 2,
+  "branch": "b4/probe",
+  "version": 1,
+  "msgid": "p1@example.org",
+  "result": "would_add",
+  "b4": "Finding code-review trailers for 2 commits...\n---\nfrobnicator: check the return value\n  + Reviewed-by: Rev <rev@example.org>"
+}
+```
+
+- `result` is `would_add` when `b4` lists trailers it would add, `nothing_to_add` when it found none, and `done` when it was let to add them.
+- `version` is the sent version whose review collected the trailers, and `msgid` the Message-ID its thread is under.
+- `b4` is what `b4` said: `null` when there was nothing to add.
+
+When the trailers could not be collected, nothing is printed as JSON: the exit code is 1 and one sentence is on stderr, as without `--json`.
+
 ## Exit codes
 
 | Code | When |
 |---|---|
-| `0` | The thread or the workbench was shown, the status was printed, or the help or the version was printed. |
+| `0` | The thread or the workbench was shown, the status was printed, the trailers were listed or added, or the help or the version was printed. |
 | `1` | The thread could not be brought in or shown. With `--json` the reason is the document above; otherwise it is one sentence on stderr. |
 | `1` | The series of a repository could not be read, by the workbench or by `status`: the directory is in no repository, or `git` could not answer. One sentence is on stderr, with `--json` too. |
+| `1` | The trailers could not be collected: no series is on the branch named, the series sent nothing, or `b4` refused to look or to add. One sentence is on stderr, with `--json` too. |
 | `2` | The command line made no sense (`--json` for the workbench, a thread for `status`), or the thread was to be read from the terminal itself. The reason is on stderr, with the help in the first case and with `--json` too. |
 | `128 + N` | Signal `N` ended the interface: `130` for `SIGINT`, `143` for `SIGTERM`. |
 

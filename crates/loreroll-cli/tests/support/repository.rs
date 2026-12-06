@@ -94,3 +94,57 @@ pub fn kept_away(home: &Path) -> Vec<(String, String)> {
         (String::from("GIT_CONFIG_NOSYSTEM"), String::from("1")),
     ]
 }
+
+/// Has `branch` checked out in the repository: the work tree the person rerolls in has it
+/// so.
+#[allow(clippy::expect_used)]
+pub fn checkout(dir: &Path, branch: &str) {
+    let output = Command::new("git")
+        .args(["checkout", "-q", branch])
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("git runs");
+    let said = |bytes: &[u8]| text_of(bytes);
+    assert!(
+        output.status.success(),
+        "git checkout {branch} was refused: {}{}",
+        said(&output.stdout),
+        said(&output.stderr)
+    );
+}
+
+/// What the last commit of `branch` says.
+#[allow(clippy::expect_used)]
+pub fn said_of(dir: &Path, branch: &str) -> String {
+    let output = Command::new("git")
+        .args(["log", "-1", "--format=%B", branch])
+        .current_dir(dir)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git log {branch} was refused: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    text_of(&output.stdout)
+}
+
+/// Whether `program` runs here.
+#[allow(clippy::expect_used)]
+pub fn has(program: &[&str]) -> bool {
+    let [name, args @ ..] = program else {
+        return false;
+    };
+    Command::new(name)
+        .args(args)
+        .output()
+        .expect("the program is looked for")
+        .status
+        .success()
+}
+
+fn text_of(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}

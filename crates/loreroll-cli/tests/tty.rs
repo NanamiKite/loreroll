@@ -183,6 +183,20 @@ impl Session {
         false
     }
 
+    /// Whether the interface has drawn every one of `texts` on its screen. The screen is
+    /// read as it stands, not as it was written: a screen that changes in part is written in
+    /// parts, and what it says comes out cut.
+    fn shows_all(&self, texts: &[&str]) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if texts.iter().all(|text| screen(self).contains(text)) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
     fn press(&mut self, key: &[u8]) {
         self.keys.write_all(key).expect("the key is sent");
         self.keys.flush().expect("the key goes out");
@@ -329,25 +343,83 @@ fn a_thread_piped_in_is_shown_on_the_terminal_and_the_keys_still_work() {
     assert!(ended.terminal_is_as_it_was);
 }
 
-/// What the terminal was sent, without the escape sequences: for a test to say what it saw.
+/// The terminal's size, as the sessions here open it.
+const ROWS: usize = 24;
+const COLS: usize = 100;
+
+/// What the terminal shows, as lines. Each cell is what was written at its place last, so a
+/// screen drawn in parts reads whole.
 fn screen(session: &Session) -> String {
     let shown = session.shown.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut plain = String::new();
+    let mut cells = vec![vec![' '; COLS]; ROWS];
+    let (mut row, mut col) = (0, 0);
     let mut chars = shown.chars();
     while let Some(c) = chars.next() {
         if c != '\x1b' {
-            plain.push(c);
+            match c {
+                '\r' => col = 0,
+                '\n' => row = (row + 1).min(ROWS - 1),
+                c if !c.is_control() => {
+                    if col < COLS {
+                        cells[row][col] = c;
+                    }
+                    col += 1;
+                }
+                _ => {}
+            }
             continue;
         }
         match chars.next() {
-            // A control sequence ends on its last byte, and an operating system's on a bell.
-            Some('[') => chars.by_ref().find(|c| ('\x40'..='\x7e').contains(c)),
-            Some(']') => chars.by_ref().find(|c| *c == '\x07'),
-            Some('(') | Some(')') => chars.next(),
-            _ => None,
-        };
+            // A control sequence says where what follows is written.
+            Some('[') => {
+                let mut params = String::new();
+                let mut code = ' ';
+                for c in chars.by_ref() {
+                    if matches!(c, '0'..='9' | ';' | '?') {
+                        params.push(c);
+                    } else {
+                        code = c;
+                        break;
+                    }
+                }
+                let count = |at: usize| {
+                    params
+                        .split(';')
+                        .nth(at)
+                        .and_then(|param| param.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .max(1)
+                };
+                match code {
+                    'H' | 'f' => {
+                        row = (count(0) - 1).min(ROWS - 1);
+                        col = (count(1) - 1).min(COLS - 1);
+                    }
+                    'A' => row = row.saturating_sub(count(0)),
+                    'B' => row = (row + count(0)).min(ROWS - 1),
+                    'C' => col = (col + count(0)).min(COLS - 1),
+                    'D' => col = col.saturating_sub(count(0)),
+                    'J' if params.starts_with('2') => cells = vec![vec![' '; COLS]; ROWS],
+                    'K' => cells[row][col..].fill(' '),
+                    _ => {}
+                }
+            }
+            // An operating system's sequence ends on a bell, and a character set's on its
+            // name.
+            Some(']') => {
+                chars.by_ref().find(|c| *c == '\x07');
+            }
+            Some('(') | Some(')') => {
+                chars.next();
+            }
+            _ => {}
+        }
     }
-    plain
+    cells
+        .iter()
+        .map(|row| row.iter().collect::<String>().trim_end().to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// What a run of the workbench needs: a home of its own, the archive on this machine, and
@@ -408,5 +480,70 @@ fn the_workbench_shows_the_review_of_what_a_series_sent_and_keeps_what_is_ticked
         status["series"][0]["review"]["ticked"].as_u64(),
         Some(1),
         "{status}"
+    );
+}
+
+#[test]
+fn the_trailers_are_asked_of_b4_in_the_workbench_and_added_once_said_so() {
+    if !repository::has(&["b4", "--version"])
+        || !repository::has(&["git", "filter-repo", "--version"])
+    {
+        eprintln!("b4 or git-filter-repo is not installed here: nothing to ask of it");
+        return;
+    }
+    const REVIEWED: &str = "Reviewed-by: Rev <rev@example.org>";
+    let archive = Archive::start(Answer::Thread {
+        body: gzipped(&mbox::thread(&format!("Needs a comment.\n\n{REVIEWED}"))),
+        etag: "\"v1\"",
+    });
+    let repo = repository::repo(repository::COVER_SENT, true);
+    repository::checkout(repo.path(), "b4/probe");
+    let home = tempfile::tempdir().expect("a home");
+    let home = home.path().to_str().expect("text");
+    let surroundings = surroundings(&archive.base_url, home);
+    let surroundings = surroundings
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect::<Vec<_>>();
+    let mut session = Session::in_dir(repo.path(), &surroundings);
+    assert!(
+        session.shows("comment."),
+        "the review of what the series sent is on the screen:\n{}",
+        screen(&session)
+    );
+
+    // The box over the page says which trailers b4 would add, and the command that adds them.
+    session.press(b"T");
+    let shown = [
+        "+ Reviewed-by: Rev <rev@example.org>",
+        "y adds them to the patches, running in ",
+        "b4 -n --offline-mode --no-stdin trailers -u --use-local-mbox /tmp/",
+    ];
+    assert!(
+        session.shows_all(&shown),
+        "the box lists what b4 would add, and the command that adds it:\n{}",
+        screen(&session)
+    );
+    assert!(
+        !repository::said_of(repo.path(), "b4/probe").contains(REVIEWED),
+        "nothing is added before it is said so"
+    );
+
+    // Said so, b4 adds them, and the box says what it did.
+    session.press(b"y");
+    assert!(
+        session.shows_all(&["Trailers updated."]),
+        "the box says what b4 did:\n{}",
+        screen(&session)
+    );
+    // The first q closes the box; the second ends the workbench.
+    session.press(b"q");
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert_eq!(ended.code, 0, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+    assert!(
+        repository::said_of(repo.path(), "b4/probe").contains(REVIEWED),
+        "the patch says who reviewed it"
     );
 }

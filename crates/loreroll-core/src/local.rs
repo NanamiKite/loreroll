@@ -1,12 +1,12 @@
 //! The series b4 prep manages in a repository: where each one stands, and what b4 says of it.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
-use crate::b4::{Refusal, ShowInfo, show_info};
+use crate::b4::{Refusal, ShowInfo, Trailers, show_info};
 use crate::diff::{parse_diff, parse_patch};
 use crate::git::{Commit, Cover, Git, SentTag};
 use crate::model::{DiffFile, DiffLineId, LoreLocator, MsgId};
@@ -281,6 +281,17 @@ impl Series {
             inbox: crate::lore::DEFAULT_INBOX.to_string(),
             msgid: MsgId::new(msgid.as_str()),
         })
+    }
+
+    /// What adds the trailers the review of the thread in `mbox` collected, the thread that
+    /// starts at `msgid`. b4 rewrites the branch where it is checked out, so `Err` when no
+    /// work tree has it, or that one has changes not committed.
+    pub fn trailers(&self, msgid: &MsgId, mbox: &Path) -> Result<Trailers, Refusal> {
+        if self.dirty {
+            return Err(Refusal::Dirty);
+        }
+        let worktree = self.worktree.as_deref().ok_or(Refusal::UncheckedOut)?;
+        Ok(Trailers::on(&self.branch, worktree, msgid, mbox))
     }
 }
 

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -53,7 +53,10 @@ impl Git {
         self
     }
 
-    pub(crate) fn environment(&self) -> &BTreeMap<OsString, OsString> {
+    /// What every command run for this repository finds in its environment beyond what the
+    /// process has: what was set with [`Git::setting`]. A step run for it with
+    /// [`action::execute`](crate::action::execute) is given the same.
+    pub fn environment(&self) -> &BTreeMap<OsString, OsString> {
         &self.env
     }
 
@@ -508,6 +511,14 @@ fn text(bytes: Vec<u8>) -> String {
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
+/// The same, of bytes that are not given up.
+fn text_of(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 /// Runs the program with its arguments in `dir` — no shell in between — and returns what it
 /// wrote to standard output. It is given nothing to read, and is ended when it runs for
 /// longer than `patience`. Whatever it complained about on standard error is in the error.
@@ -530,11 +541,59 @@ pub(crate) fn feed(
     env: &BTreeMap<OsString, OsString>,
     patience: Duration,
 ) -> Result<Vec<u8>, Error> {
+    let said = said(program, args, input, dir, env, patience)?;
+    if said.status == Some(0) {
+        Ok(said.out)
+    } else {
+        Err(Error::Command {
+            command: format!("{program} {}", args.join(" ")),
+            dir: dir.display().to_string(),
+            status: said.status,
+            message: format!("{}: {}", ended(said.status), tail(&said.stderr())),
+        })
+    }
+}
+
+/// What a program said before it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    /// The status it exited with; `None` when a signal ended it.
+    pub status: Option<i32>,
+    /// Its standard output.
+    pub out: Vec<u8>,
+    /// Its standard error.
+    pub err: Vec<u8>,
+}
+
+impl Said {
+    /// Its standard output as text.
+    pub fn stdout(&self) -> String {
+        text_of(&self.out)
+    }
+
+    /// Its standard error as text.
+    pub fn stderr(&self) -> String {
+        text_of(&self.err)
+    }
+}
+
+/// Runs the program with its arguments in `dir` — no shell in between — and comes back with
+/// all it said and how it ended. It is given `input` to read, when there is any, and is ended
+/// when it runs for longer than `patience`. `Err` only when it could not be run or waited for:
+/// a program that failed is one that said why.
+pub(crate) fn said(
+    program: &str,
+    args: &[&str],
+    input: Option<&[u8]>,
+    dir: &Path,
+    env: &BTreeMap<OsString, OsString>,
+    patience: Duration,
+) -> Result<Said, Error> {
     let command = format!("{program} {}", args.join(" "));
-    let refused = |status: Option<i32>, message: String| Error::Command {
+    let refused = |message: String| Error::Command {
         command: command.clone(),
         dir: dir.display().to_string(),
-        status,
+        status: None,
         message,
     };
     let mut child = Command::new(program)
@@ -561,7 +620,7 @@ pub(crate) fn feed(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| refused(None, format!("could not be run: {error}")))?;
+        .map_err(|error| refused(format!("could not be run: {error}")))?;
     if let Some(input) = input.map(<[u8]>::to_vec)
         && let Some(mut stdin) = child.stdin.take()
     {
@@ -582,23 +641,16 @@ pub(crate) fn feed(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(refused(
-                    None,
-                    format!("was ended after {} s", patience.as_secs()),
-                ));
+                return Err(refused(format!("was ended after {} s", patience.as_secs())));
             }
-            Err(error) => return Err(refused(None, format!("could not be waited for: {error}"))),
+            Err(error) => return Err(refused(format!("could not be waited for: {error}"))),
         }
     };
-    let complaint = text(err.join().unwrap_or_default());
-    if status.success() {
-        Ok(out.join().unwrap_or_default())
-    } else {
-        Err(refused(
-            status.code(),
-            format!("{}: {}", ended(&status), tail(&complaint)),
-        ))
-    }
+    Ok(Said {
+        status: status.code(),
+        out: out.join().unwrap_or_default(),
+        err: err.join().unwrap_or_default(),
+    })
 }
 
 fn reader(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
@@ -612,8 +664,8 @@ fn reader(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8
 }
 
 /// How the program ended, in the words of the shell.
-fn ended(status: &ExitStatus) -> String {
-    match status.code() {
+fn ended(status: Option<i32>) -> String {
+    match status {
         Some(code) => format!("exited with status {code}"),
         None => String::from("was ended by a signal"),
     }

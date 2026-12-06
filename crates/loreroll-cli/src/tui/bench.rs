@@ -73,6 +73,11 @@ impl Bench {
         }
     }
 
+    /// The series on `branch`, when the workbench holds it.
+    pub fn named(&self, branch: &str) -> Option<&Series> {
+        self.series.iter().find(|series| series.branch == branch)
+    }
+
     /// The top level of the work tree the series are in.
     pub fn root(&self) -> &Path {
         &self.root

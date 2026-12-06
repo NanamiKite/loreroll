@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use archive::{Answer, Archive, PATCH, gzipped};
-use repository::{COVER_SENT, COVER_UNSENT, kept_away, repo};
+use repository::{COVER_SENT, COVER_UNSENT, checkout, has, kept_away, repo, said_of};
 use tempfile::TempDir;
 
 const EXE: &str = env!("CARGO_BIN_EXE_loreroll");
@@ -595,5 +595,126 @@ fn a_branch_names_the_series_to_open_on_and_the_workbench_has_no_json() {
     assert_eq!(
         run_from(repo.path(), &["a", "b"], &[], &env).status.code(),
         Some(2)
+    );
+}
+
+#[test]
+fn the_trailers_are_listed_and_added_only_when_asked() {
+    if !has(&["b4", "--version"]) || !has(&["git", "filter-repo", "--version"]) {
+        eprintln!("b4 or git-filter-repo is not installed here: nothing to ask of it");
+        return;
+    }
+    let archive = Archive::start(Answer::Thread {
+        body: gzipped(&mbox::thread(
+            "Needs a comment.\n\nReviewed-by: Rev <rev@example.org>",
+        )),
+        etag: "\"v1\"",
+    });
+    let repo = repo(COVER_SENT, true);
+    checkout(repo.path(), "b4/probe");
+    let home = tempfile::tempdir().expect("a home");
+    let mut kept = kept_away(home.path());
+    kept.push((String::from("LORE_BASE_URL"), archive.base_url.clone()));
+    let env = within(&kept);
+    const REVIEWED: &str = "Reviewed-by: Rev <rev@example.org>";
+
+    // Said which it would add, and added nothing.
+    let listed = run_from(repo.path(), &["trailers"], &[], &env);
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    let said = text(&listed.stdout);
+    assert!(
+        said.starts_with("b4/probe, review of v1: b4 would add:\n\n"),
+        "{said}"
+    );
+    assert!(said.contains(&format!("+ {REVIEWED}")), "{said}");
+    assert!(
+        said.trim_end().ends_with(
+            "To add them to the patches, run `loreroll trailers --apply b4/probe`: b4 rewrites the commits of the branch."
+        ),
+        "{said}"
+    );
+    assert!(
+        !said_of(repo.path(), "b4/probe").contains(REVIEWED),
+        "the patch is as it was"
+    );
+
+    let document = json(&run_from(repo.path(), &["trailers", "--json"], &[], &env));
+    assert_eq!(
+        (
+            document["schema_version"].as_u64(),
+            document["branch"].as_str(),
+            document["version"].as_u64(),
+            document["msgid"].as_str(),
+            document["result"].as_str(),
+        ),
+        (
+            Some(1),
+            Some("b4/probe"),
+            Some(1),
+            Some(PATCH),
+            Some("would_add")
+        )
+    );
+    assert!(
+        document["b4"]
+            .as_str()
+            .is_some_and(|said| said.contains(&format!("+ {REVIEWED}"))),
+        "{document}"
+    );
+
+    // Added when asked to.
+    let added = run_from(repo.path(), &["trailers", "--apply"], &[], &env);
+    assert!(added.status.success(), "{}", text(&added.stderr));
+    assert!(
+        text(&added.stdout).contains("Trailers updated."),
+        "{}",
+        text(&added.stdout)
+    );
+    assert!(
+        said_of(repo.path(), "b4/probe").contains(REVIEWED),
+        "the patch says who reviewed it"
+    );
+    // Each run keeps a cache of its own, and asked the archive for the thread once.
+    assert_eq!(archive.asked().len(), 3, "{:?}", archive.asked());
+}
+
+#[test]
+fn trailers_need_a_series_that_sent_and_is_checked_out_somewhere() {
+    let archive = Archive::start(Answer::Thread {
+        body: gzipped(&mbox::thread("Needs a comment.")),
+        etag: "\"v1\"",
+    });
+    let home = tempfile::tempdir().expect("a home");
+    let mut kept = kept_away(home.path());
+    kept.push((String::from("LORE_BASE_URL"), archive.base_url.clone()));
+    let env = within(&kept);
+
+    // b4 works on the branch where it is checked out, and `main` is.
+    let sent = repo(COVER_SENT, true);
+    let refused = run_from(sent.path(), &["trailers"], &[], &env);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty(), "{}", text(&refused.stdout));
+    assert!(
+        text(&refused.stderr).contains("is checked out in no work tree"),
+        "{}",
+        text(&refused.stderr)
+    );
+
+    // Nothing was sent: there is no review to collect trailers from.
+    let unsent = repo(COVER_UNSENT, false);
+    for args in [&["trailers"][..], &["trailers", "--json"][..]] {
+        let refused = run_from(unsent.path(), args, &[], &env);
+        assert_eq!(refused.status.code(), Some(1));
+        assert_eq!(
+            text(&refused.stderr),
+            "loreroll: b4/probe has not been sent yet: there is no review to collect trailers from\n"
+        );
+    }
+
+    let elsewhere = run_from(unsent.path(), &["trailers", "b4/elsewhere"], &[], &env);
+    assert_eq!(elsewhere.status.code(), Some(1));
+    assert_eq!(
+        text(&elsewhere.stderr),
+        "loreroll: no series b4 prep manages is on a branch named `b4/elsewhere`\n"
     );
 }

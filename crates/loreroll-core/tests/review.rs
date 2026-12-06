@@ -176,6 +176,14 @@ fn review(replies: &[String]) -> AnchoredThread {
     )
 }
 
+#[allow(clippy::expect_used)]
+fn anchored(mails: &[String]) -> AnchoredThread {
+    anchor_thread(
+        &load(mails).expect("the fixture is one thread"),
+        ThreadOrigin::Stdin,
+    )
+}
+
 fn placed(thread: &AnchoredThread, msgid: &str) -> Vec<Placed> {
     thread
         .comments
@@ -932,5 +940,273 @@ fn every_anchor_survives_the_json_round_trip() {
     assert_eq!(
         serde_json::from_str::<AnchoredThread>(&json).unwrap(),
         thread
+    );
+}
+
+#[test]
+fn a_block_repeated_up_to_the_end_of_the_series_is_not_read_past_it() {
+    let patch = text(&[
+        "Check the frobnicator before it is used.",
+        "---",
+        " a.c | 4 ++++",
+        " b.c | 1 +",
+        " 2 files changed, 5 insertions(+)",
+        "",
+        "diff --git a/a.c b/a.c",
+        "--- a/a.c",
+        "+++ b/a.c",
+        "@@ -1,2 +1,6 @@",
+        " \tint ret;",
+        "+\tdev_warn(dev, \"no frob\");",
+        "+\tgoto out;",
+        " \treturn 0;",
+        "+\tdev_warn(dev, \"no frob\");",
+        "+\tgoto out;",
+        "diff --git a/b.c b/b.c",
+        "--- /dev/null",
+        "+++ b/b.c",
+        "@@ -0,0 +1,1 @@",
+        "+\tdev_warn(dev, \"no frob\");",
+        "-- ",
+        "2.43.0",
+    ]);
+    let thread = anchored(&[
+        mail(
+            &[
+                ("From", DEV),
+                ("Subject", "[PATCH] frobnicator: warn before bailing out"),
+                ("Date", "Thu, 01 Jan 1970 00:02:03 +0000"),
+                ("Message-ID", "<solo@example.org>"),
+            ],
+            &patch,
+        ),
+        reply(
+            "<r20@example.org>",
+            REV,
+            "<solo@example.org>",
+            3,
+            &text(&[
+                "> +\tdev_warn(dev, \"no frob\");",
+                "> +\tgoto out;",
+                "Take the lock here as well.",
+            ]),
+        ),
+    ]);
+
+    // The first quoted line is also the last line of the series, where the block does not
+    // continue: reading on there is out of bounds. The block itself has two places, both in
+    // `a.c`, and names that file.
+    assert_eq!(
+        placed(&thread, "r20@example.org"),
+        [at(
+            AnchorTarget::File {
+                series: 0,
+                patch_no: 1,
+                path: "a.c".to_string()
+            },
+            C::Medium,
+            R::SameFileAmbiguity,
+            "Take the lock here as well."
+        )]
+    );
+}
+
+#[test]
+fn a_block_whose_other_lines_are_elsewhere_makes_no_line_certain() {
+    const ERR: &str = "\t\tdev_err(dev, \"cannot enable the frobnicator\\n\");";
+    let first = text(&[
+        "Report failures.",
+        "---",
+        " a.c | 1 +",
+        " 1 file changed, 1 insertion(+)",
+        "",
+        "diff --git a/a.c b/a.c",
+        "--- a/a.c",
+        "+++ b/a.c",
+        "@@ -1,2 +1,3 @@",
+        " \tint ret = frob_enable(f);",
+        "+\t\tdev_err(dev, \"cannot enable the frobnicator\\n\");",
+        " \treturn ret;",
+    ]);
+    let second = text(&[
+        "Handle the failure.",
+        "---",
+        " b.c | 2 ++",
+        " 1 file changed, 2 insertions(+)",
+        "",
+        "diff --git a/b.c b/b.c",
+        "--- /dev/null",
+        "+++ b/b.c",
+        "@@ -0,0 +1,2 @@",
+        "+\tif (ret) {",
+        "+\t\tdev_err(dev, \"cannot enable the frobnicator\\n\");",
+    ]);
+    let date = |second: usize| format!("Thu, 01 Jan 1970 00:02:{second:02} +0000");
+    let thread = anchored(&[
+        mail(
+            &[
+                ("From", DEV),
+                ("Subject", "[PATCH 0/2] frobnicator: report failures"),
+                ("Date", date(0).as_str()),
+                ("Message-ID", "<cover-2@example.org>"),
+            ],
+            "Report failures of the frobnicator.",
+        ),
+        mail(
+            &[
+                ("From", DEV),
+                ("Subject", "[PATCH 1/2] frobnicator: report failures"),
+                ("Date", date(3).as_str()),
+                ("Message-ID", "<only-err@example.org>"),
+                ("In-Reply-To", "<cover-2@example.org>"),
+            ],
+            &first,
+        ),
+        mail(
+            &[
+                ("From", DEV),
+                ("Subject", "[PATCH 2/2] frobnicator: handle the failure"),
+                ("Date", date(4).as_str()),
+                ("Message-ID", "<with-if@example.org>"),
+                ("In-Reply-To", "<cover-2@example.org>"),
+            ],
+            &second,
+        ),
+        reply(
+            "<r19@example.org>",
+            REV,
+            "<only-err@example.org>",
+            5,
+            &text(&[
+                "> +\tif (ret) {",
+                "> +\t\tdev_err(dev, \"cannot enable the frobnicator\\n\");",
+                "Please use dev_warn() here.",
+            ]),
+        ),
+    ]);
+
+    // The reply is to the first patch, where the last quoted line is found: it lands there,
+    // settled by nothing more than that. The line above it is not in that patch, so the
+    // quote as a whole does not stand there, and the line is not made certain.
+    assert_eq!(
+        placed(&thread, "r19@example.org"),
+        [at(
+            line(&thread, "a.c", LineKind::Added, ERR, 0),
+            C::Medium,
+            R::ResolvedByContext,
+            "Please use dev_warn() here."
+        )]
+    );
+}
+
+#[test]
+fn a_reply_that_opens_with_pasted_headers_is_placed_all_the_same() {
+    const ERR: &str = "\t\tdev_err(dev, \"cannot enable the frobnicator\\n\");";
+    let expected = line(&review(&[]), FROB, LineKind::Added, ERR, 0);
+    let body = text(&[
+        "From: Dev <dev@example.org>",
+        "Sent: Thursday, January 1, 1970 12:02:03 AM",
+        "",
+        "> +\t\tdev_err(dev, \"cannot enable the frobnicator\\n\");",
+        "Please use dev_warn() here.",
+    ]);
+
+    // A scan for a neighbouring header that ran off the end of the mail would never return,
+    // so the reply is placed on a thread of its own and waited for.
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let thread = review(&[reply(
+            "<r18@example.org>",
+            REV,
+            "<p1@example.org>",
+            1,
+            &body,
+        )]);
+        let _ = done.send(placed(&thread, "r18@example.org"));
+    });
+    let found = finished
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("placing the reply ends");
+
+    assert_eq!(
+        found,
+        [at(
+            expected,
+            C::High,
+            R::UniqueQuote,
+            "Please use dev_warn() here."
+        )]
+    );
+}
+
+#[test]
+fn a_patch_mailed_again_is_no_comment() {
+    let again = mail(
+        &[
+            ("From", DEV),
+            ("Subject", "[PATCH 1/2] frobnicator: check the return value"),
+            ("Date", "Thu, 01 Jan 1970 00:02:05 +0000"),
+            ("Message-ID", "<p1-again@example.org>"),
+            ("In-Reply-To", "<cover@example.org>"),
+        ],
+        &patch_1(),
+    );
+    let mut mails = series_mails();
+    mails.push(again);
+
+    let thread = anchored(&mails);
+
+    assert!(
+        thread.comments.is_empty(),
+        "a patch says nothing about the series: {:?}",
+        thread.comments
+    );
+    let first = thread.series[0]
+        .patches
+        .iter()
+        .find(|patch| patch.patch_no == 1)
+        .expect("the series has its first patch");
+    assert_eq!(first.msgid.as_str(), "p1-again@example.org");
+    assert_eq!(thread.series[0].patches.len(), 2);
+}
+
+#[test]
+fn a_trailer_from_a_reply_to_a_missing_mail_is_kept_for_the_newest_series() {
+    let newer = mail(
+        &[
+            ("From", DEV),
+            ("Subject", "[PATCH v2] frobnicator: check the return value"),
+            ("Date", "Thu, 01 Jan 1970 00:03:00 +0000"),
+            ("Message-ID", "<p1-v2@example.org>"),
+        ],
+        &patch_1(),
+    );
+    let word = mail(
+        &[
+            ("From", REV),
+            (
+                "Subject",
+                "Re: [PATCH v2] frobnicator: check the return value",
+            ),
+            ("Date", "Thu, 01 Jan 1970 00:04:00 +0000"),
+            ("Message-ID", "<r17@example.org>"),
+            ("In-Reply-To", "<gone@example.org>"),
+        ],
+        &text(&["Looks good now.", "", "Reviewed-by: Rev <rev@example.org>"]),
+    );
+    let mut mails = series_mails();
+    mails.extend([newer, word]);
+
+    let thread = anchored(&mails);
+
+    assert_eq!(thread.series.len(), 2);
+    assert!(thread.series[0].trailers.is_empty());
+    assert_eq!(
+        thread.series[1].trailers,
+        [trailer(
+            "Reviewed-by",
+            "Rev <rev@example.org>",
+            ("r17@example.org", REV)
+        )]
     );
 }

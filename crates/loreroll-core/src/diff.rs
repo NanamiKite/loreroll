@@ -301,16 +301,16 @@ fn read_hunk(
             LineKind::Context => {
                 old_left -= 1;
                 new_left -= 1;
-                old_no += 1;
-                new_no += 1;
+                old_no = old_no.saturating_add(1);
+                new_no = new_no.saturating_add(1);
             }
             LineKind::Added => {
                 new_left -= 1;
-                new_no += 1;
+                new_no = new_no.saturating_add(1);
             }
             LineKind::Removed => {
                 old_left -= 1;
-                old_no += 1;
+                old_no = old_no.saturating_add(1);
             }
         }
         out.push(DiffLine {
@@ -464,6 +464,36 @@ mod tests {
         let deletion = &body.files[2].hunks[0];
         assert_eq!((deletion.old_start, deletion.new_start), (1, 0));
         assert_eq!(numbered(&deletion.lines[1]), (Some(2), None));
+    }
+
+    #[test]
+    fn line_numbers_past_what_they_can_hold_stop_at_their_end() {
+        const HUGE: &[&str] = &[
+            "Subject line of the message",
+            "---",
+            " a.c | 3 +++",
+            " 1 file changed, 3 insertions(+)",
+            "",
+            "--- a/a.c",
+            "+++ b/a.c",
+            "@@ -4294967294,3 +4294967294,3 @@",
+            " \tint a;",
+            " \tint b;",
+            " \tint c;",
+        ];
+        let mut next_id = DiffLineId::FIRST;
+        let body = parse_patch(HUGE, &mut next_id);
+
+        let numbers: Vec<_> = body.files[0].hunks[0].lines.iter().map(numbered).collect();
+        let top = u32::MAX;
+        assert_eq!(
+            numbers,
+            [
+                (Some(top - 1), Some(top - 1)),
+                (Some(top), Some(top)),
+                (Some(top), Some(top))
+            ]
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! settles it with its surroundings. Everything else stays where it is certain: the file, the
 //! patch or the series.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use crate::model::{
     Anchor, AnchoredComment, AnchoredThread, DiffLineId, LineKind, MessageSection, MsgId,
     PatchFallback, PatchLine, SeriesSnapshot, ThreadOrigin, Trailer,
 };
-use crate::series::{Binding, Thread};
+use crate::series::{Binding, Subject, Thread, parse_subject};
 use crate::text;
 
 /// Diff lines a lockstep walk may step over, in each direction.
@@ -28,6 +29,12 @@ const MIN_REWRAP_LEN: usize = 24;
 const MIN_TAIL_LEN: usize = 16;
 /// Characters under which the ends of lines are filed.
 const TAIL_KEY: usize = 16;
+/// How many mails back a reply repeats what other people wrote, when its client dropped the
+/// quote markers. It repeats the mail it answers, or one just above that.
+const MAX_BORROWED_FROM: usize = 8;
+/// How many mails back a quoted paragraph of a comment comes from. A discussion nested deeper
+/// than this quotes what was said just above it.
+const MAX_QUOTED_COMMENTS: usize = 16;
 
 /// Places every reply of a thread. The series are built here, so that the line ids the anchors
 /// name and the line ids the series carries come from one count.
@@ -64,11 +71,17 @@ pub fn anchor_thread(thread: &Thread, origin: ThreadOrigin) -> AnchoredThread {
         series: &series,
         index: Index::build(&series),
         comments: Vec::new(),
+        texts: Vec::new(),
+        written: RefCell::new(HashMap::new()),
         by_mail: HashMap::new(),
         trailers: Vec::new(),
     };
     for at in thread.order() {
-        if !owners.contains(&thread.mails[at].msgid) {
+        let mail = &thread.mails[at];
+        // A patch mailed again under its number lost its place in the series, and is no
+        // comment either: nothing it says is reviewed.
+        let superseded = matches!(parse_subject(&mail.subject), Subject::Patch(_));
+        if !owners.contains(&mail.msgid) && !superseded {
             review.review(at, bindings[at]);
         }
     }
@@ -76,7 +89,13 @@ pub fn anchor_thread(thread: &Thread, origin: ThreadOrigin) -> AnchoredThread {
         comments, trailers, ..
     } = review;
     for (trailer, binding) in trailers {
-        if let Some(snapshot) = binding.series.map(|s| &mut series[s as usize]) {
+        // A reply that belongs to no series of the thread, as one whose parent is missing
+        // from a thread holding several versions, has its word kept for the newest.
+        let newest = series
+            .len()
+            .checked_sub(1)
+            .and_then(|last| u16::try_from(last).ok());
+        if let Some(snapshot) = binding.series.or(newest).map(|s| &mut series[s as usize]) {
             let patch = binding
                 .patch_no
                 .and_then(|no| snapshot.patches.iter().position(|p| p.patch_no == no));
@@ -433,6 +452,11 @@ struct Review<'a> {
     series: &'a [SeriesSnapshot],
     index: Index,
     comments: Vec<AnchoredComment>,
+    /// The text of each comment as it is compared against quoted lines.
+    texts: Vec<(Vec<String>, String)>,
+    /// What a mail says, line by line, as quotes are compared to it. Made the first time a
+    /// reply needs the mail, which few mails ever are.
+    written: RefCell<HashMap<usize, Arc<Vec<String>>>>,
     /// The comments of each mail that has been placed, by the mail's position.
     by_mail: HashMap<usize, Vec<usize>>,
     trailers: Vec<(Trailer, Binding)>,
@@ -442,11 +466,13 @@ impl Review<'_> {
     fn review(&mut self, at: usize, binding: Binding) {
         let mail = &self.thread.mails[at];
         let lineage: Vec<usize> = self.thread.ancestors(at).collect();
-        // Only an ancestor that already carries placed comments can be quoted back.
+        // Only an ancestor that already carries placed comments can be quoted back, and only
+        // one near enough.
         let ancestors: Vec<usize> = lineage
             .iter()
             .copied()
             .filter(|anc| self.by_mail.contains_key(anc))
+            .take(MAX_QUOTED_COMMENTS)
             .collect();
         let foreign = self.foreign_lines(mail, &lineage);
         let segments = segments(mail);
@@ -481,6 +507,7 @@ impl Review<'_> {
                 self.place(&quoted, binding, &ancestors, &mut state)
             };
             own.push(self.comments.len());
+            self.texts.push(as_quoted(&comment_text(&run)));
             self.comments.push(AnchoredComment {
                 msgid: mail.msgid.clone(),
                 in_reply_to: mail.in_reply_to.clone(),
@@ -498,17 +525,23 @@ impl Review<'_> {
 
     /// Lines of the mail's ancestors that other people wrote. The reviewer's own words repeat
     /// between their mails and prove nothing.
-    fn foreign_lines(&self, mail: &Mail, ancestors: &[usize]) -> HashSet<String> {
-        ancestors
+    fn foreign_lines(&self, mail: &Mail, lineage: &[usize]) -> HashSet<String> {
+        lineage
             .iter()
             .copied()
             .filter(|&anc| self.thread.mails[anc].from != mail.from)
-            .flat_map(|anc| self.thread.mails[anc].body.iter())
-            .filter_map(|line| {
-                let text = text::normalize(&line.text);
-                (!text.is_empty()).then_some(text)
-            })
+            .take(MAX_BORROWED_FROM)
+            .map(|anc| self.written(anc))
+            .flat_map(|lines| lines.iter().cloned().collect::<Vec<_>>())
             .collect()
+    }
+
+    fn written(&self, at: usize) -> Arc<Vec<String>> {
+        self.written
+            .borrow_mut()
+            .entry(at)
+            .or_insert_with(|| Arc::new(lines_written(&self.thread.mails[at])))
+            .clone()
     }
 
     fn general(&self, binding: Binding, fallback: PatchFallback) -> Anchor {
@@ -618,10 +651,13 @@ impl Review<'_> {
         // with. Each place that line has gets the weight of the whole quote as seen from
         // there, and what makes it the only place the quote fits.
         let mut places: Vec<(u32, f32, Option<Certainty>)> = Vec::with_capacity(starts.len());
+        // How often one run of lines was found in the scope. A line with very many places
+        // gives a run for each of them, and runs of the same text are found as often.
+        let mut counted: Option<(Vec<String>, usize)> = None;
         for &start in starts {
             let (hits, score) = self.lockstep(lines, &evidence, tail, start);
             let anchor = last_code_hit(&hits, lines).unwrap_or(start);
-            let certain = self.is_certain(&hits, lines, scope, &evidence);
+            let certain = self.is_certain(&hits, lines, scope, &evidence, &mut counted);
             places.push((anchor, score, certain));
         }
         let best = places.iter().map(|place| place.1).fold(0.0_f32, f32::max);
@@ -692,6 +728,7 @@ impl Review<'_> {
         lines: &[QuoteLine],
         scope: Scope,
         evidence: &[Evidence],
+        counted: &mut Option<(Vec<String>, usize)>,
     ) -> Option<Certainty> {
         let end = hits.len() - 1;
         let mut start = end;
@@ -699,6 +736,12 @@ impl Review<'_> {
             start -= 1;
         }
         let run = &hits[start..=end];
+        // Code right above the run that met nothing says the quote, as quoted, is not what
+        // stands here: its lines may lie in another patch. The run may then settle the place
+        // among others, but makes it no surer.
+        if run[0].0 > 0 && lines[run[0].0 - 1].role == Role::Code {
+            return None;
+        }
         if run.iter().any(|&(at, _)| evidence[at].unique) {
             return Some(Certainty::Line);
         }
@@ -706,7 +749,26 @@ impl Review<'_> {
             .iter()
             .filter(|&&(at, _)| evidence[at].votes && !lines[at].tail)
             .count();
-        (voters >= 2 && self.occurrences(run, lines, scope) == 1).then_some(Certainty::Run)
+        if voters < 2 {
+            return None;
+        }
+        let needle = self.needle(run);
+        let times = match counted {
+            Some((seen, times)) if *seen == needle => *times,
+            _ => {
+                let times = self.occurrences(run, lines, scope);
+                *counted = Some((needle, times));
+                times
+            }
+        };
+        (times == 1).then_some(Certainty::Run)
+    }
+
+    /// The text of the lines the run matched, in order.
+    fn needle(&self, run: &[(usize, u32)]) -> Vec<String> {
+        (run[0].1..=run[run.len() - 1].1)
+            .map(|id| self.index.lines[id as usize].text.clone())
+            .collect()
     }
 
     /// How often the series shows, one for one, the lines the run matched.
@@ -716,20 +778,21 @@ impl Review<'_> {
             return 0;
         };
         let (voter_at, voter_id) = run[voter];
-        let length = run[run.len() - 1].1 - first + 1;
+        let needle = self.needle(run);
         let (lo, hi) = self.index.range(scope);
-        let needle: Vec<&str> = (first..first + length)
-            .map(|id| self.index.lines[id as usize].text.as_str())
-            .collect();
         self.index
             .postings(&lines[voter_at].text, scope)
             .iter()
             .filter(|&&id| {
                 id.checked_sub(voter_id - first).is_some_and(|start| {
+                    // The whole run has to stand inside the scope: one that runs off its end
+                    // is not there.
                     (lo..hi).contains(&start)
-                        && needle.iter().enumerate().all(|(k, text)| {
-                            self.index.lines[(start + k as u32) as usize].text == *text
-                        })
+                        && u64::from(start) + needle.len() as u64 <= u64::from(hi)
+                        && needle
+                            .iter()
+                            .enumerate()
+                            .all(|(k, text)| self.index.lines[start as usize + k].text == *text)
                 })
             })
             .count()
@@ -942,9 +1005,9 @@ impl Review<'_> {
     /// Whether a quoted line repeats a line of a comment's own text. A line the quoting client
     /// rewrapped is looked for inside the comment instead.
     fn quotes(&self, comment: usize, quoted: &str) -> bool {
-        let text = &self.comments[comment].text;
-        text.lines().any(|line| text::normalize(line) == quoted)
-            || (quoted.len() >= MIN_REWRAP_LEN && text::normalize(text).contains(quoted))
+        let (lines, whole) = &self.texts[comment];
+        lines.iter().any(|line| line == quoted)
+            || (quoted.len() >= MIN_REWRAP_LEN && whole.contains(quoted))
     }
 }
 
@@ -1066,12 +1129,12 @@ fn is_machinery(body: &[BodyLine], at: usize) -> bool {
     if !text::is_header(line) {
         return false;
     }
+    // The scan stops at the end of the body: past it there is no neighbour to find.
     let neighbour = |direction: isize| {
         (1..)
-            .find_map(|step| {
-                let item = usize::try_from(at as isize + direction * step)
-                    .ok()
-                    .and_then(|at| body.get(at))?;
+            .map(|step| at as isize + direction * step)
+            .map_while(|index| usize::try_from(index).ok().and_then(|i| body.get(i)))
+            .find_map(|item| {
                 if item.depth > 0 {
                     return Some(false);
                 }
@@ -1136,4 +1199,25 @@ fn take_borrowed(run: &mut Vec<String>, foreign_lines: &HashSet<String>) -> Vec<
     run.drain(first..first + taken)
         .filter(|line| !line.trim().is_empty())
         .collect()
+}
+
+/// What a mail says, as quotes are compared against it: its lines with quote markers and
+/// spacing as any client would show them.
+fn lines_written(mail: &Mail) -> Vec<String> {
+    mail.body
+        .iter()
+        .filter_map(|line| {
+            let text = text::normalize(&line.text);
+            (!text.is_empty()).then_some(text)
+        })
+        .collect()
+}
+
+/// The text of a comment as it is compared against quoted lines: line by line, and whole
+/// for a line a client rewrapped.
+fn as_quoted(text: &str) -> (Vec<String>, String) {
+    (
+        text.lines().map(text::normalize).collect(),
+        text::normalize(text),
+    )
 }

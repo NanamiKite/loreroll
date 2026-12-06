@@ -1,6 +1,7 @@
 //! Patch mails grouped into series versions, and replies bound to them.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 use crate::Error;
 use crate::diff::parse_patch;
@@ -14,6 +15,9 @@ pub struct Thread {
     pub root: MsgId,
     pub mails: Vec<Mail>,
     positions: HashMap<MsgId, usize>,
+    /// The parent of each mail, found once: the ancestry of the mails is walked many times
+    /// over, and every walk reads the `References` headers again.
+    parents: OnceLock<Vec<Option<usize>>>,
 }
 
 /// Which series a mail belongs to, and which patch of that series.
@@ -63,6 +67,7 @@ impl Thread {
             root: first.msgid.clone(),
             mails,
             positions,
+            parents: OnceLock::new(),
         })
     }
 
@@ -73,6 +78,15 @@ impl Thread {
     /// The mail this one replies to, as far as the thread knows it. `In-Reply-To` wins; a
     /// `References` entry that is missing from the thread is skipped.
     pub fn parent(&self, pos: usize) -> Option<usize> {
+        let parents = self.parents.get_or_init(|| {
+            (0..self.mails.len())
+                .map(|pos| self.find_parent(pos))
+                .collect()
+        });
+        parents.get(pos).copied().flatten()
+    }
+
+    fn find_parent(&self, pos: usize) -> Option<usize> {
         let mail = &self.mails[pos];
         mail.in_reply_to
             .iter()
@@ -104,9 +118,10 @@ impl Thread {
             siblings.sort_by_key(key);
         }
         roots.sort_by_key(key);
-        // The mail the thread was opened with leads, however late it is.
+        // The mail the thread was opened with leads, however late it is; the other roots
+        // keep their order behind it.
         if let Some(index) = roots.iter().position(|&pos| pos == 0) {
-            roots.swap(0, index);
+            roots[..=index].rotate_right(1);
         }
         let mut order = Vec::with_capacity(self.mails.len());
         let mut stack = roots.into_iter().rev().collect::<Vec<_>>();
@@ -159,19 +174,21 @@ impl Thread {
     pub fn binding(&self, series: &[SeriesSnapshot]) -> Vec<Binding> {
         let mut owners = HashMap::new();
         for (index, snapshot) in series.iter().enumerate() {
-            let index = u16::try_from(index).unwrap_or(u16::MAX);
+            // A series past what an anchor can name is left unnamed: a mail bound to it
+            // would be shown against another series.
+            let index = u16::try_from(index).ok();
             for patch in &snapshot.patches {
                 owners.insert(
                     patch.msgid.clone(),
                     Binding {
-                        series: Some(index),
+                        series: index,
                         patch_no: Some(patch.patch_no),
                     },
                 );
             }
             // A root that is not itself a patch is the cover letter.
             owners.entry(snapshot.root.clone()).or_insert(Binding {
-                series: Some(index),
+                series: index,
                 patch_no: None,
             });
         }
@@ -442,6 +459,19 @@ mod tests {
         assert_eq!(series[1].patches[0].msgid.as_str(), "v2-1-again");
         // Line ids continue from one series into the next.
         assert_eq!(series[1].patches[1].files[0].hunks[0].lines[0].id.get(), 4);
+    }
+
+    #[test]
+    fn the_mail_the_thread_was_opened_with_leads_and_the_other_roots_keep_their_order() {
+        let thread = Thread::new(vec![
+            // Opened with the one that arrived last.
+            mail("late@b", None, "first", 5, "x"),
+            mail("early@b", None, "second", 3, "x"),
+            mail("middle@b", None, "third", 4, "x"),
+        ])
+        .expect("mails");
+
+        assert_eq!(thread.order(), [0, 1, 2]);
     }
 
     #[test]

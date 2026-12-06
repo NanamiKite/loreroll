@@ -90,7 +90,7 @@ loreroll trailers [--apply] [--json] [--refresh] [--cache-dir <dir>] [<branch>]
 loreroll --help | --version
 ```
 
-`<url>` is a thread address on a public-inbox instance, for example `https://lore.kernel.org/all/<msgid>/T/#u`. A `<msgid>` on its own is looked up on lore.kernel.org/all; `--` before it takes it as it is, so that one starting with `-` can be given. `--file` reads the thread from an mbox or mbox.gz file and `-` from stdin; neither touches the archive. `-` needs the thread piped in: with the terminal as its input the command is refused and the exit code is 2, whatever the output.
+`<url>` is a thread address on a public-inbox instance, for example `https://lore.kernel.org/all/<msgid>/T/#u`. A `<msgid>` on its own is looked up on lore.kernel.org/all; `--` before it takes it as it is, so that one starting with `-` can be given. `--file` reads the thread from an mbox or mbox.gz file and `-` from stdin; neither touches the archive or the state file. `-` needs the thread piped in: with the terminal as its input the command is refused and the exit code is 2, whatever the output.
 
 With no command, loreroll is the workbench: it shows the series that `b4 prep` manages in the repository around the current directory, and opens on the one committed to last, or on `<branch>` when it is named. `status` tells of the same series and takes no thread. `trailers` is about one series: the one on `<branch>`, or the one committed to last when no branch is named. With `--refresh`, the workbench and `status` ask the archive about every thread the cache holds, and `trailers` about the one it reads. `--json` is refused for the workbench, which draws on a terminal; `status --json` and `trailers --json` print as JSON.
 
@@ -119,9 +119,11 @@ b4/poll v1 0 patches
 
 Both are said in brackets after the patch count: `in a work tree of its own` for a series checked out in another work tree, `with changes not committed` for one whose work tree has changes to tracked files that were not committed. What `b4` asks is a list joined with `; `: `cover letter to edit`, `recipients to collect`, `recipients to collect with --auto-to-cc`, `prerequisite series to be merged first`, `patch checks to run`, `dependencies to check`, `patch checks failing`. A series that sent nothing says `not sent yet`. One whose review could not be read says `the review of v1 could not be read:` and the reason. After the series come the branches `b4` manages whose cover letter cannot be read, each with the reason.
 
+A series whose start only `b4` can say, because its cover letter is not the first commit of the branch, and which `b4` said nothing of, has `patches not known` in place of the count. Its review is not read either.
+
 ### `trailers`
 
-`trailers` has `b4 trailers -u` say which trailers the review of the version a series sent last collected, and adds them with `--apply`. `b4` reads the thread from the copy loreroll keeps in its cache: the thread is brought in as `status` brings it, so the archive is asked only when the copy is stale, or always with `--refresh`. `b4` is asked for nothing else: it runs offline, on a mailbox written out of the cache.
+`trailers` has `b4 trailers -u` say which trailers the review of the version a series sent last collected, and adds them with `--apply`. `b4` reads the thread from the copy loreroll keeps in its cache: the thread is brought in as `status` brings it, so the archive is asked only when the copy is stale, or always with `--refresh`. `b4` is asked for nothing else: it runs offline, on a mailbox written out of the cache. The mailbox is written into a temporary directory under `TMPDIR`, and is deleted once `b4` has answered.
 
 Without `--apply`, `b4` is stopped short of changing anything and lists what it would add. The listing is printed as `b4` says it:
 
@@ -166,7 +168,7 @@ The bar above starts with the branch, the version the series works towards (one 
 
 `x` ticks or unticks the comment under the mark. The ticks are a personal checklist of what was seen to. They are kept in the state file under the series, by its change-id or by its branch when it carries none, and under the version: a tick on v2 says nothing of v3. For that every card in the workbench starts with a `[ ]` box, `[x]` once the comment is ticked. A thread opened with `open` has no box.
 
-`T` asks `b4` which trailers the review of the version shown collected. A box over the page says what came of it: the trailers `b4` would add, and the command that adds them, `b4 -n --offline-mode --no-stdin trailers -u --use-local-mbox <mailbox> <Message-ID>`, as it runs, in the work tree the branch is checked out in. `<mailbox>` is the thread written out of the cache into a temporary directory, removed when loreroll ends. `y` lets `b4` add them, which rewrites the commits of the branch; they are offered once. `j` `k` scroll the box and `Esc` closes it, as `q` and `T` do. The page under the box answers no key until the box is gone. After `b4` added them, the series are read again. When `b4` refused, the box says why.
+`T` asks `b4` which trailers the review of the version shown collected. A box over the page says what came of it: the trailers `b4` would add, and the command that adds them, `b4 -n --offline-mode --no-stdin trailers -u --use-local-mbox <mailbox> <Message-ID>`, as it runs, in the work tree the branch is checked out in. `<mailbox>` is the thread written out of the cache into a temporary directory under `TMPDIR`; it is deleted when the workbench ends or is interrupted. Ending the workbench while `b4` is adding the trailers waits for `b4`: when it then says no trailer was added, that is on stderr once the workbench has ended, and the exit code is 1. `y` lets `b4` add them, which rewrites the commits of the branch; they are offered once. `j` `k` scroll the box and `Esc` closes it, as `q` and `T` do. The page under the box answers no key until the box is gone. After `b4` added them, the series are read again. When `b4` refused, the box says why.
 
 ### Keys
 
@@ -357,6 +359,7 @@ When the thread cannot be brought in or shown, the document is one line instead 
           "files": ["drivers/frob.c"]
         }
       ],
+      "patches_known": true,
       "elsewhere": false,
       "dirty": false,
       "b4": {
@@ -399,6 +402,7 @@ When the thread cannot be brought in or shown, the document is one line instead 
       "title": "frob: poll the device instead",
       "revision": 1,
       "patches": [],
+      "patches_known": true,
       "elsewhere": true,
       "dirty": true,
       "b4": null,
@@ -417,6 +421,7 @@ When the thread cannot be brought in or shown, the document is one line instead 
 
 - `root` is the top level of the work tree loreroll was started in, and `current` the branch checked out there, `null` when none is.
 - `series` holds the series in the order the workbench shows them, the one committed to last first. `revision` is the version the series works towards, one more than the last one sent. `patches` holds the patches as the branch holds them, oldest first; `date` is the author date as unix seconds.
+- `patches_known` says whether the patches are known: `b4` said where the series starts and ends, or the cover letter is the first commit of the branch. While it is false `patches` is empty and the review is not read; `refused` and `unreviewed` say why.
 - `elsewhere` says that the branch is checked out in a work tree other than the one loreroll was started in, and `dirty` that that work tree has changes to tracked files that were not committed.
 - `b4` is what `b4 prep --show-info` said of the branch, one field per line it answered. It is `null` when `b4` said nothing, and `refused` then says why.
 - `sent` is the version sent last, `null` when none was. `review` is what the review of that version comes to: `comments` is how many were made on it, `ticked` and `outdated` how many of them are ticked and cannot stand where they were sent, and `trailers` per tag how many different values were collected. `review` is `null` when nothing was sent or the review could not be read; `unreviewed` says why in the latter case.
@@ -455,6 +460,7 @@ When the trailers could not be collected, nothing is printed as JSON: the exit c
 | `1` | The thread could not be brought in or shown. With `--json` the reason is the document above; otherwise it is one sentence on stderr. |
 | `1` | The series of a repository could not be read, by the workbench or by `status`: the directory is in no repository, or `git` could not answer. One sentence is on stderr, with `--json` too. |
 | `1` | The trailers could not be collected: no series is on the branch named, the series sent nothing, or `b4` refused to look or to add. One sentence is on stderr, with `--json` too. |
+| `1` | The state file could not be opened, or the platform has no cache directory or state directory. Every command that needs one ends so before it asks `git`, `b4` or the archive for anything; `open` from a file or from stdin and `--help` are not touched. One sentence is on stderr, with `--json` too; `open --json` prints a `state` document instead. |
 | `2` | The command line made no sense (`--json` for the workbench, a thread for `status`), or the thread was to be read from the terminal itself. The reason is on stderr, with the help in the first case and with `--json` too. |
 | `128 + N` | Signal `N` ended the interface: `130` for `SIGINT`, `143` for `SIGTERM`. |
 
@@ -471,7 +477,7 @@ loreroll asks a public-inbox instance for one file per thread, `<base>/<inbox>/<
 
 A proxy named by `ALL_PROXY` or `HTTPS_PROXY` is used, except for an instance on this machine. `HTTP_PROXY` on its own is not: it names a proxy for plain HTTP, and the archive is reached over HTTPS.
 
-Copies of threads are kept in the user's cache directory under `loreroll/` (`$XDG_CACHE_HOME/loreroll`, so `~/.cache/loreroll` by default, on Linux), or in the directory `--cache-dir` names. Everything in it is rebuilt from the archive, so deleting it is always safe. Which Message-ID leads to which copy, and what the archive last said of a copy, is kept in the state file `loreroll.db` in the user's state directory under `loreroll/` (`$XDG_STATE_HOME/loreroll`, so `~/.local/state/loreroll` by default, on Linux). So are the ticks of the workbench. Those are personal and can be rebuilt from nowhere: deleting the state file loses them. A thread read from a file or from stdin is not cached. Nothing is cached on a platform that has no cache directory or no state directory, or when the state file cannot be opened; then a comment cannot be ticked either.
+Copies of threads are kept in the user's cache directory under `loreroll/` (`$XDG_CACHE_HOME/loreroll`, so `~/.cache/loreroll` by default, on Linux), or in the directory `--cache-dir` names. Everything in it is rebuilt from the archive, so deleting it is always safe. Which Message-ID leads to which copy, and what the archive last said of a copy, is kept in the state file `loreroll.db` in the user's state directory under `loreroll/` (`$XDG_STATE_HOME/loreroll`, so `~/.local/state/loreroll` by default, on Linux). So are the ticks of the workbench. Those are personal and can be rebuilt from nowhere: deleting the state file loses them. A thread read from a file or from stdin is not cached and needs no state file. Every other command opens the state file before it asks `git`, `b4` or the archive for anything, and ends at once when the file cannot be opened or the platform has no cache directory or state directory: the sentence says which file and why, and the exit code is 1.
 
 ## Development
 

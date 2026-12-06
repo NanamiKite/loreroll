@@ -14,6 +14,7 @@ use loreroll_core::Error;
 use loreroll_core::lore::{Cache, LoadInfo, LoreClient, Revalidate, load};
 use loreroll_core::model::AnchoredThread;
 use loreroll_core::model::ThreadOrigin;
+use loreroll_core::store::Store;
 use tui::render::printable;
 
 use args::{Command, Open};
@@ -117,12 +118,16 @@ fn open_thread(open: Open) -> ExitCode {
     }
 }
 
-/// Where copies of threads are kept: the directory given, or else the user's cache directory.
+/// Where copies of threads are kept, for a thread on the archive: the directory given, or
+/// else the user's cache directory, with the user's state file as the index of it.
 fn cache_for(open: &Open) -> Option<Cache> {
-    open.cache_dir
-        .as_deref()
-        .map(Cache::at)
-        .or_else(Cache::user)
+    if !matches!(open.source, ThreadOrigin::Lore(_)) {
+        return None;
+    }
+    match &open.cache_dir {
+        Some(dir) => Store::user().ok().map(|store| Cache::new(dir, store)),
+        None => Cache::user(),
+    }
 }
 
 fn shown(open: &Open, thread: &AnchoredThread, info: &LoadInfo) -> ExitCode {

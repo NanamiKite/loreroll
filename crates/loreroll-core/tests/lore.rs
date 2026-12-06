@@ -226,6 +226,7 @@ use loreroll_core::lore::{
     Cache, LoadInfo, LoreClient, PACE, Revalidate, Stage, load, parse_locator,
 };
 use loreroll_core::model::{AnchorConfidence, AnchorReason, AnchorTarget, ThreadOrigin};
+use loreroll_core::store::Store;
 
 const PATCH: &str = "p1@example.org";
 const REPLY: &str = "r1@example.org";
@@ -372,22 +373,32 @@ fn cached(cache: &Cache, kind: &str) -> Vec<std::path::PathBuf> {
 }
 
 #[allow(clippy::expect_used)]
+/// A cache in a directory of its own, with the index of it kept in the same place.
+fn cache() -> (tempfile::TempDir, Cache) {
+    let dir = tempfile::tempdir().expect("a cache directory");
+    let store = Store::open(dir.path()).expect("the state file opens");
+    let cache = Cache::new(dir.path(), store);
+    (dir, cache)
+}
+
+#[allow(clippy::expect_used)]
+/// The index of the cache, as another process reaches it.
+fn state(cache: &Cache) -> rusqlite::Connection {
+    rusqlite::Connection::open(cache.store().path()).expect("the state file opens")
+}
+
+#[allow(clippy::expect_used)]
 /// Makes every cached copy older than the cooldown, as a session days later would find it.
 fn age_the_copies(cache: &Cache) {
-    for path in cached(cache, "meta") {
-        let bytes = std::fs::read(&path).expect("the description is read");
-        let mut meta: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("the description is JSON");
-        meta["fetched_at"] = 0.into();
-        std::fs::write(path, serde_json::to_vec(&meta).expect("JSON")).expect("it is written back");
-    }
+    state(cache)
+        .execute("UPDATE thread SET fetched_at = 0", [])
+        .expect("the copies are made old");
 }
 
 #[test]
 fn a_cold_open_fetches_the_thread_and_keeps_a_copy() {
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
 
     let opened = open(
         &LoreClient::new(),
@@ -421,7 +432,7 @@ fn a_cold_open_fetches_the_thread_and_keeps_a_copy() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].agent.as_deref(), Some(USER_AGENT));
     assert_eq!(seen[0].if_none_match, None);
-    for kind in ["meta", "mbox", "parsed"] {
+    for kind in ["mbox", "parsed"] {
         assert_eq!(cached(&cache, kind).len(), 1, "{kind}");
     }
 }
@@ -429,8 +440,7 @@ fn a_cold_open_fetches_the_thread_and_keeps_a_copy() {
 #[test]
 fn a_confirmed_copy_is_served_without_asking_again() {
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
     open(
         &LoreClient::new(),
         &base,
@@ -458,8 +468,7 @@ fn a_confirmed_copy_is_served_without_asking_again() {
 #[test]
 fn a_stale_copy_is_asked_about_and_taken_as_current() {
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
     let client = LoreClient::new();
     open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
     age_the_copies(&cache);
@@ -489,8 +498,7 @@ fn a_forced_refresh_sends_what_the_archive_told_the_cache_and_understands_the_an
         last_modified: Some(DATE),
         conditional: true,
     });
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
     let client = LoreClient::new();
     open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
 
@@ -510,8 +518,7 @@ fn a_forced_refresh_sends_what_the_archive_told_the_cache_and_understands_the_an
 #[test]
 fn a_changed_thread_is_fetched_and_placed_again() {
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
     let client = LoreClient::new();
     open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
     archive.answer(thread("Changed since.", Some(V2), true));
@@ -541,8 +548,7 @@ fn a_changed_thread_is_fetched_and_placed_again() {
 fn the_same_bytes_are_not_decoded_again_when_the_archive_names_no_validators() {
     // lore.kernel.org sends a thread with neither an `ETag` nor a `Last-Modified`.
     let (archive, base) = archive::start(thread("Needs a comment.", None, false));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
     let client = LoreClient::new();
     open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
 
@@ -562,8 +568,7 @@ fn the_same_bytes_are_not_decoded_again_when_the_archive_names_no_validators() {
 #[test]
 fn an_unreachable_archive_leaves_the_cached_copy_in_use() {
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
     let client = LoreClient::new();
     open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
     archive.answer(Reply::Gone);
@@ -585,8 +590,7 @@ fn an_unreachable_archive_leaves_the_cached_copy_in_use() {
 #[test]
 fn a_reply_message_id_opens_the_thread_it_is_in() {
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
     let client = LoreClient::new();
     open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
 
@@ -605,8 +609,7 @@ fn a_reply_message_id_opens_the_thread_it_is_in() {
 #[test]
 fn a_damaged_cache_file_only_means_more_work() {
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
     let client = LoreClient::new();
     open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
 
@@ -621,10 +624,11 @@ fn a_damaged_cache_file_only_means_more_work() {
     );
     assert_eq!(archive.seen().len(), 1);
 
-    // An index that cannot be read: the address of the first mail still finds the thread,
-    // and any other address fetches it again and rebuilds the index.
-    std::fs::write(cache.root().join("msgid_index.json"), b"{ not json")
-        .expect("the index is replaced");
+    // An index that was lost: the address of the first mail still finds the thread, and any
+    // other address fetches it again and builds the index anew.
+    state(&cache)
+        .execute("DELETE FROM msgid", [])
+        .expect("the index is lost");
     let opened =
         open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
     assert_eq!(opened.stages, [Stage::UpToDate]);
@@ -645,8 +649,10 @@ fn a_damaged_cache_file_only_means_more_work() {
     assert_eq!(opened.stages, [Stage::UpToDate]);
     assert_eq!(cached(&cache, "mbox").len(), 1);
 
-    // A description that cannot be read: the thread is fetched again.
-    std::fs::write(&cached(&cache, "meta")[0], [0xff, 0xfe]).expect("the description is replaced");
+    // A description that was lost: the thread is fetched again.
+    state(&cache)
+        .execute("DELETE FROM thread", [])
+        .expect("the description is lost");
     let opened =
         open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
     assert_eq!(
@@ -706,8 +712,7 @@ fn a_pause_the_archive_asks_for_is_kept() {
 #[test]
 fn a_pause_is_reported_next_to_the_cached_copy() {
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
     let client = LoreClient::new();
     open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
     archive.answer(Reply::Busy {
@@ -840,8 +845,7 @@ fn stdin_is_read_as_a_thread() {
 #[test]
 fn a_copy_the_cache_cannot_give_is_fetched_again() {
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
     let client = LoreClient::new();
     open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
 
@@ -876,8 +880,7 @@ fn a_copy_the_cache_cannot_give_is_fetched_again() {
 #[test]
 fn a_copy_the_archive_confirms_and_the_cache_cannot_give_is_fetched_again() {
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
     let client = LoreClient::new();
     open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
     age_the_copies(&cache);
@@ -1021,8 +1024,7 @@ fn a_not_modified_that_names_nothing_is_no_answer() {
 #[test]
 fn a_confirmed_copy_the_cache_cannot_give_is_asked_for_once_only() {
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
     let client = LoreClient::new();
     open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
     age_the_copies(&cache);
@@ -1057,8 +1059,7 @@ fn a_confirmed_copy_the_cache_cannot_give_is_asked_for_once_only() {
 #[test]
 fn a_pause_is_kept_by_the_next_process_to_use_the_cache() {
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
     open(
         &LoreClient::new(),
         &base,
@@ -1122,20 +1123,14 @@ fn a_pause_is_kept_by_the_next_process_to_use_the_cache() {
 #[test]
 fn a_key_that_is_no_key_is_not_joined_into_a_path() {
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (dir, cache) = cache();
     let client = LoreClient::new();
     open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
 
-    let index = cache.root().join("msgid_index.json");
-    let mut written: std::collections::BTreeMap<String, String> =
-        serde_json::from_slice(&std::fs::read(&index).expect("the index is read"))
-            .expect("the index is JSON");
     let outside = dir.path().join("outside");
-    for key in written.values_mut() {
-        *key = "../../outside".to_string();
-    }
-    std::fs::write(&index, serde_json::to_vec(&written).expect("JSON")).expect("it is written");
+    state(&cache)
+        .execute("UPDATE msgid SET key = '../../outside'", [])
+        .expect("the index is made to lead out of the cache");
 
     let opened = open(&client, &base, Some(&cache), REPLY, Revalidate::WhenStale)
         .expect("a cache that leads out of the cache is no cache");
@@ -1153,14 +1148,18 @@ fn a_key_that_is_no_key_is_not_joined_into_a_path() {
     );
     assert_eq!(archive.seen().len(), 2);
     assert!(!outside.exists());
+    // What the fetch found sets the index right again.
+    let again = open(&client, &base, Some(&cache), REPLY, Revalidate::WhenStale)
+        .expect("the thread is in the cache again");
+    assert_eq!(again.stages, [Stage::UpToDate]);
+    assert_eq!(archive.seen().len(), 2);
 }
 
 #[cfg(unix)]
 #[test]
 fn an_endless_file_in_the_cache_is_a_miss() {
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
     let client = LoreClient::new();
     open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
 
@@ -1191,8 +1190,7 @@ fn a_cache_that_takes_no_new_file_is_no_reason_not_to_load_the_thread() {
     }
 
     let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (dir, cache) = cache();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555))
         .expect("the cache is made read-only");
     let _writable_again = Writable(dir.path().to_path_buf());
@@ -1217,8 +1215,7 @@ fn a_pause_longer_than_a_year_is_kept_as_a_year() {
         status: 503,
         retry_after: Some("18446744073709551615"),
     });
-    let dir = tempfile::tempdir().expect("a cache directory");
-    let cache = Cache::at(dir.path());
+    let (_dir, cache) = cache();
 
     let refused = open(
         &LoreClient::new(),

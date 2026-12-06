@@ -234,7 +234,7 @@ When the thread cannot be brought in or shown, the document is one line instead 
 {"kind":"backoff","message":"fetching <url>: the archive asked for a pause (HTTP 503), retry after 120 s","status":503,"retry_after":120}
 ```
 
-`kind` is `backoff`, `empty_thread`, `too_large` (the thread is over 64 MiB once decompressed), `io`, `invalid_locator` or `fetch`. `status` and `retry_after` are set for `backoff` only.
+`kind` is `backoff`, `empty_thread`, `too_large` (the thread is over 64 MiB once decompressed), `io`, `invalid_locator`, `fetch` or `state` (the state file could not be opened). `status` and `retry_after` are set for `backoff` only.
 
 ## Exit codes
 
@@ -252,13 +252,13 @@ loreroll asks a public-inbox instance for one file per thread, `<base>/<inbox>/<
 - Every request goes through one client, one at a time. The next one starts at least 500 ms after the one before ended.
 - Each request carries `User-Agent: loreroll/<version> (+https://github.com/NanamiKite/loreroll)`.
 - A copy that the archive confirmed less than 15 minutes ago is not asked about again, unless `--refresh` or the `r` key asks. When loreroll does ask about a cached thread, it sends `If-None-Match` and `If-Modified-Since` with the validators the archive gave last time, so that the archive can answer `304 Not Modified`.
-- A `429` or `503`, or any other answer that carries `Retry-After`, stops every request to that instance for as long as `Retry-After` names, or for 15 minutes when it names nothing. The refused request is not retried. The pause is kept in the cache directory, so the next run keeps it too; another instance is asked as usual, and a pause the archive makes longer than a year is kept as a year.
+- A `429` or `503`, or any other answer that carries `Retry-After`, stops every request to that instance for as long as `Retry-After` names, or for 15 minutes when it names nothing. The refused request is not retried. The pause is kept in the state file, so the next run keeps it too; another instance is asked as usual, and a pause the archive makes longer than a year is kept as a year.
 - A redirect is followed only when it stays on the same instance and does not go from HTTPS to HTTP.
 - When the archive cannot be reached, or asks for a pause, and the cache holds the thread, that copy is shown and the reason is reported: in `loaded.error`, and on the status line of the interface.
 
 A proxy named by `ALL_PROXY` or `HTTPS_PROXY` is used, except for an instance on this machine. `HTTP_PROXY` on its own is not: it names a proxy for plain HTTP, and the archive is reached over HTTPS.
 
-Copies of threads are kept in the user's cache directory under `loreroll/` (`$XDG_CACHE_HOME/loreroll`, so `~/.cache/loreroll` by default, on Linux), or in the directory `--cache-dir` names. Everything in it is rebuilt from the archive, so deleting it is always safe. A thread read from a file or from stdin is not cached, and on a platform without a cache directory nothing is cached unless `--cache-dir` is given.
+Copies of threads are kept in the user's cache directory under `loreroll/` (`$XDG_CACHE_HOME/loreroll`, so `~/.cache/loreroll` by default, on Linux), or in the directory `--cache-dir` names. Everything in it is rebuilt from the archive, so deleting it is always safe. Which Message-ID leads to which copy, and what the archive last said of a copy, is kept in the state file `loreroll.db` in the user's state directory under `loreroll/` (`$XDG_STATE_HOME/loreroll`, so `~/.local/state/loreroll` by default, on Linux). A thread read from a file or from stdin is not cached. Nothing is cached on a platform that has no cache directory or no state directory, or when the state file cannot be opened.
 
 ## Development
 

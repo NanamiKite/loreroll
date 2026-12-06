@@ -80,5 +80,6 @@ fn kind(error: &Error) -> &'static str {
         Error::Backoff { .. } => "backoff",
         Error::InvalidLocator { .. } => "invalid_locator",
         Error::Fetch { .. } => "fetch",
+        Error::State { .. } => "state",
     }
 }

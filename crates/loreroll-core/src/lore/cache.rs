@@ -1,27 +1,23 @@
-//! The local copy of threads, in one directory.
+//! The local copy of threads, in one directory: the mail of each as the archive sent it, and
+//! the parse made of that. [`Store`](crate::store::Store) says what is kept where.
 
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
+use crate::MAX_THREAD_BYTES;
 use crate::anchor::anchor_thread;
 use crate::lore::load::decoded;
 use crate::lore::{COOLDOWN, Condition, Stage};
 use crate::mail::parse_mbox;
 use crate::model::{AnchoredThread, LoreLocator, MsgId, ThreadOrigin};
 use crate::series::Thread;
-use crate::{ENGINE_REVISION, MAX_THREAD_BYTES, SCHEMA_VERSION};
+use crate::store::{Meta, Parsed, Store, now};
 
-/// File name of the index from Message-ID to the cache entry of the thread holding it.
-const INDEX: &str = "msgid_index.json";
-/// File name of the pauses the archives last asked for, by instance.
-const PAUSES: &str = "pause.json";
 /// How long a file in the cache goes on being a download that is still coming in. A request
 /// is over long before this, and a file is written to all the while it is being filled.
 const DOWNLOAD_ALIVE: Duration = Duration::from_secs(10 * 60);
@@ -30,36 +26,45 @@ const DOWNLOAD_ALIVE: Duration = Duration::from_secs(10 * 60);
 /// archive, so a missing or damaged file only makes a thread a cache miss.
 pub struct Cache {
     root: PathBuf,
+    store: Store,
 }
 
 impl Cache {
-    pub fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+    pub fn new(root: impl Into<PathBuf>, store: Store) -> Self {
+        Self {
+            root: root.into(),
+            store,
+        }
     }
 
-    /// The user's cache directory, on platforms that have one.
+    /// The user's cache directory and state file, on platforms that have them.
     pub fn user() -> Option<Self> {
-        dirs::cache_dir().map(|dir| Self::at(dir.join("loreroll")))
+        let store = Store::user().ok()?;
+        let root = dirs::cache_dir()?.join("loreroll");
+        Some(Self::new(root, store))
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
     pub(super) fn file(&self, kind: &str, key: &str, extension: &str) -> PathBuf {
         self.root.join(kind).join(format!("{key}.{extension}"))
     }
 
+    /// What the cache holds of the thread `locator` names: the entry its index knows the
+    /// address by, or else the one named after the address itself.
     pub(super) fn entry(&self, locator: &LoreLocator) -> Entry {
-        let index = self.root.join(INDEX);
-        let known = read_json::<BTreeMap<String, String>>(&index).and_then(|index| {
-            index
-                .get(&qualified(locator, &locator.msgid))
-                .filter(|key| is_key(key))
-                .cloned()
-        });
-        let key = known.unwrap_or_else(|| key(locator));
-        let meta = read_json(&self.file("meta", &key, "json"));
+        let key = self
+            .store
+            .thread_holding(locator, &locator.msgid)
+            .filter(|key| is_key(key))
+            .unwrap_or_else(|| key(locator));
+        let meta = self.store.thread(&key);
         Entry { key, meta }
     }
 
@@ -94,24 +99,18 @@ impl Cache {
         report(Stage::Placing);
         let thread = anchor_thread(&thread, ThreadOrigin::Lore(meta.locator.clone()));
         // The new parse is kept, and said to be current, so that this is not done twice.
-        let mut meta = meta.clone();
-        meta.parsed = Some(Parsed {
-            blob_sha256: meta.blob_sha256.clone(),
-            engine_revision: ENGINE_REVISION,
-            schema_version: SCHEMA_VERSION,
-        });
-        if let Ok(bytes) = postcard::to_stdvec(&thread)
-            && self.write(&stored, &bytes).is_ok()
-            && let Ok(bytes) = serde_json::to_vec(&meta)
-        {
-            let _ = self.write(&self.file("meta", &entry.key, "json"), &bytes);
+        if postcard::to_stdvec(&thread).is_ok_and(|bytes| self.write(&stored, &bytes).is_ok()) {
+            let _ = self
+                .store
+                .parsed(&entry.key, &Parsed::of(&meta.blob_sha256));
         }
         Some(thread)
     }
 
-    /// Keeps a fetched thread, the parse made of it, and the Message-IDs it holds. A cache that
-    /// cannot be written to is no reason to fail: the thread is loaded all the same.
-    pub(super) fn store(
+    /// Keeps a fetched thread and the parse made of it, and has the index say which
+    /// Message-IDs are in it. A cache that cannot be written to is no reason to fail: the
+    /// thread is loaded all the same, and the index says nothing of what is not there.
+    pub(super) fn keep(
         &self,
         blob: NamedTempFile,
         hash: &str,
@@ -123,40 +122,26 @@ impl Cache {
             return;
         };
         let key = key(address);
-        let meta = Meta {
-            locator: address.clone(),
-            etag: validators.etag.clone(),
-            last_modified: validators.last_modified.clone(),
-            fetched_at: now(),
-            blob_sha256: hash.to_string(),
-            parsed: Some(Parsed {
-                blob_sha256: hash.to_string(),
-                engine_revision: ENGINE_REVISION,
-                schema_version: SCHEMA_VERSION,
-            }),
-        };
-        let _ = (|| -> io::Result<()> {
+        let kept = (|| -> io::Result<()> {
             fs::create_dir_all(self.root.join("mbox"))?;
             blob.persist(self.file("mbox", &key, "mbox.gz"))?;
             self.write(
                 &self.file("parsed", &key, "bin"),
                 &postcard::to_stdvec(thread).map_err(io::Error::other)?,
             )?;
-            self.write(
-                &self.file("meta", &key, "json"),
-                &serde_json::to_vec(&meta).map_err(io::Error::other)?,
-            )?;
-            let path = self.root.join(INDEX);
-            let mut index: BTreeMap<String, String> = read_json(&path).unwrap_or_default();
-            for msgid in msgids {
-                index.insert(qualified(address, msgid), key.clone());
-            }
-            self.write(
-                &path,
-                &serde_json::to_vec(&index).map_err(io::Error::other)?,
-            )?;
             Ok(())
         })();
+        if kept.is_ok() {
+            let meta = Meta {
+                locator: address.clone(),
+                etag: validators.etag.clone(),
+                last_modified: validators.last_modified.clone(),
+                fetched_at: now(),
+                blob_sha256: hash.to_string(),
+                parsed: Some(Parsed::of(hash)),
+            };
+            let _ = self.store.keep(&key, &meta, msgids);
+        }
     }
 
     /// A file in the cache for a thread as it arrives. `Err` when the cache takes no new file:
@@ -171,30 +156,12 @@ impl Cache {
     /// The pause the instance at `base_url` asked the last process it refused, while it is
     /// still on.
     pub(super) fn paused(&self, base_url: &str) -> Option<(u16, Duration)> {
-        let pauses: Pauses = read_json(&self.root.join(PAUSES))?;
-        let pause = pauses.0.get(&instance(base_url))?;
-        Some((
-            pause.status,
-            Duration::from_millis(pause.until.saturating_sub(now_millis())),
-        ))
+        self.store.pause(base_url)
     }
 
     /// Writes the pause down, so that the next process leaves that instance alone as well.
-    /// Another instance is not asked about any the less.
     pub(super) fn halt(&self, base_url: &str, status: u16, left: Duration) {
-        let path = self.root.join(PAUSES);
-        let mut pauses: Pauses = read_json(&path).unwrap_or_default();
-        pauses.0.insert(
-            instance(base_url),
-            Pause {
-                status,
-                until: now_millis()
-                    .saturating_add(u64::try_from(left.as_millis()).unwrap_or(u64::MAX)),
-            },
-        );
-        if let Ok(bytes) = serde_json::to_vec(&pauses) {
-            let _ = self.write(&path, &bytes);
-        }
+        let _ = self.store.set_pause(base_url, status, left);
     }
 
     /// Replaces the file in one step, so that a reader never sees half of one.
@@ -211,26 +178,6 @@ impl Cache {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Entry {
-    pub(super) key: String,
-    pub(super) meta: Option<Meta>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Meta {
-    /// The thread's address, with the Message-ID of its first mail.
-    locator: LoreLocator,
-    etag: Option<String>,
-    last_modified: Option<String>,
-    /// When the archive last confirmed this copy, as unix seconds.
-    pub(super) fetched_at: u64,
-    /// SHA-256 of the compressed thread as the archive served it.
-    pub(super) blob_sha256: String,
-    /// The parse stored for the thread.
-    parsed: Option<Parsed>,
-}
-
 impl Meta {
     pub(super) fn validators(&self) -> Condition {
         Condition {
@@ -245,20 +192,12 @@ impl Meta {
     }
 }
 
-/// What a stored parse was made of. The thread is parsed again whenever any of it changes.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct Parsed {
-    blob_sha256: String,
-    engine_revision: u32,
-    schema_version: u16,
-}
-
-impl Parsed {
-    fn current(&self, blob_sha256: &str) -> bool {
-        self.blob_sha256 == blob_sha256
-            && self.engine_revision == ENGINE_REVISION
-            && self.schema_version == SCHEMA_VERSION
-    }
+/// A thread's entry in the cache: the files are named after the key, and `meta` is what the
+/// index knows of it.
+#[derive(Clone)]
+pub(super) struct Entry {
+    pub(super) key: String,
+    pub(super) meta: Option<Meta>,
 }
 
 /// Whether this is a key as the cache names them. The index is read from disk, and a key is
@@ -309,26 +248,6 @@ fn forget_abandoned(dir: &Path) {
     }
 }
 
-/// The pauses by instance, as `https://lore.kernel.org`.
-#[derive(Default, Serialize, Deserialize)]
-struct Pauses(BTreeMap<String, Pause>);
-
-#[derive(Serialize, Deserialize)]
-struct Pause {
-    status: u16,
-    /// When the instance is asked again, as unix milliseconds.
-    until: u64,
-}
-
-/// How an instance is named in the cache's records.
-fn instance(base_url: &str) -> String {
-    base_url.trim_end_matches('/').to_string()
-}
-
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    read_bounded(path).and_then(|bytes| serde_json::from_slice(&bytes).ok())
-}
-
 fn read_postcard<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     read_bounded(path).and_then(|bytes| postcard::from_bytes(&bytes).ok())
 }
@@ -348,16 +267,4 @@ fn read_bounded(path: &Path) -> Option<Vec<u8>> {
         .read_to_end(&mut bytes)
         .ok()?;
     (bytes.len() as u64 <= MAX_THREAD_BYTES).then_some(bytes)
-}
-
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as u64)
-}
-
-pub(super) fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
 }

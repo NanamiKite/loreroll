@@ -30,6 +30,7 @@ pub mod lore;
 pub mod mail;
 pub mod model;
 pub mod series;
+pub mod store;
 mod text;
 
 /// Signals from a reader that a thread exceeded [`MAX_THREAD_BYTES`].
@@ -64,6 +65,8 @@ pub enum Error {
     },
     #[error("{input:?} is neither a URL into a public-inbox instance nor a Message-ID")]
     InvalidLocator { input: String },
+    #[error("state file {path}: {message}")]
+    State { path: String, message: String },
     #[error("fetching {url}: {message}")]
     Fetch { url: String, message: String },
 }

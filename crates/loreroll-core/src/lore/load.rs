@@ -9,12 +9,13 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::anchor::anchor_thread;
-use crate::lore::cache::{Cache, Entry, Meta, now};
+use crate::lore::cache::{Cache, Entry};
 use crate::lore::client::{Answer, LoreClient, condition_of};
 use crate::lore::{Condition, LoadInfo, Revalidate, Stage};
 use crate::mail::parse_mbox;
 use crate::model::{AnchoredThread, LoreLocator, MsgId, ThreadOrigin};
 use crate::series::Thread;
+use crate::store::{Meta, now};
 use crate::{Error, LimitExceeded, MAX_THREAD_BYTES, explain_io};
 
 /// Brings a thread in from wherever its bytes are and places its replies. `report` hears of
@@ -175,7 +176,7 @@ fn from_lore(
     };
     let thread = anchor_thread(&thread, ThreadOrigin::Lore(origin));
     if let Some(cache) = cache {
-        cache.store(blob, &hash, &validators, &thread, &msgids);
+        cache.keep(blob, &hash, &validators, &thread, &msgids);
     }
     Ok((thread, LoadInfo::default()))
 }
@@ -201,11 +202,8 @@ fn confirmed(cache: Option<&Cache>, entry: Option<&mut Entry>) {
         return;
     };
     meta.fetched_at = now();
-    let Some(cache) = cache else {
-        return;
-    };
-    if let Ok(bytes) = serde_json::to_vec(&entry.meta) {
-        let _ = cache.write(&cache.file("meta", &entry.key, "json"), &bytes);
+    if let Some(cache) = cache {
+        let _ = cache.store().confirmed(&entry.key);
     }
 }
 

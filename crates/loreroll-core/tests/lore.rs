@@ -29,12 +29,17 @@ mod archive {
             status: u16,
             retry_after: Option<&'static str>,
         },
+        /// A redirect to `to`, where `then` answers.
+        Moved { to: String, then: Box<Reply> },
+        /// `304 Not Modified`, whatever the request carries.
+        Unchanged,
     }
 
     /// One request as the archive saw it.
     #[derive(Debug, Clone)]
     pub struct Seen {
         pub agent: Option<String>,
+        pub path: String,
         pub if_none_match: Option<String>,
         pub if_modified_since: Option<String>,
         pub at: Instant,
@@ -119,6 +124,12 @@ mod archive {
             };
             let seen = Seen {
                 agent: header("user-agent"),
+                path: head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or_default()
+                    .to_string(),
                 if_none_match: header("if-none-match"),
                 if_modified_since: header("if-modified-since"),
                 at: Instant::now(),
@@ -151,6 +162,14 @@ mod archive {
                     .unwrap_or_default(),
                 b"",
             ),
+            Reply::Unchanged => (304, Vec::new(), b""),
+            Reply::Moved { to, .. } if seen.path != *to => {
+                (301, vec![("Location", to.to_string())], b"")
+            }
+            Reply::Moved { then, .. } => {
+                answer(stream, then, seen);
+                return;
+            }
             Reply::Thread {
                 body,
                 etag,
@@ -177,6 +196,7 @@ mod archive {
         };
         let reason = match status {
             200 => "OK",
+            301 => "Moved Permanently",
             304 => "Not Modified",
             429 => "Too Many Requests",
             _ => "Service Unavailable",
@@ -551,7 +571,10 @@ fn an_unreachable_archive_leaves_the_cached_copy_in_use() {
     let opened = open(&client, &base, Some(&cache), PATCH, Revalidate::Always)
         .expect("the cached copy does");
 
-    assert_eq!(opened.stages, [Stage::Fetching { revalidating: true }]);
+    assert_eq!(
+        opened.stages,
+        [Stage::Fetching { revalidating: true }, Stage::UpToDate]
+    );
     assert!(opened.info.error.is_some());
     assert_eq!(opened.placed().2, "Needs a comment.");
 
@@ -812,4 +835,430 @@ fn stdin_is_read_as_a_thread() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("Needs a comment."));
+}
+
+#[test]
+fn a_copy_the_cache_cannot_give_is_fetched_again() {
+    let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
+    let dir = tempfile::tempdir().expect("a cache directory");
+    let cache = Cache::at(dir.path());
+    let client = LoreClient::new();
+    open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
+
+    // The archive confirmed the copy a moment ago, and what is left of it gives no thread.
+    std::fs::remove_file(&cached(&cache, "mbox")[0]).expect("the stored mail is removed");
+    std::fs::remove_file(&cached(&cache, "parsed")[0]).expect("the parse is removed");
+    let opened = open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale)
+        .expect("the thread is fetched again");
+
+    // What comes back is the thread the archive confirmed, kept again.
+    assert_eq!(
+        opened.stages,
+        [
+            Stage::Fetching { revalidating: true },
+            Stage::UpToDate,
+            Stage::Decoding,
+            Stage::Placing
+        ]
+    );
+    assert_eq!(opened.placed().2, "Needs a comment.");
+    // The archive confirms the copy it knows, then sends it in full when asked without the
+    // validators.
+    let seen = archive.seen();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[1].if_none_match.as_deref(), Some(V1));
+    assert_eq!(seen[2].if_none_match, None);
+    let again = open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale)
+        .expect("the thread is in the cache again");
+    assert_eq!(again.stages, [Stage::UpToDate]);
+}
+
+#[test]
+fn a_copy_the_archive_confirms_and_the_cache_cannot_give_is_fetched_again() {
+    let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
+    let dir = tempfile::tempdir().expect("a cache directory");
+    let cache = Cache::at(dir.path());
+    let client = LoreClient::new();
+    open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
+    age_the_copies(&cache);
+    // The stored mail is no longer what the archive sent, and there is no parse to give
+    // instead.
+    std::fs::write(&cached(&cache, "mbox")[0], b"not the thread")
+        .expect("the stored mail is replaced");
+    std::fs::remove_file(&cached(&cache, "parsed")[0]).expect("the parse is removed");
+
+    let opened = open(&client, &base, Some(&cache), PATCH, Revalidate::Always)
+        .expect("the thread is fetched again");
+
+    // The archive says its copy is the current one, and is then asked for that copy in
+    // full: sent the validators again, it would only say so a second time.
+    assert_eq!(
+        opened.stages,
+        [
+            Stage::Fetching { revalidating: true },
+            Stage::UpToDate,
+            Stage::Decoding,
+            Stage::Placing
+        ]
+    );
+    assert_eq!(opened.placed().2, "Needs a comment.");
+    let seen = archive.seen();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[1].if_none_match.as_deref(), Some(V1));
+    assert_eq!(seen[2].if_none_match, None);
+    let again =
+        open(&client, &base, Some(&cache), PATCH, Revalidate::Always).expect("the thread loads");
+    assert_eq!(
+        again.stages,
+        [Stage::Fetching { revalidating: true }, Stage::UpToDate]
+    );
+    assert_eq!(archive.seen().len(), 4);
+}
+
+#[test]
+fn a_pause_is_kept_whatever_status_asks_for_it() {
+    let (archive, base) = archive::start(Reply::Busy {
+        status: 502,
+        retry_after: Some("120"),
+    });
+    let client = LoreClient::new();
+
+    let refused = open(&client, &base, None, PATCH, Revalidate::WhenStale)
+        .expect_err("nothing is cached to fall back on");
+
+    assert!(
+        matches!(
+            &refused,
+            Error::Backoff {
+                status: 502,
+                retry_after: Some(120),
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    let (status, left) = client.pause().expect("the pause is on");
+    assert_eq!(status, 502);
+    assert!(
+        (Duration::from_secs(100)..=Duration::from_secs(120)).contains(&left),
+        "{left:?}"
+    );
+    let again =
+        open(&client, &base, None, PATCH, Revalidate::Always).expect_err("the pause is still on");
+    assert!(
+        matches!(again, Error::Backoff { status: 502, .. }),
+        "{again}"
+    );
+    assert_eq!(archive.seen().len(), 1);
+}
+
+#[test]
+fn a_redirect_is_followed_like_any_other_request() {
+    let (archive, base) = archive::start(Reply::Moved {
+        to: format!("/moved/{PATCH}/t.mbox.gz"),
+        then: Box::new(thread("Needs a comment.", Some(V1), true)),
+    });
+
+    let opened = open(
+        &LoreClient::new(),
+        &base,
+        None,
+        PATCH,
+        Revalidate::WhenStale,
+    )
+    .expect("the thread is where the redirect points");
+
+    assert_eq!(opened.placed().2, "Needs a comment.");
+    let seen = archive.seen();
+    assert_eq!(seen.len(), 2);
+    let gap = seen[1].at.duration_since(seen[0].at);
+    assert!(gap >= PACE, "{gap:?}");
+    assert!(
+        seen.iter()
+            .all(|seen| seen.agent.as_deref() == Some(USER_AGENT)),
+        "every request says who makes it"
+    );
+    assert_eq!(seen[1].path, format!("/moved/{PATCH}/t.mbox.gz"));
+}
+
+#[test]
+fn a_redirect_off_the_web_is_not_followed() {
+    let (_archive, base) = archive::start(Reply::Moved {
+        to: "ftp://elsewhere/thread".to_string(),
+        then: Box::new(Reply::Gone),
+    });
+
+    let refused = open(
+        &LoreClient::new(),
+        &base,
+        None,
+        PATCH,
+        Revalidate::WhenStale,
+    )
+    .expect_err("the web is as far as it goes");
+
+    let Error::Fetch { message, .. } = &refused else {
+        panic!("{refused:?}")
+    };
+    assert!(message.contains("301"), "{message}");
+}
+
+#[test]
+fn a_not_modified_that_names_nothing_is_no_answer() {
+    let (archive, base) = archive::start(Reply::Unchanged);
+    let client = LoreClient::new();
+
+    let refused = open(&client, &base, None, PATCH, Revalidate::WhenStale)
+        .expect_err("a request with nothing to compare cannot be answered this way");
+
+    let Error::Fetch { message, .. } = &refused else {
+        panic!("{refused:?}")
+    };
+    assert!(message.contains("304"), "{message}");
+    assert_eq!(archive.seen().len(), 1, "it is not asked again");
+}
+
+#[test]
+fn a_confirmed_copy_the_cache_cannot_give_is_asked_for_once_only() {
+    let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
+    let dir = tempfile::tempdir().expect("a cache directory");
+    let cache = Cache::at(dir.path());
+    let client = LoreClient::new();
+    open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
+    age_the_copies(&cache);
+    std::fs::remove_file(&cached(&cache, "mbox")[0]).expect("the stored mail is removed");
+    std::fs::remove_file(&cached(&cache, "parsed")[0]).expect("the parse is removed");
+    // An archive that answers `304` to a request that carries nothing to compare.
+    archive.answer(Reply::Unchanged);
+
+    let mut stages = Vec::new();
+    let locator = parse_locator(&format!("{base}/all/{PATCH}")).expect("locator");
+    let refused = load(
+        &client,
+        &ThreadOrigin::Lore(locator),
+        Some(&cache),
+        Revalidate::Always,
+        &mut |stage| stages.push(stage),
+    )
+    .expect_err("nothing the archive sends is a thread");
+
+    assert!(matches!(&refused, Error::Fetch { .. }), "{refused:?}");
+    assert_eq!(
+        stages,
+        [Stage::Fetching { revalidating: true }, Stage::UpToDate]
+    );
+    assert_eq!(
+        archive.seen().len(),
+        3,
+        "confirmed once, asked in full once"
+    );
+}
+
+#[test]
+fn a_pause_is_kept_by_the_next_process_to_use_the_cache() {
+    let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
+    let dir = tempfile::tempdir().expect("a cache directory");
+    let cache = Cache::at(dir.path());
+    open(
+        &LoreClient::new(),
+        &base,
+        Some(&cache),
+        PATCH,
+        Revalidate::WhenStale,
+    )
+    .expect("the thread loads");
+    archive.answer(Reply::Busy {
+        status: 503,
+        retry_after: Some("120"),
+    });
+    let refused = open(
+        &LoreClient::new(),
+        &base,
+        Some(&cache),
+        PATCH,
+        Revalidate::Always,
+    )
+    .expect("the cached copy does");
+    assert!(
+        refused.info.error.is_some(),
+        "the archive asked for a pause"
+    );
+
+    // Another process: it knows nothing of the pause but what the cache says.
+    let next = open(
+        &LoreClient::new(),
+        &base,
+        Some(&cache),
+        PATCH,
+        Revalidate::Always,
+    )
+    .expect("the cached copy does");
+
+    assert!(
+        next.info
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("HTTP 503")),
+        "{:?}",
+        next.info
+    );
+    assert_eq!(next.placed().2, "Needs a comment.");
+    assert_eq!(archive.seen().len(), 2, "the archive is left alone");
+
+    // The pause is the one archive's: another instance is asked as usual.
+    let (other, elsewhere) = archive::start(thread("Needs a comment.", Some(V1), true));
+    let there = open(
+        &LoreClient::new(),
+        &elsewhere,
+        Some(&cache),
+        PATCH,
+        Revalidate::Always,
+    )
+    .expect("the other instance answers");
+    assert_eq!(there.info, LoadInfo::default(), "{:?}", there.info);
+    assert_eq!(other.seen().len(), 1);
+}
+
+#[test]
+fn a_key_that_is_no_key_is_not_joined_into_a_path() {
+    let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
+    let dir = tempfile::tempdir().expect("a cache directory");
+    let cache = Cache::at(dir.path());
+    let client = LoreClient::new();
+    open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
+
+    let index = cache.root().join("msgid_index.json");
+    let mut written: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&std::fs::read(&index).expect("the index is read"))
+            .expect("the index is JSON");
+    let outside = dir.path().join("outside");
+    for key in written.values_mut() {
+        *key = "../../outside".to_string();
+    }
+    std::fs::write(&index, serde_json::to_vec(&written).expect("JSON")).expect("it is written");
+
+    let opened = open(&client, &base, Some(&cache), REPLY, Revalidate::WhenStale)
+        .expect("a cache that leads out of the cache is no cache");
+
+    // Nothing was read from where the index points, and the thread is fetched again.
+    assert_eq!(
+        opened.stages,
+        [
+            Stage::Fetching {
+                revalidating: false
+            },
+            Stage::Decoding,
+            Stage::Placing
+        ]
+    );
+    assert_eq!(archive.seen().len(), 2);
+    assert!(!outside.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_endless_file_in_the_cache_is_a_miss() {
+    let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
+    let dir = tempfile::tempdir().expect("a cache directory");
+    let cache = Cache::at(dir.path());
+    let client = LoreClient::new();
+    open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale).expect("the thread loads");
+
+    // A stored mail that gives no end, and no parse to serve instead of it.
+    let stored = &cached(&cache, "mbox")[0];
+    std::fs::remove_file(stored).expect("the stored mail is removed");
+    std::os::unix::fs::symlink("/dev/zero", stored).expect("the stored mail is replaced");
+    std::fs::remove_file(&cached(&cache, "parsed")[0]).expect("the parse is removed");
+    let opened = open(&client, &base, Some(&cache), PATCH, Revalidate::WhenStale)
+        .expect("the thread is fetched again");
+
+    assert_eq!(opened.placed().2, "Needs a comment.");
+    let seen = archive.seen();
+    assert_eq!(seen.len(), 3, "confirmed, then sent in full");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cache_that_takes_no_new_file_is_no_reason_not_to_load_the_thread() {
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Gives the directory back its permissions, so that it can be removed.
+    struct Writable(std::path::PathBuf);
+    impl Drop for Writable {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let (archive, base) = archive::start(thread("Needs a comment.", Some(V1), true));
+    let dir = tempfile::tempdir().expect("a cache directory");
+    let cache = Cache::at(dir.path());
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555))
+        .expect("the cache is made read-only");
+    let _writable_again = Writable(dir.path().to_path_buf());
+
+    let opened = open(
+        &LoreClient::new(),
+        &base,
+        Some(&cache),
+        PATCH,
+        Revalidate::WhenStale,
+    )
+    .expect("the thread loads all the same");
+
+    assert_eq!(opened.placed().2, "Needs a comment.");
+    assert_eq!(archive.seen().len(), 1);
+}
+
+#[test]
+fn a_pause_longer_than_a_year_is_kept_as_a_year() {
+    const YEAR: u64 = 366 * 24 * 60 * 60;
+    let (archive, base) = archive::start(Reply::Busy {
+        status: 503,
+        retry_after: Some("18446744073709551615"),
+    });
+    let dir = tempfile::tempdir().expect("a cache directory");
+    let cache = Cache::at(dir.path());
+
+    let refused = open(
+        &LoreClient::new(),
+        &base,
+        Some(&cache),
+        PATCH,
+        Revalidate::WhenStale,
+    )
+    .expect_err("nothing is cached to fall back on");
+
+    assert!(
+        matches!(
+            &refused,
+            Error::Backoff {
+                retry_after: Some(YEAR),
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    // The next process is kept from the archive for as long, and for no longer.
+    let again = open(
+        &LoreClient::new(),
+        &base,
+        Some(&cache),
+        PATCH,
+        Revalidate::Always,
+    )
+    .expect_err("the pause is still on");
+    let Error::Backoff {
+        retry_after: Some(left),
+        ..
+    } = &again
+    else {
+        panic!("{again}")
+    };
+    assert!(*left <= YEAR && *left > YEAR - 5, "{left}");
+    assert_eq!(
+        archive.seen().len(),
+        1,
+        "the archive is not reached a second time"
+    );
 }

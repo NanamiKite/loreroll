@@ -26,6 +26,7 @@ pub const MAX_THREAD_BYTES: u64 = 64 * 1024 * 1024;
 
 pub mod anchor;
 pub mod diff;
+pub mod lore;
 pub mod mail;
 pub mod model;
 pub mod series;
@@ -47,7 +48,7 @@ impl std::error::Error for LimitExceeded {}
 pub enum Error {
     #[error("thread has no messages")]
     EmptyThread,
-    #[error("thread is larger than the {limit}-byte limit after decompression")]
+    #[error("thread is larger than the {limit}-byte limit")]
     TooLarge { limit: u64 },
     #[error("reading {context}: {source}")]
     Io {
@@ -55,6 +56,16 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
+    #[error("fetching {url}: the archive asked for a pause (HTTP {status}){}", retry_after.map_or_else(String::new, |secs| format!(", retry after {secs} s")))]
+    Backoff {
+        url: String,
+        status: u16,
+        retry_after: Option<u64>,
+    },
+    #[error("{input:?} is neither a URL into a public-inbox instance nor a Message-ID")]
+    InvalidLocator { input: String },
+    #[error("fetching {url}: {message}")]
+    Fetch { url: String, message: String },
 }
 
 /// Names an I/O failure, or reports it as the size limit when that is what it was.

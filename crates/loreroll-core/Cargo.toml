@@ -8,10 +8,14 @@ description = "Headless review engine for patch series archived on public-inbox"
 serde = { version = "1", features = ["derive", "rc"] }
 mail-parser = { version = "1", features = ["full_encoding"] }
 thiserror = "2"
-
-[dev-dependencies]
+flate2 = "1"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+dirs = "7"
+ureq = { version = "3", default-features = false, features = ["rustls", "socks-proxy"] }
+httpdate = "1"
 
 [lints]
 workspace = true

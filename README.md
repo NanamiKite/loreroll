@@ -10,30 +10,41 @@ loreroll is for contributors to projects that review on mailing lists (the Linux
 
 Each placed comment carries a confidence, `high`, `medium` or `low`, and the reason it sits where it does. A comment lands on a line only when what it quotes names that line, alone or together with its surroundings. Otherwise it stays with what is certain: the file, the top of the patch, or the series as a whole.
 
-The plain-text form of an invented thread, in part. Each diff line is preceded by its line numbers before and after the change. A comment that quotes no line sits at the top of the patch; one that quotes a line sits under that line, and a reply to it sits there too:
+The plain-text form of an invented thread. Each diff line is preceded by its line numbers before and after the change. A comment that quotes no line sits at the top of the patch; one that quotes a line sits under that line, and a reply to it sits there too:
 
 ```text
   ╭ Chun Wei · 2026-03-02 · low (no quoted line) · top of patch 1
-  │ Overall this looks good to me. Please add the hardware manual's
-  │ reset timing to the commit message.
-  ╰──────────────────────────────────────────────────────────────────────────────────────────────────
+  │ Overall this looks good to me. Please add the hardware manual's reset
+  │ timing to the commit message.
+  ╰─────────────────────────────────────────────────────────────────────────────────────────────────
   ── [PATCH] frob: reset the device once it is enabled  Ada Stone <ada@example.org> · 2026-03-02
-  …
+  ── commit message ────────────────────────────────────────────────────────────────────────────────
+  │ Reset the device after it is enabled, so that a device left in an
+  │ unknown state starts clean.
+  │
+  │ Signed-off-by: Ada Stone <ada@example.org>
+  ── notes ─────────────────────────────────────────────────────────────────────────────────────────
+  │  drivers/frob.c | 2 +-
+  │  1 file changed, 1 insertion(+), 1 deletion(-)
   diff --git a/drivers/frob.c b/drivers/frob.c
-  @@ -41,6 +41,6 @@ static int frob_probe(struct device *dev)
+  @@ -41,8 +41,8 @@ static int frob_probe(struct device *dev)
      41    41 │       int ret = frob_enable(f);
      42    42 │       if (ret)
      43    43 │           return ret;
      44       │ -     frob_reset(f->dev);
            44 │ +     frob_poll(f->dev);
   ╭ Ben Okafor · 2026-03-02 · high (unique quote)
-  │ frob_poll() sleeps for up to 20 ms, and the caller still
-  │ holds the device lock here.
-  ╰──────────────────────────────────────────────────────────────────────────────────────────────────
+  │ frob_poll() sleeps for up to 20 ms, and the caller still holds the
+  │ device lock here.
+  ╰─────────────────────────────────────────────────────────────────────────────────────────────────
   ╭ ↳ Ada Stone · 2026-03-02 · high (reply to a comment)
   │ Right. I will drop the lock around the call and take it again
   │ afterwards.
-  ╰──────────────────────────────────────────────────────────────────────────────────────────────────
+  ╰─────────────────────────────────────────────────────────────────────────────────────────────────
+     45    45 │
+     46    46 │       return 0;
+     47    47 │   }
+     48    48 │
 ```
 
 ## Status
@@ -107,7 +118,7 @@ Inside the interface, `?` shows the same list without the alternative keys.
 
 ### Cards
 
-An open card starts with the author, the date as `YYYY-MM-DD` (UTC), and the confidence with its reason in brackets, then shows the comment's new text. A comment at the top of a patch says `top of patch N`. A reply to another comment is marked `↳` and sits where that comment sits. A folded card keeps one line: the author and the first line of the comment.
+An open card starts with the author, the date as `YYYY-MM-DD` (UTC), and the confidence with its reason in brackets, then shows the comment's new text. A comment at the top of a patch says `top of patch N`. A reply to another comment is marked `↳`; one that quotes the comment it answers sits where that comment sits. A folded card keeps one line: the author and the first line of the comment.
 
 The confidence says where a comment sits:
 
@@ -131,7 +142,7 @@ The reason says why:
 | `ambiguous_quote` | several matching lines | the quoted text occurs in several places, in more than one file |
 | `unbound` | the series as a whole | the reply is attached to no patch |
 
-A reply to a comment takes the confidence and the place of the comment it answers, whatever they are.
+A reply that quotes the comment it answers takes the confidence and the place of that comment, whatever they are. A reply that quotes nothing is placed like any comment that quotes no line.
 
 ## JSON output
 

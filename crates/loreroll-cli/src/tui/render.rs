@@ -575,7 +575,8 @@ pub fn dump(thread: &AnchoredThread, width: u16) -> String {
         }
         for row in view.rows() {
             for line in row_lines(&view, thread, *row, false) {
-                let _ = writeln!(out, "{line}");
+                // The screen pads a blank line after its sigil; a file needs no such tail.
+                let _ = writeln!(out, "{}", line.to_string().trim_end());
             }
         }
     }

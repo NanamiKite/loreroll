@@ -5,6 +5,10 @@
 //! touches a terminal and never runs a command, so a TUI, a `--json` CLI, an agent and an IDE
 //! extension all consume the same values.
 //!
+//! A thread moves through stages. [`mail`] decodes the mbox into lines with their quoting
+//! counted, and [`series`] groups the patch mails into series versions and finds the patch each
+//! reply belongs to.
+//!
 //! Two numbers version what comes out. [`SCHEMA_VERSION`] changes when the JSON shape changes;
 //! within one schema version only additive changes are made. [`ENGINE_REVISION`] changes when
 //! parsing or anchoring starts producing different output for the same input, which is what
@@ -12,7 +16,54 @@
 //!
 //! Optional values are always present in what the crate outputs; an absent one is JSON `null`.
 
+use std::fmt;
+
 pub const SCHEMA_VERSION: u16 = 1;
 pub const ENGINE_REVISION: u32 = 1;
 
+/// Largest thread accepted once decompressed, in bytes.
+pub const MAX_THREAD_BYTES: u64 = 64 * 1024 * 1024;
+
+pub mod diff;
+pub mod mail;
 pub mod model;
+pub mod series;
+
+/// Signals from a reader that a thread exceeded [`MAX_THREAD_BYTES`].
+#[derive(Debug)]
+pub struct LimitExceeded;
+
+impl fmt::Display for LimitExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("thread exceeds the decompressed size limit")
+    }
+}
+
+impl std::error::Error for LimitExceeded {}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("thread has no messages")]
+    EmptyThread,
+    #[error("thread is larger than the {limit}-byte limit after decompression")]
+    TooLarge { limit: u64 },
+    #[error("reading {context}: {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Names an I/O failure, or reports it as the size limit when that is what it was.
+pub(crate) fn explain_io(error: std::io::Error, context: &str) -> Error {
+    if error.get_ref().is_some_and(|e| e.is::<LimitExceeded>()) {
+        return Error::TooLarge {
+            limit: MAX_THREAD_BYTES,
+        };
+    }
+    Error::Io {
+        context: context.into(),
+        source: error,
+    }
+}

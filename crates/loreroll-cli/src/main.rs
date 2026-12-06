@@ -21,7 +21,7 @@ use loreroll_core::review::{self, Sources};
 use loreroll_core::store::Store;
 use tui::render::printable;
 
-use args::{Command, Open, Status};
+use args::{Bench, Command, Open, Status};
 
 /// Width of the text printed when there is no terminal to draw on.
 const TEXT_WIDTH: u16 = 100;
@@ -67,6 +67,7 @@ fn main() -> ExitCode {
         Command::Help => print(args::HELP),
         Command::Version => print(concat!("loreroll ", env!("CARGO_PKG_VERSION"))),
         Command::Open(open) => open_thread(open),
+        Command::Bench(bench) => open_bench(bench),
         Command::Status(status) => show_status(status),
     }
 }
@@ -90,10 +91,7 @@ fn open_thread(open: Open) -> ExitCode {
     if !open.json && io::stdout().is_terminal() {
         let cache = Arc::new(cache_for(&open.cache_dir));
         return match tui::run(Arc::new(LoreClient::new()), open.source, cache, asks) {
-            Ok(tui::Outcome::Quit) => ExitCode::SUCCESS,
-            Ok(tui::Outcome::Signal(signal)) => {
-                ExitCode::from((128 + signal).clamp(128, 255) as u8)
-            }
+            Ok(outcome) => ended(outcome),
             Err(failure) => complain(&failure),
         };
     }
@@ -103,6 +101,45 @@ fn open_thread(open: Open) -> ExitCode {
         Ok((thread, info)) => shown(&open, &thread, &info),
         Err(error) if open.json => refused(&error.into()),
         Err(error) => complain(&error.into()),
+    }
+}
+
+/// Shows the workbench on a terminal: the series of the repository around the current
+/// directory, each with the review of what it sent last. Without a terminal, they are told
+/// of as `status` does.
+fn open_bench(bench: Bench) -> ExitCode {
+    if !io::stdout().is_terminal() {
+        return show_status(Status {
+            json: false,
+            refresh: bench.refresh,
+            cache_dir: bench.cache_dir,
+        });
+    }
+    let cache = Arc::new(cache_for(&bench.cache_dir));
+    let opened = std::env::current_dir()
+        .map_err(Failure::from)
+        .and_then(|dir| {
+            tui::workbench(
+                Arc::new(LoreClient::new()),
+                dir,
+                bench.branch,
+                cache,
+                Store::user().ok(),
+                bench.refresh,
+            )
+        });
+    match opened {
+        Ok(outcome) => ended(outcome),
+        Err(failure) => complain(&failure),
+    }
+}
+
+/// The status the shell is given for how the interface ended.
+fn ended(outcome: tui::Outcome) -> ExitCode {
+    match outcome {
+        tui::Outcome::Quit => ExitCode::SUCCESS,
+        // As for any program a signal stops, so that scripts see one.
+        tui::Outcome::Signal(signal) => ExitCode::from((128 + signal).clamp(128, 255) as u8),
     }
 }
 
@@ -199,11 +236,7 @@ fn survey(asked: &Status) -> Result<Survey, Failure> {
 fn read_series(series: &Series, sources: &Sources<'_>) -> Result<report::Read, Failure> {
     // The tags say what was sent. The cover letter says where, and remembers versions the
     // tags do not.
-    let sent = series
-        .sent
-        .last()
-        .map(|sent| sent.version)
-        .or_else(|| series.versions().last().copied());
+    let sent = series.last_sent();
     let Some(version) = sent else {
         let patches = local::patches(sources.git, &series.patches)?;
         return Ok(report::Read::unreviewed(patches, None, None));

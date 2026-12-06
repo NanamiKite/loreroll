@@ -237,19 +237,30 @@ impl Series {
             .unwrap_or(&self.branch)
     }
 
-    /// The versions the cover letter remembers the threads of, ascending.
+    /// The versions sent, oldest first: those the tags under `sent/` were made for, and
+    /// those the cover letter remembers the threads of.
     pub fn versions(&self) -> Vec<u32> {
-        let mut versions: Vec<u32> = self
+        let remembered = self
             .cover
             .tracking
             .series
             .history
             .keys()
-            .filter_map(|key| key.trim_start_matches('v').parse().ok())
+            .filter_map(|key| key.trim_start_matches('v').parse().ok());
+        let mut versions: Vec<u32> = self
+            .sent
+            .iter()
+            .map(|sent| sent.version)
+            .chain(remembered)
             .collect();
         versions.sort_unstable();
         versions.dedup();
         versions
+    }
+
+    /// The version sent last, when one was.
+    pub fn last_sent(&self) -> Option<u32> {
+        self.versions().pop()
     }
 
     /// Where the archive keeps the thread of `version`: under the Message-ID its cover

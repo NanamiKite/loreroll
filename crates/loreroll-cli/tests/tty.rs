@@ -1,8 +1,16 @@
 //! The interface on a terminal of its own, and the terminal as it is left.
 #![cfg(unix)]
 
+#[allow(dead_code)]
+#[path = "support/archive.rs"]
+mod archive;
 #[path = "support/mbox.rs"]
 mod mbox;
+#[allow(dead_code)]
+#[path = "support/repository.rs"]
+mod repository;
+
+use archive::{Answer, Archive, gzipped};
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -49,7 +57,7 @@ impl Session {
 
     /// The program on a terminal nothing else uses, with these arguments.
     fn spawn(args: &[&str]) -> Self {
-        Self::started(args, None)
+        Self::started(args, None, None)
     }
 
     /// The same with the thread read from a file in place of the terminal's keyboard: the
@@ -58,12 +66,29 @@ impl Session {
         let kept = tempfile::tempdir().expect("a directory");
         let path = kept.path().join("thread.mbox");
         std::fs::write(&path, thread).expect("the thread is written");
-        let mut session = Self::started(&["open", "-"], Some(path));
+        let mut session = Self::started(&["open", "-"], Some(path), None);
         session.kept = Some(kept);
         session
     }
 
-    fn started(args: &[&str], input: Option<std::path::PathBuf>) -> Self {
+    /// The workbench on a terminal nothing else uses, started in `dir` with nothing of the
+    /// test's own environment but `env`.
+    fn in_dir(dir: &Path, env: &[(&str, &str)]) -> Self {
+        let env: Vec<(String, String)> = env
+            .iter()
+            .map(|(name, value)| (String::from(*name), String::from(*value)))
+            .collect();
+        Self::started(&[], None, Some((dir, &env)))
+    }
+
+    /// The program on a terminal nothing else uses. `input` is a file its standard input is
+    /// fed from; `at` is the directory it is started in, with the whole of its environment in
+    /// place of the test's own.
+    fn started(
+        args: &[&str],
+        input: Option<std::path::PathBuf>,
+        at: Option<(&Path, &[(String, String)])>,
+    ) -> Self {
         let pair = portable_pty::native_pty_system()
             .openpty(PtySize {
                 rows: 24,
@@ -91,6 +116,16 @@ impl Session {
             },
         );
         command.env("TERM", "xterm-256color");
+        if let Some((dir, env)) = at {
+            command.cwd(dir);
+            command.env_clear();
+            command.env("PATH", std::env::var("PATH").expect("a path"));
+            command.env("TERM", "xterm-256color");
+            command.env("PYTHONDONTWRITEBYTECODE", "1");
+            for (name, value) in env {
+                command.env(name, value);
+            }
+        }
         let child = pair
             .slave
             .spawn_command(command)
@@ -292,4 +327,86 @@ fn a_thread_piped_in_is_shown_on_the_terminal_and_the_keys_still_work() {
 
     assert_eq!(ended.code, 0);
     assert!(ended.terminal_is_as_it_was);
+}
+
+/// What the terminal was sent, without the escape sequences: for a test to say what it saw.
+fn screen(session: &Session) -> String {
+    let shown = session.shown.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut plain = String::new();
+    let mut chars = shown.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            plain.push(c);
+            continue;
+        }
+        match chars.next() {
+            // A control sequence ends on its last byte, and an operating system's on a bell.
+            Some('[') => chars.by_ref().find(|c| ('\x40'..='\x7e').contains(c)),
+            Some(']') => chars.by_ref().find(|c| *c == '\x07'),
+            Some('(') | Some(')') => chars.next(),
+            _ => None,
+        };
+    }
+    plain
+}
+
+/// What a run of the workbench needs: a home of its own, the archive on this machine, and
+/// none of the person's own git configuration.
+fn surroundings(archive: &str, home: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("HOME", String::from(home)),
+        ("LORE_BASE_URL", String::from(archive)),
+        ("GIT_CONFIG_GLOBAL", String::from("/dev/null")),
+        ("GIT_CONFIG_NOSYSTEM", String::from("1")),
+    ]
+}
+
+#[test]
+fn the_workbench_shows_the_review_of_what_a_series_sent_and_keeps_what_is_ticked() {
+    let archive = Archive::start(Answer::Thread {
+        body: gzipped(&mbox::thread("Needs a comment.")),
+        etag: "\"v1\"",
+    });
+    let repo = repository::repo(repository::COVER_SENT, true);
+    let home = tempfile::tempdir().expect("a home");
+    let home = home.path().to_str().expect("text");
+    let surroundings = surroundings(&archive.base_url, home);
+    let surroundings = surroundings
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect::<Vec<_>>();
+    let mut session = Session::in_dir(repo.path(), &surroundings);
+    assert!(
+        session.shows("comment."),
+        "the review of what the series sent is on the screen:\n{}",
+        screen(&session)
+    );
+    session.press(b"n");
+    session.press(b"x");
+    assert!(
+        session.shows("[x]"),
+        "the comment under the mark is ticked, and its card says so:\n{}",
+        screen(&session)
+    );
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert_eq!(ended.code, 0);
+    assert!(ended.terminal_is_as_it_was);
+
+    // The tick is where the next run finds it.
+    let status = Command::new(EXE)
+        .current_dir(repo.path())
+        .env_clear()
+        .env("PATH", std::env::var("PATH").expect("a path"))
+        .envs(surroundings)
+        .args(["status", "--json"])
+        .output()
+        .expect("the status is told");
+    let status: serde_json::Value =
+        serde_json::from_slice(&status.stdout).expect("stdout is one JSON document");
+    assert_eq!(
+        status["series"][0]["review"]["ticked"].as_u64(),
+        Some(1),
+        "{status}"
+    );
 }

@@ -10,12 +10,16 @@ pub const HELP: &str = "\
 loreroll: review replies placed against the patch they talk about
 
 Usage:
+  loreroll [--refresh] [--cache-dir <dir>] [<branch>]
   loreroll open [--json] [--refresh] [--cache-dir <dir>] <url | msgid>
   loreroll open --json --file <thread.mbox>
   loreroll open --json < thread.mbox
   loreroll status [--json] [--refresh] [--cache-dir <dir>]
   loreroll --help | --version
 
+  <branch>       The series to open on, among those b4 prep manages in the repository
+                 around the current directory. The one committed to last is opened when
+                 no branch is named.
   <url | msgid>  A thread on a public-inbox instance: a lore.kernel.org address, or a
                 Message-ID, which is looked up on lore.kernel.org/all.
   --file <path>  Read the thread from an mbox or mbox.gz file instead of the archive.
@@ -35,10 +39,12 @@ Environment:
   LORE_BASE_URL     The public-inbox instance a Message-ID is looked up on, and the threads
                     of a series are read from. lore.kernel.org unless set.
 
-Without a terminal to draw on, the thread is printed as text.";
+Without a terminal to draw on, the thread is printed as text, and the workbench tells of
+the series as `status` does.";
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Command {
+    Bench(Bench),
     Open(Open),
     Status(Status),
     Help,
@@ -46,7 +52,7 @@ pub enum Command {
 }
 
 /// A thread to open, and how to show it.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Open {
     pub source: ThreadOrigin,
     /// Print the thread as JSON instead of showing it.
@@ -58,11 +64,22 @@ pub struct Open {
 }
 
 /// The series of the repository, and how to tell of them.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Status {
     /// Print the status as JSON instead of as text.
     pub json: bool,
     /// Ask the archive about threads the cache holds.
+    pub refresh: bool,
+    /// Where to keep copies of threads; the user's cache directory unless given.
+    pub cache_dir: Option<PathBuf>,
+}
+
+/// The workbench: the series of the repository, each with the review of what it sent.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Bench {
+    /// The branch whose series to open on; the one committed to last when `None`.
+    pub branch: Option<String>,
+    /// Ask b4 and the archive about every series again.
     pub refresh: bool,
     /// Where to keep copies of threads; the user's cache directory unless given.
     pub cache_dir: Option<PathBuf>,
@@ -96,11 +113,12 @@ impl Options {
     }
 }
 
-/// Reads the arguments after the program's name. `Err` carries the sentence to show.
+/// Reads the arguments after the program's name; with none, or with a branch, it is the
+/// workbench. `Err` carries the sentence to show.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.into_iter();
     let Some(first) = args.next() else {
-        return Err(String::from("loreroll needs a command: `open` or `status`"));
+        return Ok(Command::Bench(Bench::default()));
     };
     if first == "--help" || first == "-h" {
         return Ok(Command::Help);
@@ -111,8 +129,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
     match first.to_str() {
         Some("open") => parse_open(args),
         Some("status") => parse_status(args),
-        Some(other) => Err(format!("unknown command `{other}`")),
-        None => Err(format!("unknown command `{}`", first.to_string_lossy())),
+        // Anything else is the branch to open the workbench on, or one of its options.
+        _ => parse_bench(first, args),
     }
 }
 
@@ -213,6 +231,46 @@ fn parse_status(mut args: impl Iterator<Item = OsString>) -> Result<Command, Str
     }
     Ok(Command::Status(Status {
         json: options.json,
+        refresh: options.refresh,
+        cache_dir: options.cache_dir,
+    }))
+}
+
+/// The workbench: the series of the repository around the current directory, on `branch`
+/// when one is named.
+fn parse_bench(first: OsString, rest: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut options = Options::default();
+    let mut branch: Option<String> = None;
+    let mut rest = Some(first).into_iter().chain(rest);
+    while let Some(arg) = rest.next() {
+        if arg == "--help" || arg == "-h" {
+            return Ok(Command::Help);
+        }
+        if arg == "--version" || arg == "-V" {
+            return Ok(Command::Version);
+        }
+        if arg == "--json" {
+            return Err(String::from(
+                "the workbench draws on a terminal: `status --json` prints the series as JSON",
+            ));
+        }
+        if options.absorb(&mut rest, arg.clone())? {
+            continue;
+        }
+        match arg.to_str() {
+            Some(option) if option.starts_with('-') => {
+                return Err(format!("unknown option `{option}`"));
+            }
+            Some(name) => {
+                if branch.replace(name.to_string()).is_some() {
+                    return Err(String::from("the workbench takes one branch at most"));
+                }
+            }
+            None => return Err(String::from("the branch name is not valid Unicode")),
+        }
+    }
+    Ok(Command::Bench(Bench {
+        branch,
         refresh: options.refresh,
         cache_dir: options.cache_dir,
     }))
@@ -337,7 +395,6 @@ mod tests {
     fn what_makes_no_sense_is_refused_with_a_sentence() {
         assert!(refused(&["open"]).contains("open needs a thread"));
         assert_eq!(refused(&["open", "--nope"]), "unknown option `--nope`");
-        assert_eq!(refused(&["show", "x"]), "unknown command `show`");
         assert_eq!(refused(&["open", "a@b", "c@d"]), "two threads were given");
         assert_eq!(refused(&["open", "--file"]), "`--file` needs a value");
         assert_eq!(
@@ -371,6 +428,29 @@ mod tests {
             "status takes no thread: it reads the repository around the current directory"
         );
         assert_eq!(refused(&["status", "--nope"]), "unknown option `--nope`");
-        assert!(refused(&[]).contains("needs a command"));
+        assert!(matches!(
+            parse_words(&[]),
+            Ok(Command::Bench(Bench {
+                branch: None,
+                refresh: false,
+                cache_dir: None
+            }))
+        ));
+    }
+
+    #[test]
+    fn a_branch_opens_the_workbench_on_its_series() {
+        let bench = match parse_words(&["b4/probe", "--refresh", "--cache-dir", "cache"]) {
+            Ok(Command::Bench(bench)) => bench,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(bench.branch.as_deref(), Some("b4/probe"));
+        assert!(bench.refresh);
+        assert_eq!(bench.cache_dir, Some(PathBuf::from("cache")));
+        assert_eq!(refused(&["--nope"]), "unknown option `--nope`");
+        assert_eq!(
+            refused(&["a", "b"]),
+            "the workbench takes one branch at most"
+        );
     }
 }

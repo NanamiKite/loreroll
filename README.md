@@ -6,6 +6,8 @@ Review replies from a mailing list, placed on the lines of the patch they talk a
 
 A patch series is reviewed on the mailing list in plain text: a reviewer quotes the lines they mean with `>` and writes underneath. `loreroll open` fetches the thread from a public-inbox archive such as [lore.kernel.org](https://lore.kernel.org/), finds each quoted block in the patch, and puts the reviewer's words under the diff line, or the line of the commit message, that it names.
 
+Run with no command, loreroll is a workbench for the series that `b4 prep` manages in a repository: each is shown as its branch holds it now, with the review of the version it sent last placed on the patches. A comment can be ticked once it is seen to. One that can no longer stand where it was sent says why. `loreroll status` tells the same as text or JSON.
+
 loreroll is for contributors to projects that review on mailing lists (the Linux kernel, QEMU, U-Boot, Git) who already use [public-inbox](https://public-inbox.org/) and [b4](https://b4.docs.kernel.org/). Those show a thread as mail. loreroll shows the patch with the thread's replies attached to its lines, which they do not.
 
 Each placed comment carries a confidence, `high`, `medium` or `low`, and the reason it sits where it does. A comment lands on a line only when what it quotes names that line, alone or together with its surroundings. Otherwise it stays with what is certain: the file, the top of the patch, or the series as a whole.
@@ -52,16 +54,17 @@ The plain-text form of an invented thread. Each diff line is preceded by its lin
 Pre-release. What works:
 
 - `loreroll open` with the terminal interface.
+- The workbench, and `status`: the series `b4 prep` manages in a repository, each with what `b4` says of it and the review of the version it sent last.
 - `--json` and the plain-text form.
 - The archive client and its cache: one request at a time, and a local copy of each thread.
+- A personal `[x]` checklist of review comments, kept in the state file.
+- Outdated comments: a comment that cannot stand where it was sent says why.
 
-loreroll reads: it runs no `git` or `b4` command and sends nothing.
+loreroll reads: it sends nothing and changes nothing in the repository. To read a series it runs `git` and `b4 prep --show-info`, which read only.
 
 Planned, not there yet:
 
-- The local `b4` loop: the `b4 prep` checks, collecting trailers with `b4 trailers`, rerolls.
-- A personal `[x]` checklist of review comments.
-- The outdated-comment projection across rerolls: what becomes of a comment when the line it is about changes in the next version.
+- The rest of the local `b4` loop: the `b4 prep` checks (`b4 prep --check`), collecting recipients, editing the cover letter, collecting trailers with `b4 trailers`, sending, rerolls end to end.
 - An MCP server for coding agents.
 
 ## Install
@@ -77,13 +80,17 @@ This puts the `loreroll` binary in Cargo's bin directory, `~/.cargo/bin` by defa
 ## Usage
 
 ```text
+loreroll [--refresh] [--cache-dir <dir>] [<branch>]
 loreroll open [--json] [--refresh] [--cache-dir <dir>] <url | msgid>
 loreroll open --json --file <thread.mbox>
 loreroll open --json < thread.mbox
+loreroll status [--json] [--refresh] [--cache-dir <dir>]
 loreroll --help | --version
 ```
 
 `<url>` is a thread address on a public-inbox instance, for example `https://lore.kernel.org/all/<msgid>/T/#u`. A `<msgid>` on its own is looked up on lore.kernel.org/all; `--` before it takes it as it is, so that one starting with `-` can be given. `--file` reads the thread from an mbox or mbox.gz file and `-` from stdin; neither touches the archive. `-` needs the thread piped in: with the terminal as its input the command is refused and the exit code is 2, whatever the output.
+
+With no command, loreroll is the workbench: it shows the series that `b4 prep` manages in the repository around the current directory, and opens on the one committed to last, or on `<branch>` when it is named. `status` tells of the same series and takes no thread. With `--refresh`, the workbench and `status` ask the archive about every thread the cache holds. `--json` is refused for the workbench, which draws on a terminal; `status --json` prints the series as JSON.
 
 A thread is shown in one of three ways:
 
@@ -91,13 +98,44 @@ A thread is shown in one of three ways:
 - without `--json`, when the output is a terminal, as the interface below;
 - without `--json`, when the output is not a terminal, as plain text: every patch of the newest series with the cards open, 100 columns wide.
 
+Without a terminal to draw on, the workbench tells of the series as `status` does.
+
+### `status`
+
+`status` prints one block per series, in the order the workbench shows them, the series committed to last first. The first line names the repository and the branch checked out there. A block names the branch, the version the series works towards and how many patches it holds, then lists the patches by the first seven characters of their commit and by subject. It says what `b4` asks of the series, or why `b4` said nothing, and last what the review of the version sent last comes to, or why there is none to read:
+
+```text
+/home/ada/linux on master
+b4/frob v2 1 patch
+  44fb582 frob: reset the device once it is enabled
+  b4: recipients to collect; patch checks to run
+  review of v1: 3 comments, 1 ticked, 1 outdated, Signed-off-by: 1
+b4/poll v1 0 patches
+  b4 said nothing: `b4 prep` reads a branch only from a work tree without uncommitted changes
+  not sent yet
+```
+
+Both are said in brackets after the patch count: `in a work tree of its own` for a series checked out in another work tree, `with changes not committed` for one whose work tree has changes to tracked files that were not committed. What `b4` asks is a list joined with `; `: `cover letter to edit`, `recipients to collect`, `recipients to collect with --auto-to-cc`, `prerequisite series to be merged first`, `patch checks to run`, `dependencies to check`, `patch checks failing`. A series that sent nothing says `not sent yet`. One whose review could not be read says `the review of v1 could not be read:` and the reason. After the series come the branches `b4` manages whose cover letter cannot be read, each with the reason.
+
 ## The interface
 
 The interface is one column. It opens on the newest series version, at its first patch. From the top: the comments that belong to no line, the patch title, its commit message and the notes below `---`, then every file, hunk and diff line. A comment about a line is a card right under that line. A comment about a whole file stands at the end of that file. A thread without a patch series shows its comments alone.
 
 The bar above the column names the series version, the subject and the patch, and counts the values collected for each trailer tag (`Reviewed-by`, `Signed-off-by`, and so on). The bar below counts the comments by confidence and says what the program is doing. The terminal is left as it was, however the session ends.
 
+### The workbench
+
+With no command the interface is the workbench. It shows the series that `b4 prep` manages in the repository around the current directory, one at a time, and opens on the one committed to last, or on the branch named on the command line. A branch so named that is none of them is said so, and the first series is shown instead. A repository with no such series says so.
+
+Each series is shown as its branch holds it now: every patch as a column like `open` shows, with the review of the version it sent last placed on the patches. That review is the thread of the cover letter as it was sent, which the cover letter on the branch remembers the Message-ID of; it is read from lore.kernel.org/all, or from the instance `LORE_BASE_URL` names. `[` and `]` step through the versions the series sent, as the `sent/*` tags and the cover letter tell of them, and stop at the ends. A series that sent nothing says so in place of the column. A review that could not be read says why.
+
+The bar above starts with the branch, the version the series works towards (one more than the last one sent) and the title. It goes on with `patch N of M` when the series has more than one patch, `review of vN`, and the trailer counts as for a thread. The bar below counts the comments, those ticked and those outdated, then says what `b4` asks of the series (`b4 asks: recipients to collect; patch checks to run`) or what the program is doing.
+
+`x` ticks or unticks the comment under the mark. The ticks are a personal checklist of what was seen to. They are kept in the state file under the series, by its change-id or by its branch when it carries none, and under the version: a tick on v2 says nothing of v3. For that every card in the workbench starts with a `[ ]` box, `[x]` once the comment is ticked. A thread opened with `open` has no box.
+
 ### Keys
+
+A thread opened with `open` answers to:
 
 | Key | Does |
 |---|---|
@@ -114,11 +152,22 @@ The bar above the column names the series version, the subject and the patch, an
 | `?` | the key list |
 | `q` `Esc` `Ctrl+C` | quit |
 
-Inside the interface, `?` shows the same list without the alternative keys.
+The workbench answers to the same keys, but `[` `]` and `r` do what follows, and `x`, `h` and `l` are added:
+
+| Key | Does |
+|---|---|
+| `x` | tick the comment under the mark as seen to, or untick it |
+| `[` `]` | previous, next version sent |
+| `h` `H`, `l` `L` | previous, next series |
+| `r` | ask `b4` and the archive about every series again |
+
+Inside the interface, `?` shows the keys of the page without the alternative keys.
 
 ### Cards
 
 An open card starts with the author, the date as `YYYY-MM-DD` (UTC), and the confidence with its reason in brackets, then shows the comment's new text. A comment at the top of a patch says `top of patch N`. A reply to another comment is marked `↳`; one that quotes the comment it answers sits where that comment sits. A folded card keeps one line: the author and the first line of the comment.
+
+In the workbench a card starts with a `[ ]` box before the author, `[x]` once the comment is ticked as seen to, and a folded card keeps its box.
 
 The confidence says where a comment sits:
 
@@ -144,9 +193,20 @@ The reason says why:
 
 A reply that quotes the comment it answers takes the confidence and the place of that comment, whatever they are. A reply that quotes nothing is placed like any comment that quotes no line.
 
+### Outdated comments
+
+In the workbench a comment that cannot stand where it was sent is counted as outdated, and the end of its card's head says why. It stands as high as it can:
+
+| The head says | Because | The comment stands |
+|---|---|---|
+| `the line it was on is gone` | the line it was on is no longer a line of the patch | at the end of its file; at the top of its patch when it was on a line of the commit message or of the notes |
+| `several lines read like the one it was on` | several lines read the same, and nothing tells them apart | at the end of its file |
+| `its file is no longer changed` | the patch no longer changes the file | at the top of its patch |
+| `its patch is gone from the series` | no patch of the series now is the one it was on | with the series as a whole |
+
 ## JSON output
 
-`--json` prints one document. Abbreviated here to one series, patch, file, hunk, diff line and comment, with placeholders in angle brackets:
+`open --json` prints one document. Abbreviated here to one series, patch, file, hunk, diff line and comment, with placeholders in angle brackets:
 
 ```json
 {
@@ -236,13 +296,107 @@ When the thread cannot be brought in or shown, the document is one line instead 
 
 `kind` is `backoff`, `empty_thread`, `too_large` (the thread is over 64 MiB once decompressed), `io`, `invalid_locator`, `fetch`, `state` (the state file could not be opened), `branch` (a branch cannot be read as a series) or `command` (`git` or `b4` could not answer). `status` and `retry_after` are set for `backoff` only.
 
+### `status`
+
+`status --json` prints the series of the repository as one document. Abbreviated here to two series, the second with no patch and nothing sent, and to one branch that cannot be read:
+
+```json
+{
+  "schema_version": 1,
+  "engine_revision": 2,
+  "root": "/home/ada/linux",
+  "current": "master",
+  "series": [
+    {
+      "branch": "b4/frob",
+      "change_id": "20261207-frob-dfecd3601f64",
+      "title": "frob: reset the device once it is enabled",
+      "revision": 2,
+      "patches": [
+        {
+          "commit": "44fb58269b3d1f0c8e2a7d5b6c4f0e9a1d3c5b7f",
+          "subject": "frob: reset the device once it is enabled",
+          "author": "Ada Stone <ada@example.org>",
+          "date": 1772442720,
+          "files": ["drivers/frob.c"]
+        }
+      ],
+      "elsewhere": false,
+      "dirty": false,
+      "b4": {
+        "branch": "b4/frob",
+        "cover_subject": "frob: reset the device once it is enabled",
+        "base_branch": null,
+        "base_commit": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4",
+        "start_commit": "030276629742a21cd9c0b2b356d4c66cee6ee5c3",
+        "end_commit": "44fb58269b3d1f0c8e2a7d5b6c4f0e9a1d3c5b7f",
+        "series_range": "030276629742a21cd9c0b2b356d4c66cee6ee5c3..44fb58269b3d1f0c8e2a7d5b6c4f0e9a1d3c5b7f",
+        "prefixes": null,
+        "change_id": "20261207-frob-dfecd3601f64",
+        "revision": 2,
+        "cover_strategy": "commit",
+        "needs_editing": false,
+        "needs_recipients": true,
+        "has_prerequisites": false,
+        "needs_auto_to_cc": false,
+        "needs_checking": true,
+        "needs_checking_deps": false,
+        "preflight_checks_failing": false,
+        "commits": [["44fb582", "frob: reset the device once it is enabled"]]
+      },
+      "refused": null,
+      "sent": 1,
+      "review": {
+        "version": 1,
+        "msgid": "<msgid of the cover letter of v1>",
+        "comments": 3,
+        "ticked": 1,
+        "outdated": 1,
+        "trailers": { "Signed-off-by": 1 }
+      },
+      "unreviewed": null,
+      "notice": null
+    },
+    {
+      "branch": "b4/poll",
+      "change_id": null,
+      "title": "frob: poll the device instead",
+      "revision": 1,
+      "patches": [],
+      "elsewhere": true,
+      "dirty": true,
+      "b4": null,
+      "refused": "`b4 prep` reads a branch only from a work tree without uncommitted changes",
+      "sent": null,
+      "review": null,
+      "unreviewed": null,
+      "notice": null
+    }
+  ],
+  "unreadable": [
+    { "branch": "b4/old", "reason": "<why its cover letter cannot be read>" }
+  ]
+}
+```
+
+- `root` is the top level of the work tree loreroll was started in, and `current` the branch checked out there, `null` when none is.
+- `series` holds the series in the order the workbench shows them, the one committed to last first. `revision` is the version the series works towards, one more than the last one sent. `patches` holds the patches as the branch holds them, oldest first; `date` is the author date as unix seconds.
+- `elsewhere` says that the branch is checked out in a work tree other than the one loreroll was started in, and `dirty` that that work tree has changes to tracked files that were not committed.
+- `b4` is what `b4 prep --show-info` said of the branch, one field per line it answered. It is `null` when `b4` said nothing, and `refused` then says why.
+- `sent` is the version sent last, `null` when none was. `review` is what the review of that version comes to: `comments` is how many were made on it, `ticked` and `outdated` how many of them are ticked and cannot stand where they were sent, and `trailers` per tag how many different values were collected. `review` is `null` when nothing was sent or the review could not be read; `unreviewed` says why in the latter case.
+- `notice` says why the thread the review was read from is not the archive's latest word, as `loaded.error` does for a thread.
+- `unreadable` holds the branches `b4` manages whose cover letter cannot be read, each with the reason.
+
+When the repository cannot be read, nothing is printed as JSON: the exit code is 1 and one sentence is on stderr, as without `--json`.
+
 ## Exit codes
 
 | Code | When |
 |---|---|
-| `0` | The thread was shown, or the help or the version was printed. |
+| `0` | The thread or the workbench was shown, the status was printed, or the help or the version was printed. |
 | `1` | The thread could not be brought in or shown. With `--json` the reason is the document above; otherwise it is one sentence on stderr. |
-| `2` | The command line made no sense, or the thread was to be read from the terminal itself. The reason is on stderr, with the help in the first case and with `--json` too. |
+| `1` | The series of a repository could not be read, by the workbench or by `status`: the directory is in no repository, or `git` could not answer. One sentence is on stderr, with `--json` too. |
+| `2` | The command line made no sense (`--json` for the workbench, a thread for `status`), or the thread was to be read from the terminal itself. The reason is on stderr, with the help in the first case and with `--json` too. |
 | `128 + N` | Signal `N` ended the interface: `130` for `SIGINT`, `143` for `SIGTERM`. |
 
 ## The archive
@@ -258,7 +412,7 @@ loreroll asks a public-inbox instance for one file per thread, `<base>/<inbox>/<
 
 A proxy named by `ALL_PROXY` or `HTTPS_PROXY` is used, except for an instance on this machine. `HTTP_PROXY` on its own is not: it names a proxy for plain HTTP, and the archive is reached over HTTPS.
 
-Copies of threads are kept in the user's cache directory under `loreroll/` (`$XDG_CACHE_HOME/loreroll`, so `~/.cache/loreroll` by default, on Linux), or in the directory `--cache-dir` names. Everything in it is rebuilt from the archive, so deleting it is always safe. Which Message-ID leads to which copy, and what the archive last said of a copy, is kept in the state file `loreroll.db` in the user's state directory under `loreroll/` (`$XDG_STATE_HOME/loreroll`, so `~/.local/state/loreroll` by default, on Linux). A thread read from a file or from stdin is not cached. Nothing is cached on a platform that has no cache directory or no state directory, or when the state file cannot be opened.
+Copies of threads are kept in the user's cache directory under `loreroll/` (`$XDG_CACHE_HOME/loreroll`, so `~/.cache/loreroll` by default, on Linux), or in the directory `--cache-dir` names. Everything in it is rebuilt from the archive, so deleting it is always safe. Which Message-ID leads to which copy, and what the archive last said of a copy, is kept in the state file `loreroll.db` in the user's state directory under `loreroll/` (`$XDG_STATE_HOME/loreroll`, so `~/.local/state/loreroll` by default, on Linux). So are the ticks of the workbench. Those are personal and can be rebuilt from nowhere: deleting the state file loses them. A thread read from a file or from stdin is not cached. Nothing is cached on a platform that has no cache directory or no state directory, or when the state file cannot be opened; then a comment cannot be ticked either.
 
 ## Development
 

@@ -1,20 +1,26 @@
 //! The terminal interface. A session leaves the terminal as it found it, however it ends: on
 //! a key, on a signal, or on a panic.
 
+mod bench;
 pub mod render;
 mod view;
 
 use std::cell::Cell;
 use std::io;
 use std::panic;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
 use loreroll_core::Error;
+use loreroll_core::git::Git;
+use loreroll_core::local::{self, Series};
 use loreroll_core::lore::{Cache, LoadInfo, LoreClient, Revalidate, Stage, load};
 use loreroll_core::model::{AnchorTarget, AnchoredThread, ThreadOrigin};
+use loreroll_core::review::{self, Sources};
+use loreroll_core::store::Store;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::execute;
@@ -29,8 +35,9 @@ use ratatui::{Frame, Terminal};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-use crate::Failure;
-use render::row_lines;
+use crate::{Failure, report};
+use bench::{Bench, Page, Read};
+use render::{Sheet, row_lines};
 use view::View;
 
 /// How long a look for a key waits while a worker has news to bring.
@@ -52,14 +59,23 @@ const KEYS: &[(&str, &str)] = &[
     ("c C", "fold the comment under the mark, or all of them"),
     ("t", "comments that belong to no line: show, hide"),
     ("Tab", "next patch"),
-    ("[ ]", "previous, next series version"),
     ("w", "wrap long lines, or cut them"),
-    (
-        "r",
-        "ask the archive about the thread again, when it came from there",
-    ),
     ("?", "these keys"),
     ("q", "quit"),
+];
+
+/// What a thread opened on its own answers to beyond those, when the archive holds it.
+const OPEN_KEYS: &[(&str, &str)] = &[(
+    "r",
+    "ask the archive about the thread again, when it came from there",
+)];
+
+/// What the workbench answers to beyond those.
+const BENCH_KEYS: &[(&str, &str)] = &[
+    ("x", "tick the comment under the mark, or untick it"),
+    ("[ ]", "previous, next version sent"),
+    ("h l", "previous, next series"),
+    ("r", "ask b4 and the archive about every series again"),
 ];
 
 /// How a session ended.
@@ -82,6 +98,48 @@ pub fn run(
     cache: Arc<Option<Cache>>,
     revalidate: Revalidate,
 ) -> Result<Outcome, Failure> {
+    showing(client, cache, |client, cache| {
+        session(Mode::Open { source }, revalidate, client, cache)
+    })
+}
+
+/// Shows the workbench until the reader closes the interface: the series of the repository
+/// around `dir`, the one on `branch` when it is named. The terminal is given back as [`run`]
+/// does.
+pub fn workbench(
+    client: Arc<LoreClient>,
+    dir: PathBuf,
+    branch: Option<String>,
+    cache: Arc<Option<Cache>>,
+    store: Option<Store>,
+    refresh: bool,
+) -> Result<Outcome, Failure> {
+    showing(client, cache, |client, cache| {
+        let bench = Bench::new(dir, branch, store);
+        session(
+            Mode::Bench(Box::new(bench)),
+            asks_again(refresh),
+            client,
+            cache,
+        )
+    })
+}
+
+/// When a thread the cache holds is asked about again.
+fn asks_again(refresh: bool) -> Revalidate {
+    if refresh {
+        Revalidate::Always
+    } else {
+        Revalidate::WhenStale
+    }
+}
+
+/// Takes the terminal for as long as `show` runs, and sees it given back however that ends.
+fn showing(
+    client: Arc<LoreClient>,
+    cache: Arc<Option<Cache>>,
+    show: impl FnOnce(Arc<LoreClient>, Arc<Option<Cache>>) -> Result<Outcome, Failure>,
+) -> Result<Outcome, Failure> {
     let previous = Arc::new(panic::take_hook());
     let report = Arc::clone(&previous);
     panic::set_hook(Box::new(move |info| {
@@ -93,17 +151,25 @@ pub fn run(
         report(info);
     }));
     ON_STAGE.with(|on_stage| on_stage.set(true));
-    let outcome = session(&client, source, cache, revalidate);
+    let outcome = show(client, cache);
     ON_STAGE.with(|on_stage| on_stage.set(false));
     panic::set_hook(Box::new(move |info| previous(info)));
     outcome
 }
 
+/// What the page is about.
+enum Mode {
+    /// A thread, brought in from `source`.
+    Open { source: ThreadOrigin },
+    /// The series of a repository, as the workbench holds them.
+    Bench(Box<Bench>),
+}
+
 fn session(
-    client: &Arc<LoreClient>,
-    source: ThreadOrigin,
+    mode: Mode,
+    asks: Revalidate,
+    client: Arc<LoreClient>,
     cache: Arc<Option<Cache>>,
-    revalidate: Revalidate,
 ) -> Result<Outcome, Failure> {
     // The signals are caught before the terminal is taken: one that lands in between would
     // end the program with the terminal still taken.
@@ -121,16 +187,14 @@ fn session(
             }
         }
     });
-    start(&tx, client, &source, &cache, revalidate);
-    let mut app = App {
-        phase: Phase::Loading {
-            note: String::from("loading the thread…"),
-        },
-        busy: None,
-        notice: None,
-        from_archive: matches!(source, ThreadOrigin::Lore(_)),
-        help: false,
-    };
+    // One worker, one job at a time: neither b4 nor the archive is asked of at once.
+    let (jobs, work) = mpsc::channel::<Job>();
+    thread::spawn(move || {
+        for job in work {
+            job.run(&tx, &client, cache.as_ref().as_ref());
+        }
+    });
+    let mut app = App::start(mode, asks, jobs);
     loop {
         let waiting = app.is_waiting();
         terminal.draw(|frame| draw(frame, &mut app))?;
@@ -140,15 +204,9 @@ fn session(
             // the worker's news is still looked for after it.
             if let Event::Key(key) = event
                 && key.kind != KeyEventKind::Release
+                && on_key(&mut app, key) == Action::Quit
             {
-                match on_key(&mut app, key) {
-                    Action::None => {}
-                    Action::Refresh => {
-                        app.busy = Some(String::from("checking the archive…"));
-                        start(&tx, client, &source, &cache, Revalidate::Always);
-                    }
-                    Action::Quit => return Ok(Outcome::Quit),
-                }
+                return Ok(Outcome::Quit);
             }
         }
         if let Some(outcome) = inbox(&rx, &mut app)? {
@@ -172,47 +230,107 @@ fn restore() {
     let _ = execute!(io::stdout(), LeaveAlternateScreen);
 }
 
-/// What the threads around the interface report.
+/// What the worker reports.
 enum Message {
     Stage(Stage),
     Loaded(Box<Result<(AnchoredThread, LoadInfo), Error>>),
+    Surveyed(Box<Result<(local::Workspace, Vec<Read>), Error>>),
+    Read(Box<Read>),
     Signal(i32),
 }
 
-/// Brings the thread in on another thread. Every stage, then the outcome, arrive on `tx`.
-fn start(
-    tx: &Sender<Message>,
-    client: &Arc<LoreClient>,
-    source: &ThreadOrigin,
-    cache: &Arc<Option<Cache>>,
-    revalidate: Revalidate,
-) {
-    let tx = tx.clone();
-    let client = Arc::clone(client);
-    let source = source.clone();
-    let cache = Arc::clone(cache);
-    thread::spawn(move || {
-        // A panic in here must end the interface, not leave it waiting for news that never
-        // comes.
-        let loaded = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            load(
-                &client,
-                &source,
-                cache.as_ref().as_ref(),
+/// What the worker is asked to do. It does one at a time, in the order given.
+#[derive(Debug, PartialEq, Eq)]
+enum Job {
+    /// Bring the thread in.
+    Open {
+        source: ThreadOrigin,
+        revalidate: Revalidate,
+    },
+    /// Read the series of the repository around `dir`, with what b4 says of each and the
+    /// review of what each sent last.
+    Survey {
+        dir: PathBuf,
+        revalidate: Revalidate,
+    },
+    /// Read the review of `version` of the series in the repository around `dir`.
+    Review {
+        dir: PathBuf,
+        series: Box<Series>,
+        version: u32,
+        revalidate: Revalidate,
+    },
+}
+
+impl Job {
+    /// What it is, as the status line says of it while it is out.
+    fn what(&self) -> &'static str {
+        match self {
+            Self::Open {
+                revalidate: Revalidate::Always,
+                ..
+            } => "checking the archive",
+            Self::Open { .. } => "loading the thread",
+            Self::Survey { .. } => "asking b4 and the archive about the series",
+            Self::Review { .. } => "reading the review of a version",
+        }
+    }
+
+    /// Does it on the worker's thread. Whatever comes of it, a panic included, is one message:
+    /// the interface must not be left waiting for news that never comes.
+    fn run(self, tx: &Sender<Message>, client: &LoreClient, cache: Option<&Cache>) {
+        let said = tx.clone();
+        let mut report = move |stage| {
+            let _ = said.send(Message::Stage(stage));
+        };
+        let message = match self {
+            Job::Open { source, revalidate } => {
+                Message::Loaded(Box::new(caught("the thread", || {
+                    load(client, &source, cache, revalidate, &mut report)
+                })))
+            }
+            Job::Survey { dir, revalidate } => {
+                Message::Surveyed(Box::new(caught("the series", || {
+                    survey(&dir, client, cache, revalidate, &mut report)
+                })))
+            }
+            Job::Review {
+                dir,
+                series,
+                version,
                 revalidate,
-                &mut |stage| {
-                    let _ = tx.send(Message::Stage(stage));
-                },
-            )
-        }));
-        let result = loaded.unwrap_or_else(|panic| {
-            Err(Error::Io {
-                context: String::from("loading the thread"),
-                source: io::Error::other(panicked(panic.as_ref())),
-            })
-        });
-        let _ = tx.send(Message::Loaded(Box::new(result)));
-    });
+            } => Message::Read(Box::new(Read {
+                branch: series.branch.clone(),
+                version,
+                result: caught("the review", || {
+                    Git::at(&dir).and_then(|git| {
+                        read(
+                            &git,
+                            &series,
+                            version,
+                            client,
+                            cache,
+                            revalidate,
+                            &mut report,
+                        )
+                    })
+                })
+                .map_err(|error| error.to_string()),
+            })),
+        };
+        let _ = tx.send(message);
+    }
+}
+
+/// Runs `work`, and takes a panic in it as a failure that says so.
+fn caught<T>(context: &str, work: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    match panic::catch_unwind(panic::AssertUnwindSafe(work)) {
+        Ok(done) => done,
+        Err(panic) => Err(Error::Io {
+            context: String::from(context),
+            source: io::Error::other(panicked(panic.as_ref())),
+        }),
+    }
 }
 
 /// The text of a panic's payload.
@@ -226,102 +344,456 @@ fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+/// The series of the repository around `dir`, with what b4 says of each and what the review
+/// of the version it sent last came to.
+fn survey(
+    dir: &Path,
+    client: &LoreClient,
+    cache: Option<&Cache>,
+    revalidate: Revalidate,
+    report: &mut dyn FnMut(Stage),
+) -> Result<(local::Workspace, Vec<Read>), Error> {
+    let git = Git::at(dir)?;
+    let mut workspace = local::find(&git)?;
+    for series in &mut workspace.series {
+        // What only b4 knows is asked of b4. A refusal stays with the series: the rest is
+        // read all the same.
+        let _ = local::ask(&git, series);
+    }
+    let reads = workspace
+        .series
+        .iter()
+        .filter_map(|series| {
+            let version = series.last_sent()?;
+            Some(Read {
+                branch: series.branch.clone(),
+                version,
+                result: read(&git, series, version, client, cache, revalidate, report)
+                    .map_err(|error| error.to_string()),
+            })
+        })
+        .collect();
+    Ok((workspace, reads))
+}
+
+/// The review of `version` of the series, read from the archive and placed on the branch.
+#[allow(clippy::too_many_arguments)]
+fn read(
+    git: &Git,
+    series: &Series,
+    version: u32,
+    client: &LoreClient,
+    cache: Option<&Cache>,
+    revalidate: Revalidate,
+    report: &mut dyn FnMut(Stage),
+) -> Result<review::Review, Error> {
+    let store = Store::user().ok();
+    let where_at = series.thread_of(version)?;
+    review::review(
+        series,
+        version,
+        &where_at,
+        &Sources {
+            git,
+            client,
+            cache,
+            store: store.as_ref(),
+            revalidate,
+        },
+        report,
+    )
+}
+
+/// How far the worker is through a job, as the page says of it. Empty when it is nothing
+/// to say.
+fn said(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Fetching { revalidating } => {
+            if revalidating {
+                "checking the archive"
+            } else {
+                "fetching from the archive"
+            }
+        }
+        Stage::UpToDate => "",
+        Stage::Decoding => "decoding",
+        Stage::Placing => "placing the replies",
+    }
+}
+
 /// Hands the worker's news to the page. `Some` ends the session.
 fn inbox(rx: &Receiver<Message>, app: &mut App) -> Result<Option<Outcome>, Failure> {
     loop {
         match rx.try_recv() {
-            Ok(Message::Stage(stage)) => {
-                let note = said(stage);
-                if let Phase::Loading { note: at } = &mut app.phase {
-                    *at = note.clone();
-                }
-                if app.busy.is_some() {
-                    app.busy = Some(note);
-                }
+            Ok(Message::Stage(stage)) => app.heard(stage),
+            Ok(Message::Loaded(loaded)) => {
+                app.done();
+                app.loaded(*loaded)?;
             }
-            Ok(Message::Loaded(result)) => {
-                app.busy = None;
-                match *result {
-                    Ok((thread, info)) => app.show(thread, info),
-                    Err(error) => {
-                        if let Phase::Loading { .. } = app.phase {
-                            return Err(error.into());
-                        }
-                        app.notice = Some(error.to_string());
-                    }
-                }
+            Ok(Message::Surveyed(surveyed)) => {
+                app.done();
+                app.surveyed(*surveyed)?;
+            }
+            Ok(Message::Read(read)) => {
+                app.done();
+                app.read(*read);
             }
             Ok(Message::Signal(signal)) => return Ok(Some(Outcome::Signal(signal))),
             Err(TryRecvError::Empty) => return Ok(None),
             Err(TryRecvError::Disconnected) => {
-                return Err(io::Error::other("the thread was never brought in").into());
+                return Err(
+                    io::Error::other("what was asked of the worker never came back").into(),
+                );
             }
         }
     }
-}
-
-/// How a stage reads on the status line.
-fn said(stage: Stage) -> String {
-    match stage {
-        Stage::Fetching { revalidating } => {
-            if revalidating {
-                "checking the archive…"
-            } else {
-                "fetching from the archive…"
-            }
-        }
-        Stage::UpToDate => "",
-        Stage::Decoding => "decoding…",
-        Stage::Placing => "placing the replies…",
-    }
-    .to_string()
 }
 
 /// What stands between the two bars.
 enum Phase {
-    Loading { note: String },
-    Showing { thread: AnchoredThread, view: View },
+    /// A note, while the worker reads what the page is to show.
+    Loading {
+        note: String,
+    },
+    /// A note: there is nothing to place, or it could not be read.
+    Idle {
+        note: String,
+    },
+    Showing {
+        thread: AnchoredThread,
+        view: View,
+    },
 }
 
 struct App {
+    /// What the page is about.
+    mode: Mode,
     phase: Phase,
-    /// How far the archive is through being asked about a thread already shown.
-    busy: Option<String>,
+    /// What the page says of the thread beyond what the thread holds.
+    sheet: Sheet,
+    /// The worker's queue.
+    worker: Sender<Job>,
+    /// The jobs still out, the last given last.
+    out: Vec<&'static str>,
+    /// The review the page is about, when it is about one: a series' branch and a version.
+    about: Option<(String, u32)>,
+    /// Whether a thread the cache holds is asked about again.
+    asks: Revalidate,
     /// Why the thread shown is not the archive's latest word, when it is not.
     notice: Option<String>,
-    /// Whether the archive can be asked about the thread again.
-    from_archive: bool,
+    /// What the last key did, until the next one.
+    remark: Option<String>,
+    /// Whether nothing was shown yet: a failure before then is the end.
+    first: bool,
     help: bool,
 }
 
 impl App {
-    /// Whether a worker is still to report, and so a key is looked for often.
-    fn is_waiting(&self) -> bool {
-        self.busy.is_some() || matches!(self.phase, Phase::Loading { .. })
+    /// The page before anything was read, with the first job on its way to the worker.
+    fn start(mode: Mode, asks: Revalidate, worker: Sender<Job>) -> Self {
+        let (phase, first) = match &mode {
+            Mode::Open { source } => (
+                Phase::Loading {
+                    note: String::from("loading the thread…"),
+                },
+                Job::Open {
+                    source: source.clone(),
+                    revalidate: asks,
+                },
+            ),
+            Mode::Bench(bench) => (
+                Phase::Loading {
+                    note: String::from("finding the series…"),
+                },
+                Job::Survey {
+                    dir: bench.root().to_path_buf(),
+                    revalidate: asks,
+                },
+            ),
+        };
+        let mut app = Self {
+            mode,
+            phase,
+            sheet: Sheet::default(),
+            worker,
+            out: Vec::new(),
+            about: None,
+            asks: Revalidate::WhenStale,
+            notice: None,
+            remark: None,
+            first: true,
+            help: false,
+        };
+        app.give(first);
+        app
     }
 
-    fn show(&mut self, thread: AnchoredThread, info: LoadInfo) {
-        self.notice = info.error;
-        match &mut self.phase {
-            Phase::Loading { .. } => {
+    /// Whether the page is about the series of a repository.
+    fn is_bench(&self) -> bool {
+        matches!(self.mode, Mode::Bench(_))
+    }
+
+    /// Whether the thread came from the archive, which can be asked about it again.
+    fn is_archived(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::Open {
+                source: ThreadOrigin::Lore(_)
+            }
+        )
+    }
+
+    /// The keys the page answers to, as the help lists them.
+    fn keys(&self) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+        let more = match self.mode {
+            Mode::Bench(_) => BENCH_KEYS,
+            Mode::Open { .. } if self.is_archived() => OPEN_KEYS,
+            Mode::Open { .. } => &[],
+        };
+        KEYS.iter().chain(more)
+    }
+
+    /// Whether a worker is still to report, and so a key is looked for often.
+    fn is_waiting(&self) -> bool {
+        !self.out.is_empty() || matches!(self.phase, Phase::Loading { .. })
+    }
+
+    /// What the worker is doing, when it is doing something.
+    fn busy(&self) -> Option<String> {
+        self.out.last().map(|what| format!("{what}…"))
+    }
+
+    /// Gives the job to the worker, and the status line something to say of it.
+    fn give(&mut self, job: Job) {
+        self.out.push(job.what());
+        let _ = self.worker.send(job);
+    }
+
+    /// Takes the job the worker reported on as done.
+    fn done(&mut self) {
+        self.out.pop();
+        if self.out.is_empty() {
+            // Until the reader asks again, a thread the cache holds is asked about only
+            // once its copy is stale.
+            self.asks = Revalidate::WhenStale;
+        }
+    }
+
+    /// Takes note of how far the worker is through a job, while it is something to say.
+    fn heard(&mut self, stage: Stage) {
+        let said = said(stage);
+        if said.is_empty() {
+            return;
+        }
+        if let Phase::Loading { note } = &mut self.phase {
+            *note = format!("{said}…");
+        }
+        if let Some(out) = self.out.last_mut() {
+            *out = said;
+        }
+    }
+
+    /// A thread brought in: the page shows it, or keeps the one it has.
+    fn loaded(&mut self, loaded: Result<(AnchoredThread, LoadInfo), Error>) -> Result<(), Failure> {
+        let (thread, info) = match loaded {
+            Ok(loaded) => loaded,
+            // That nothing can be shown is the end; that a refresh failed is a remark.
+            Err(error) if self.first => return Err(error.into()),
+            Err(error) => {
+                self.notice = Some(error.to_string());
+                return Ok(());
+            }
+        };
+        self.first = false;
+        self.notice = info.error.map(|why| format!("cached copy: {why}"));
+        if let Phase::Showing {
+            thread: before,
+            view,
+        } = &mut self.phase
+        {
+            view.rebind(before, &thread);
+            *before = thread;
+        } else {
+            let view = View::new(&thread);
+            self.phase = Phase::Showing { thread, view };
+        }
+        Ok(())
+    }
+
+    /// The series as the repository holds them now. The page goes on the one shown, which
+    /// stays so by name.
+    fn surveyed(
+        &mut self,
+        surveyed: Result<(local::Workspace, Vec<Read>), Error>,
+    ) -> Result<(), Failure> {
+        let surveyed = match surveyed {
+            Ok(surveyed) => surveyed,
+            Err(error) if self.first => return Err(error.into()),
+            Err(error) => {
+                self.notice = Some(error.to_string());
+                return Ok(());
+            }
+        };
+        self.first = false;
+        let Mode::Bench(bench) = &mut self.mode else {
+            return Ok(());
+        };
+        let (workspace, reads) = surveyed;
+        for read in reads {
+            bench.read(read);
+        }
+        self.remark = bench
+            .adopt(workspace)
+            .err()
+            .map(|asked| format!("no series b4 prep manages is on a branch named `{asked}`"));
+        self.enter();
+        Ok(())
+    }
+
+    /// Keeps what the review of a version came to, and shows it when the page is about it.
+    fn read(&mut self, read: Read) {
+        let about = self.about.as_ref() == Some(&(read.branch.clone(), read.version));
+        let Mode::Bench(bench) = &mut self.mode else {
+            return;
+        };
+        bench.read(read);
+        if about {
+            self.enter();
+        }
+    }
+
+    /// Puts the page on what the series shown has: a review read, a note of what its review
+    /// comes to, or a note while the worker reads it.
+    fn enter(&mut self) {
+        let Mode::Bench(bench) = &mut self.mode else {
+            return;
+        };
+        let Some(series) = bench.current() else {
+            self.about = None;
+            self.phase = Phase::Idle {
+                note: format!("No series b4 prep manages in {}", bench.root().display()),
+            };
+            return;
+        };
+        let branch = series.branch.clone();
+        let page = bench.page();
+        self.about = match &page {
+            Page::Review(review) => Some((branch.clone(), review.version)),
+            Page::Unread { version, .. } | Page::Coming { version } => {
+                Some((branch.clone(), *version))
+            }
+            Page::NotSent => None,
+        };
+        match page {
+            Page::Review(review) => {
+                let thread = review.on_branch();
+                self.sheet = bench.sheet(review);
+                self.notice = review
+                    .notice
+                    .clone()
+                    .map(|why| format!("cached copy: {why}"));
                 let view = View::new(&thread);
                 self.phase = Phase::Showing { thread, view };
             }
-            Phase::Showing {
-                thread: before,
-                view,
-            } => {
-                view.rebind(before, &thread);
-                *before = thread;
+            Page::NotSent => {
+                self.phase = Phase::Idle {
+                    note: format!("{branch} has not been sent yet: there is no review to place."),
+                };
+            }
+            Page::Unread { version, why } => {
+                self.phase = Phase::Idle {
+                    note: format!("The review of v{version} of {branch} could not be read:\n{why}"),
+                };
+            }
+            Page::Coming { version } => {
+                self.phase = Phase::Loading {
+                    note: format!("reading the review of v{version} of {branch}…"),
+                };
+                if let Some((_, version)) = bench.wanted() {
+                    let job = Job::Review {
+                        dir: bench.root().to_path_buf(),
+                        series: Box::new(series.clone()),
+                        version,
+                        revalidate: self.asks,
+                    };
+                    self.give(job);
+                }
             }
         }
+    }
+
+    /// Ticks the comment under the mark as seen to, or unticks it, and says which.
+    fn tick(&mut self) {
+        let (Phase::Showing { thread, view, .. }, Some(version)) =
+            (&self.phase, self.sheet.review_of)
+        else {
+            return;
+        };
+        let Some(comment) = view.rows()[view.cursor()].comment() else {
+            return;
+        };
+        let Mode::Bench(bench) = &mut self.mode else {
+            return;
+        };
+        let msgid = &thread.comments[comment].msgid;
+        match bench.toggle(version, msgid) {
+            Ok(now) => {
+                self.sheet.ticked[comment] = now;
+                self.remark = Some(if now {
+                    String::from("ticked")
+                } else {
+                    String::from("unticked")
+                });
+            }
+            Err(why) => self.remark = Some(why),
+        }
+    }
+
+    /// Makes the page show the version before the one shown, or the one after, when the
+    /// series sent one.
+    fn step_version(&mut self, forward: bool) {
+        if let Mode::Bench(bench) = &mut self.mode
+            && bench.step_version(forward)
+        {
+            self.enter();
+        }
+    }
+
+    /// Makes the series before the one shown, or the one after, the one shown.
+    fn step_series(&mut self, forward: bool) {
+        if let Mode::Bench(bench) = &mut self.mode
+            && bench.step_series(forward)
+        {
+            self.enter();
+        }
+    }
+
+    /// Asks the worker for everything the page is about again.
+    fn refresh(&mut self) {
+        self.asks = Revalidate::Always;
+        let job = match &self.mode {
+            Mode::Open { source } => Job::Open {
+                source: source.clone(),
+                revalidate: Revalidate::Always,
+            },
+            Mode::Bench(bench) => Job::Survey {
+                dir: bench.root().to_path_buf(),
+                revalidate: Revalidate::Always,
+            },
+        };
+        self.give(job);
+    }
+
+    /// Whether the worker can be asked again: it is busy with nothing, and there is something
+    /// behind the page to ask.
+    fn can_refresh(&self) -> bool {
+        self.out.is_empty() && (self.is_bench() || self.is_archived())
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     None,
-    Refresh,
     Quit,
 }
 
@@ -341,6 +813,23 @@ fn on_key(app: &mut App, key: KeyEvent) -> Action {
         app.help = !app.help;
         return Action::None;
     }
+    app.remark = None;
+    if app.is_bench() {
+        match key.code {
+            KeyCode::Char('x') => app.tick(),
+            KeyCode::Char('h') => app.step_series(false),
+            KeyCode::Char('l') => app.step_series(true),
+            KeyCode::Char('[') => app.step_version(false),
+            KeyCode::Char(']') => app.step_version(true),
+            KeyCode::Char('H') => app.step_series(false),
+            KeyCode::Char('L') => app.step_series(true),
+            KeyCode::Char('r') if app.can_refresh() => app.refresh(),
+            _ => {}
+        }
+    } else if key.code == KeyCode::Char('r') && app.can_refresh() {
+        app.refresh();
+    }
+    let bench = app.is_bench();
     let Phase::Showing { thread, view } = &mut app.phase else {
         return Action::None;
     };
@@ -355,8 +844,8 @@ fn on_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Char('N') => view.previous_comment(),
         KeyCode::Tab => view.show_patch(thread, true),
         KeyCode::BackTab => view.show_patch(thread, false),
-        KeyCode::Char(']') => view.show_series(thread, true),
-        KeyCode::Char('[') => view.show_series(thread, false),
+        KeyCode::Char(']') if !bench => view.show_series(thread, true),
+        KeyCode::Char('[') if !bench => view.show_series(thread, false),
         KeyCode::Char('c') => view.toggle_card(thread),
         KeyCode::Char('C') => {
             let open = view
@@ -368,14 +857,18 @@ fn on_key(app: &mut App, key: KeyEvent) -> Action {
         }
         KeyCode::Char('t') => view.toggle_top_comments(thread),
         KeyCode::Char('w') => view.toggle_wrap(thread),
-        KeyCode::Char('r') if app.busy.is_none() && app.from_archive => return Action::Refresh,
         _ => {}
     }
     Action::None
 }
 
 /// The lines of the page the reader is looking at, cut to the body's height.
-fn column<'t>(thread: &'t AnchoredThread, view: &View, height: u16) -> Vec<Line<'t>> {
+fn column<'t>(
+    thread: &'t AnchoredThread,
+    sheet: &Sheet,
+    view: &View,
+    height: u16,
+) -> Vec<Line<'t>> {
     let top = view.top();
     let bottom = top + u32::from(height);
     let first = view
@@ -388,7 +881,7 @@ fn column<'t>(thread: &'t AnchoredThread, view: &View, height: u16) -> Vec<Line<
         if start >= bottom {
             break;
         }
-        let shown = row_lines(view, thread, *row, index == view.cursor());
+        let shown = row_lines(view, sheet, thread, *row, index == view.cursor());
         let skip = top.saturating_sub(start) as usize;
         let room = (bottom - start.max(top)) as usize;
         lines.extend(shown.into_iter().skip(skip).take(room));
@@ -398,11 +891,19 @@ fn column<'t>(thread: &'t AnchoredThread, view: &View, height: u16) -> Vec<Line<
 
 /// What the program is doing, at the right of the status line.
 fn state(app: &App) -> Vec<Span<'static>> {
-    if let Some(busy) = &app.busy {
-        return vec![busy.clone().into()];
+    if let Some(busy) = app.busy() {
+        return vec![busy.into()];
     }
-    if let Some(notice) = &app.notice {
-        return vec![format!("cached copy: {notice}").yellow()];
+    if let Some(remark) = &app.remark {
+        return vec![remark.clone().yellow()];
+    }
+    if let Mode::Bench(bench) = &app.mode
+        && let Some(said) = bench.current().and_then(|series| series.said.as_ref())
+    {
+        let wants = report::wants(said);
+        if !wants.is_empty() {
+            return vec![format!("b4 asks: {}", wants.join("; ")).yellow()];
+        }
     }
     if let Phase::Showing { thread, view } = &app.phase {
         // Comments that belong to no line are invisible once hidden: say that they exist.
@@ -428,20 +929,40 @@ fn draw(frame: &mut Frame, app: &mut App) {
         Constraint::Length(1),
     ])
     .areas(frame.area());
+    let shown = match &app.mode {
+        Mode::Bench(bench) => bench.current(),
+        Mode::Open { .. } => None,
+    };
     match &mut app.phase {
         Phase::Loading { note } => {
+            frame.render_widget(top_of(shown, bar.width), bar);
             frame.render_widget(Paragraph::new(note.as_str()).centered(), body);
             frame.render_widget(Paragraph::new(format!(" loreroll · {note}")), status);
         }
+        Phase::Idle { note } => {
+            frame.render_widget(top_of(shown, bar.width), bar);
+            frame.render_widget(Paragraph::new(note.as_str()).centered(), body);
+            frame.render_widget(
+                render::bar(status.width, vec![" loreroll · ".dim()], state),
+                status,
+            );
+        }
         Phase::Showing { thread, view } => {
             view.layout(thread, body.width, body.height);
-            frame.render_widget(render::overview(thread, view, bar.width), bar);
-            frame.render_widget(Paragraph::new(column(thread, view, body.height)), body);
-            frame.render_widget(render::status(thread, state, status.width), status);
+            frame.render_widget(render::overview(thread, &app.sheet, view, bar.width), bar);
+            frame.render_widget(
+                Paragraph::new(column(thread, &app.sheet, view, body.height)),
+                body,
+            );
+            frame.render_widget(
+                render::status(thread, &app.sheet, state, status.width),
+                status,
+            );
         }
     }
     if app.help {
-        let keys: Vec<Line> = keys(app.from_archive)
+        let keys: Vec<Line> = app
+            .keys()
             .map(|(keys, does)| Line::from(vec![format!("{keys:>12}  ").bold(), (*does).into()]))
             .collect();
         let area = centered(frame.area(), 72, keys.len() as u16 + 2);
@@ -453,11 +974,18 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
-/// The keys as they are listed in the help: asking the archive about the thread is one of
-/// them only when the thread came from the archive.
-fn keys(from_archive: bool) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-    KEYS.iter()
-        .filter(move |(key, _)| from_archive || *key != "r")
+/// The line above a page that shows no column: of the series shown its branch, the version it
+/// works towards and its title; of a thread on its own, nothing.
+fn top_of(series: Option<&Series>, width: u16) -> Line<'_> {
+    match series {
+        Some(series) => render::heading(
+            &series.branch,
+            series.cover.tracking.series.revision,
+            series.subject(),
+            width,
+        ),
+        None => Line::from(" "),
+    }
 }
 
 /// A box of the given size in the middle of `around`.
@@ -477,7 +1005,9 @@ fn centered(around: Rect, width: u16, height: u16) -> Rect {
 mod tests {
     use super::*;
     use crate::fixture;
+    use crate::tui::bench::{review, series};
     use crate::tui::view::Row;
+    use loreroll_core::model::{LoreLocator, MsgId};
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
@@ -487,16 +1017,76 @@ mod tests {
         key(code, KeyModifiers::NONE)
     }
 
-    /// The interface with the fixture's thread shown.
-    fn showing() -> App {
+    /// A thread the archive holds.
+    fn lore() -> ThreadOrigin {
+        ThreadOrigin::Lore(LoreLocator {
+            base_url: String::from("https://lore.kernel.org"),
+            inbox: String::from("all"),
+            msgid: MsgId::new("cover@example.org"),
+        })
+    }
+
+    /// The interface as a session starts it. What it gives the worker is kept for the test
+    /// to look at instead of being done.
+    fn started(mode: Mode) -> (App, Receiver<Job>) {
+        let (worker, given) = mpsc::channel();
+        (App::start(mode, Revalidate::WhenStale, worker), given)
+    }
+
+    /// The interface with the fixture's thread shown, as `open` leaves it once it came.
+    fn showing() -> (App, Receiver<Job>) {
+        let (mut app, given) = started(Mode::Open { source: lore() });
+        assert!(
+            matches!(given.try_recv(), Ok(Job::Open { .. })),
+            "the thread is asked for first"
+        );
+        app.first = false;
+        app.done();
         let thread = fixture::thread();
         let view = View::new(&thread);
-        App {
-            phase: Phase::Showing { thread, view },
-            busy: None,
-            notice: None,
-            from_archive: true,
-            help: false,
+        app.phase = Phase::Showing { thread, view };
+        (app, given)
+    }
+
+    /// The interface of the workbench once the repository's `series` were read, each with
+    /// the review of what it sent last.
+    fn workbench(series: Vec<Series>, store: Option<Store>) -> (App, Receiver<Job>) {
+        let (mut app, given) = started(Mode::Bench(Box::new(Bench::new(
+            PathBuf::from("/repo"),
+            None,
+            store,
+        ))));
+        assert!(
+            matches!(given.try_recv(), Ok(Job::Survey { .. })),
+            "the series are asked for first"
+        );
+        let reads = series
+            .iter()
+            .filter_map(|series| {
+                let version = series.last_sent()?;
+                Some(Read {
+                    branch: series.branch.clone(),
+                    version,
+                    result: Ok(review(&series.branch, version, None)),
+                })
+            })
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Message::Surveyed(Box::new(Ok((
+            workspace(series, "/repo"),
+            reads,
+        )))))
+        .expect("the series arrive");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        (app, given)
+    }
+
+    fn workspace(series: Vec<Series>, root: &str) -> local::Workspace {
+        local::Workspace {
+            root: PathBuf::from(root),
+            current: None,
+            series,
+            unreadable: Vec::new(),
         }
     }
 
@@ -507,9 +1097,17 @@ mod tests {
         view.rows()[view.cursor()]
     }
 
+    /// What the page says where a thread would be.
+    fn note(app: &App) -> &str {
+        match &app.phase {
+            Phase::Loading { note } | Phase::Idle { note } => note,
+            Phase::Showing { .. } => panic!("a thread is shown"),
+        }
+    }
+
     #[test]
     fn the_keys_walk_the_column() {
-        let mut app = showing();
+        let (mut app, _) = showing();
         assert_eq!(on_key(&mut app, pressed(KeyCode::Tab)), Action::None);
         assert_eq!(selected(&app), Row::Top(3), "Tab moves to the next patch");
         assert_eq!(on_key(&mut app, pressed(KeyCode::Tab)), Action::None);
@@ -527,7 +1125,7 @@ mod tests {
 
     #[test]
     fn a_card_folds_and_the_help_comes_and_goes() {
-        let mut app = showing();
+        let (mut app, _) = showing();
         on_key(&mut app, pressed(KeyCode::Char('n')));
         on_key(&mut app, pressed(KeyCode::Char('c')));
         assert!(app.shows_folded(0), "c closes the card under the mark");
@@ -552,34 +1150,43 @@ mod tests {
     }
 
     #[test]
-    fn quitting_needs_no_thread_and_refresh_needs_an_idle_one() {
-        let mut loading = App {
-            phase: Phase::Loading {
-                note: String::from("fetching from the archive…"),
-            },
-            busy: None,
-            notice: None,
-            from_archive: true,
-            help: false,
-        };
+    fn quitting_needs_no_thread_and_refreshing_needs_an_idle_page() {
+        let (mut loading, given) = started(Mode::Open { source: lore() });
+        assert!(
+            matches!(given.try_recv(), Ok(Job::Open { .. })),
+            "the thread is asked for first"
+        );
         assert_eq!(
             on_key(&mut loading, pressed(KeyCode::Char('r'))),
             Action::None,
             "nothing can be refreshed while the first copy is still coming"
         );
+        assert_eq!(given.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(on_key(&mut loading, pressed(KeyCode::Tab)), Action::None);
         assert_eq!(
             on_key(&mut loading, pressed(KeyCode::Char('q'))),
             Action::Quit
         );
 
-        let mut app = showing();
+        let (mut app, given) = showing();
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('r'))), Action::None);
+        assert!(
+            matches!(
+                given.try_recv(),
+                Ok(Job::Open {
+                    revalidate: Revalidate::Always,
+                    ..
+                })
+            ),
+            "the archive is asked about the thread again"
+        );
+        assert_eq!(app.busy().as_deref(), Some("checking the archive…"));
         assert_eq!(
             on_key(&mut app, pressed(KeyCode::Char('r'))),
-            Action::Refresh
+            Action::None,
+            "not while it is being asked"
         );
-        app.busy = Some(String::from("checking the archive…"));
-        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('r'))), Action::None);
+        assert_eq!(given.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(
             on_key(&mut app, key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Action::Quit
@@ -589,20 +1196,27 @@ mod tests {
 
     #[test]
     fn a_thread_that_came_from_a_file_is_not_asked_of_the_archive() {
-        let mut app = showing();
-        app.from_archive = false;
+        let (mut app, given) = showing();
+        app.mode = Mode::Open {
+            source: ThreadOrigin::Stdin,
+        };
         assert_eq!(
             on_key(&mut app, pressed(KeyCode::Char('r'))),
             Action::None,
             "there is nothing behind the thread to ask"
         );
-        assert_eq!(keys(false).count() + 1, KEYS.len());
-        assert_eq!(keys(true).count(), KEYS.len());
+        assert_eq!(given.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(app.keys().count(), KEYS.len(), "and the help says so");
+
+        let (app, _) = showing();
+        assert_eq!(app.keys().count(), KEYS.len() + OPEN_KEYS.len());
+        let (app, _) = workbench(vec![series("b4/probe", &[1])], None);
+        assert_eq!(app.keys().count(), KEYS.len() + BENCH_KEYS.len());
     }
 
     #[test]
     fn a_key_with_alt_or_ctrl_does_nothing() {
-        let mut app = showing();
+        let (mut app, _) = showing();
         let before = selected(&app);
         for modifiers in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
             on_key(&mut app, key(KeyCode::Char('j'), modifiers));
@@ -614,24 +1228,17 @@ mod tests {
 
     #[test]
     fn the_inbox_shows_a_thread_keeps_an_older_one_and_ends_on_a_signal() {
+        let (mut app, _) = started(Mode::Open { source: lore() });
         let (tx, rx) = mpsc::channel();
-        let mut app = App {
-            phase: Phase::Loading {
-                note: String::new(),
-            },
-            busy: None,
-            notice: None,
-            from_archive: true,
-            help: false,
-        };
         tx.send(Message::Stage(Stage::Decoding))
             .expect("the stage arrives");
         assert!(matches!(inbox(&rx, &mut app), Ok(None)));
         assert_eq!(
-            app.phase_note(),
+            note(&app),
             "decoding…",
             "a stage is read while the thread is coming"
         );
+        assert_eq!(app.busy().as_deref(), Some("decoding…"));
 
         tx.send(Message::Loaded(Box::new(Err(Error::EmptyThread))))
             .expect("the outcome arrives");
@@ -640,15 +1247,28 @@ mod tests {
             "a thread that never comes is the end"
         );
 
-        let mut app = showing();
-        app.busy = Some(String::from("checking the archive…"));
+        let (mut app, _) = showing();
+        let before = selected(&app);
         tx.send(Message::Loaded(Box::new(Ok((
             fixture::thread(),
             LoadInfo::default(),
         )))))
         .expect("the outcome arrives");
         assert!(matches!(inbox(&rx, &mut app), Ok(None)));
-        assert!(app.busy.is_none() && app.notice.is_none());
+        assert_eq!(
+            selected(&app),
+            before,
+            "a thread brought in again leaves the page where it is"
+        );
+        assert!(app.notice.is_none() && !app.is_waiting());
+
+        tx.send(Message::Loaded(Box::new(Err(Error::EmptyThread))))
+            .expect("the failure arrives");
+        assert!(
+            matches!(inbox(&rx, &mut app), Ok(None)),
+            "a refresh that fails is no end once something is shown"
+        );
+        assert!(app.notice.is_some(), "but it is said");
 
         tx.send(Message::Signal(SIGTERM))
             .expect("the signal arrives");
@@ -658,19 +1278,239 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn the_workbench_opens_on_the_version_sent_last_and_asks_for_the_ones_before_it() {
+        let (mut app, given) = workbench(vec![series("b4/probe", &[1, 2])], None);
+        assert_eq!(
+            (app.sheet.branch.as_deref(), app.sheet.review_of),
+            (Some("b4/probe"), Some(2)),
+            "the review of the version sent last is shown"
+        );
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char(']'))), Action::None);
+        assert_eq!(
+            given.try_recv(),
+            Err(TryRecvError::Empty),
+            "nothing is after the last version"
+        );
+
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('['))), Action::None);
+        assert_eq!(note(&app), "reading the review of v1 of b4/probe…");
+        assert!(
+            matches!(given.try_recv(), Ok(Job::Review { dir, version: 1, .. }) if dir == Path::new("/repo")),
+            "the review of the version before is asked for"
+        );
+        assert_eq!(
+            app.busy().as_deref(),
+            Some("reading the review of a version…")
+        );
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Message::Read(Box::new(Read {
+            branch: String::from("b4/probe"),
+            version: 1,
+            result: Ok(review("b4/probe", 1, None)),
+        })))
+        .expect("the review arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert_eq!(
+            app.sheet.review_of,
+            Some(1),
+            "the review that came is shown"
+        );
+        assert!(!app.is_waiting());
+
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('['))), Action::None);
+        assert_eq!(
+            app.sheet.review_of,
+            Some(1),
+            "nothing is before the first version"
+        );
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char(']'))), Action::None);
+        assert_eq!(app.sheet.review_of, Some(2));
+        assert_eq!(
+            given.try_recv(),
+            Err(TryRecvError::Empty),
+            "a review in memory is not asked for again"
+        );
+    }
+
+    #[test]
+    fn the_series_shown_changes_one_at_a_time() {
+        let (mut app, given) = workbench(
+            vec![series("b4/probe", &[1]), series("b4/next", &[1, 2])],
+            None,
+        );
+        assert_eq!(app.sheet.branch.as_deref(), Some("b4/probe"));
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('h'))), Action::None);
+        assert_eq!(
+            app.sheet.branch.as_deref(),
+            Some("b4/probe"),
+            "nothing is before the first"
+        );
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('l'))), Action::None);
+        assert_eq!(
+            (app.sheet.branch.as_deref(), app.sheet.review_of),
+            (Some("b4/next"), Some(2))
+        );
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('L'))), Action::None);
+        assert_eq!(
+            app.sheet.branch.as_deref(),
+            Some("b4/next"),
+            "nothing is after the last"
+        );
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('H'))), Action::None);
+        assert_eq!(app.sheet.branch.as_deref(), Some("b4/probe"));
+        assert_eq!(
+            given.try_recv(),
+            Err(TryRecvError::Empty),
+            "both reviews were in memory"
+        );
+    }
+
+    #[test]
+    fn a_series_that_sent_nothing_says_so_and_one_whose_review_was_not_read_says_why() {
+        let (app, _) = workbench(vec![series("b4/probe", &[])], None);
+        assert_eq!(
+            note(&app),
+            "b4/probe has not been sent yet: there is no review to place."
+        );
+
+        let (mut app, given) = started(Mode::Bench(Box::new(Bench::new(
+            PathBuf::from("/repo"),
+            Some(String::from("b4/gone")),
+            None,
+        ))));
+        assert!(
+            matches!(given.try_recv(), Ok(Job::Survey { .. })),
+            "the series are asked for first"
+        );
+        let (tx, rx) = mpsc::channel();
+        tx.send(Message::Surveyed(Box::new(Ok((
+            workspace(Vec::new(), "/repo"),
+            Vec::new(),
+        )))))
+        .expect("the series arrive");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert_eq!(note(&app), "No series b4 prep manages in /repo");
+        assert_eq!(
+            app.remark.as_deref(),
+            Some("no series b4 prep manages is on a branch named `b4/gone`")
+        );
+
+        tx.send(Message::Surveyed(Box::new(Ok((
+            workspace(vec![series("b4/probe", &[1])], "/repo"),
+            vec![Read {
+                branch: String::from("b4/probe"),
+                version: 1,
+                result: Err(String::from("the archive could not be reached")),
+            }],
+        )))))
+        .expect("the series arrive");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert_eq!(
+            note(&app),
+            "The review of v1 of b4/probe could not be read:\nthe archive could not be reached"
+        );
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('r'))), Action::None);
+        assert!(
+            matches!(
+                given.try_recv(),
+                Ok(Job::Survey { dir, revalidate: Revalidate::Always, .. }) if dir == Path::new("/repo")
+            ),
+            "asking again gives the worker the survey"
+        );
+        assert_eq!(
+            app.busy().as_deref(),
+            Some("asking b4 and the archive about the series…")
+        );
+    }
+
+    #[test]
+    fn a_tick_through_the_workbench_is_kept_and_shown() {
+        let state = tempfile::tempdir().expect("a place for the state");
+        let store = Store::open(state.path()).expect("the state file opens");
+        let (mut app, _) = workbench(vec![series("b4/probe", &[1])], Some(store));
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('n'))), Action::None);
+        let comment = selected(&app).comment().expect("the mark is on a comment");
+        let msgid = review("b4/probe", 1, None).thread.comments[comment]
+            .msgid
+            .clone();
+        let key = series("b4/probe", &[1]).key().to_string();
+
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('x'))), Action::None);
+        assert_eq!(app.remark.as_deref(), Some("ticked"));
+        assert!(app.sheet.ticked[comment]);
+        let kept = Store::open(state.path()).expect("the state file opens");
+        assert!(
+            kept.ticked(&key, 1)
+                .expect("the ticks are read")
+                .contains(&msgid),
+            "the tick is kept under the series"
+        );
+
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('x'))), Action::None);
+        assert_eq!(app.remark.as_deref(), Some("unticked"));
+        assert!(!app.sheet.ticked[comment]);
+        let kept = Store::open(state.path()).expect("the state file opens");
+        assert!(kept.ticked(&key, 1).expect("the ticks are read").is_empty());
+
+        // What the last key did gives way to the next one.
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('j'))), Action::None);
+        assert_eq!(app.remark, None);
+
+        // Without a state file nothing can be ticked, and the page is left as it was.
+        let (mut app, _) = workbench(vec![series("b4/probe", &[1])], None);
+        on_key(&mut app, pressed(KeyCode::Char('n')));
+        let comment = selected(&app).comment().expect("the mark is on a comment");
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('x'))), Action::None);
+        assert_eq!(
+            app.remark.as_deref(),
+            Some("the state file could not be opened, so a tick cannot be kept")
+        );
+        assert!(!app.sheet.ticked[comment]);
+    }
+
+    #[test]
+    fn the_first_failure_ends_the_workbench_and_a_later_one_is_a_remark() {
+        let (mut app, _) = started(Mode::Bench(Box::new(Bench::new(
+            PathBuf::from("/repo"),
+            None,
+            None,
+        ))));
+        let (tx, rx) = mpsc::channel();
+        tx.send(Message::Surveyed(Box::new(Err(Error::EmptyThread))))
+            .expect("the failure arrives");
+        assert!(
+            matches!(inbox(&rx, &mut app), Err(Failure::Core(Error::EmptyThread))),
+            "a repository whose series cannot be read is the end"
+        );
+
+        let (mut app, _) = workbench(vec![series("b4/probe", &[1])], None);
+        tx.send(Message::Surveyed(Box::new(Err(Error::EmptyThread))))
+            .expect("the failure arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert!(
+            app.notice.is_some() && !app.is_waiting(),
+            "a refresh that failed is said, and nothing is waited for"
+        );
+        assert!(matches!(app.phase, Phase::Showing { .. }), "the page stays");
+    }
+
+    #[test]
+    fn a_panic_in_the_worker_is_a_failure_that_says_what_was_being_done() {
+        let failure = caught("the review", || -> Result<(), Error> {
+            panic!("it broke");
+        })
+        .expect_err("the panic is a failure");
+        assert_eq!(failure.to_string(), "reading the review: it broke");
+    }
+
     impl App {
         fn shows_folded(&self, comment: usize) -> bool {
             let Phase::Showing { view, .. } = &self.phase else {
                 panic!("a thread is shown");
             };
             view.is_folded(comment)
-        }
-
-        fn phase_note(&self) -> &str {
-            let Phase::Loading { note } = &self.phase else {
-                panic!("the thread is still coming");
-            };
-            note
         }
     }
 }

@@ -342,7 +342,7 @@ impl Read {
 }
 
 /// What b4 asks to be done to a series before it can be sent.
-fn wants(info: &ShowInfo) -> Vec<&'static str> {
+pub(crate) fn wants(info: &ShowInfo) -> Vec<&'static str> {
     let mut wants = Vec::new();
     if info.needs_editing {
         wants.push("cover letter to edit");

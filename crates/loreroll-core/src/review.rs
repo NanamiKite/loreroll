@@ -20,6 +20,8 @@ use crate::store::Store;
 pub struct Review {
     /// The title of the cover letter.
     pub subject: String,
+    /// The branch the series is on, as b4 names it.
+    pub branch: String,
     /// The version the branch is working towards: one more than the last one sent.
     pub revision: u32,
     /// The patches as the branch holds them, oldest first.
@@ -103,6 +105,7 @@ pub fn review(
     };
     Ok(Review {
         subject: series.subject().to_string(),
+        branch: series.branch.clone(),
         revision: series.cover.tracking.series.revision,
         local,
         version,

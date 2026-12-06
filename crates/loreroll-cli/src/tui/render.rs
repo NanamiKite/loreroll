@@ -7,6 +7,7 @@ use loreroll_core::model::{
     AnchorConfidence, AnchorReason, AnchorTarget, AnchoredComment, AnchoredThread, FileStatus,
     LineKind, MessageSection, SeriesSnapshot,
 };
+use loreroll_core::project::Outdated;
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
@@ -17,6 +18,41 @@ use super::view::{CARD_TEXT, DIFF_TEXT, PROSE_TEXT, Row, View};
 const TAB: &str = "    ";
 /// Columns a patch title keeps before the author and the date give way to it.
 const MIN_TITLE_WIDTH: usize = 24;
+
+/// What a page says of the thread beyond what the thread holds: for a series on a branch,
+/// which branch and which sent version's review; and per comment, whether it is ticked as
+/// seen to and why it cannot stand where it was sent.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Sheet {
+    /// The branch the series is on; `None` for a thread opened on its own.
+    pub branch: Option<String>,
+    /// The version whose review is shown.
+    pub review_of: Option<u32>,
+    /// Per comment of the thread, in its order.
+    pub ticked: Vec<bool>,
+    /// Per comment of the thread, in its order.
+    pub outdated: Vec<Option<Outdated>>,
+}
+
+/// What the head of a card says of a comment beyond the comment, for a series on a branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Marks {
+    /// Whether the comment is ticked as seen to.
+    pub ticked: bool,
+    /// Why it cannot stand where it was sent, when it cannot.
+    pub outdated: Option<Outdated>,
+}
+
+impl Sheet {
+    /// What the head of the comment's card says beyond the comment; `None` for a thread
+    /// opened on its own, where nothing can be ticked.
+    fn marks(&self, comment: usize) -> Option<Marks> {
+        self.branch.as_ref().map(|_| Marks {
+            ticked: self.ticked.get(comment).copied().unwrap_or(false),
+            outdated: self.outdated.get(comment).copied().flatten(),
+        })
+    }
+}
 
 /// Breaks `text` into lines at most `width` cells wide, tabs shown as [`TAB`]. A word
 /// wider than the line is cut, and an empty line stays one empty line.
@@ -156,6 +192,7 @@ fn number(no: Option<u32>) -> String {
 /// The screen lines of one row. The mark in the first two columns names the selected row.
 pub fn row_lines<'t>(
     view: &View,
+    sheet: &Sheet,
     thread: &'t AnchoredThread,
     row: Row,
     selected: bool,
@@ -300,6 +337,7 @@ pub fn row_lines<'t>(
                 view.is_folded(comment),
                 mark,
                 view.width(),
+                sheet.marks(comment),
             );
         }
     }
@@ -315,6 +353,7 @@ fn card<'t>(
     folded: bool,
     mark: Span<'static>,
     width: u16,
+    marks: Option<Marks>,
 ) {
     let who = name(&comment.author);
     let reply = comment
@@ -330,6 +369,9 @@ fn card<'t>(
             .find(|line| !line.is_empty())
             .unwrap_or("");
         head.push(dim("▸ "));
+        if let Some(ticked) = marks.map(|marks| marks.ticked) {
+            head.push(box_of(ticked));
+        }
         head.push(who.to_string().bold());
         head.push(dim(": "));
         head.push(Span::raw(first));
@@ -342,6 +384,9 @@ fn card<'t>(
         AnchorConfidence::Low => ("low", Color::DarkGray),
     };
     head.push(dim(if reply { "╭ ↳ " } else { "╭ " }));
+    if let Some(ticked) = marks.map(|marks| marks.ticked) {
+        head.push(box_of(ticked));
+    }
     head.push(who.to_string().bold());
     head.push(dim(" · "));
     head.push(dimmed(date(comment.date)));
@@ -354,6 +399,10 @@ fn card<'t>(
         }
         AnchorTarget::Series { .. } => {}
         _ => {}
+    }
+    if let Some(outdated) = marks.and_then(|marks| marks.outdated) {
+        head.push(dim(" · "));
+        head.push(gone(outdated).yellow());
     }
     screen.push(fit(head, usize::from(width)));
     for piece in wrap(&comment.text, usize::from(width) - CARD_TEXT) {
@@ -385,6 +434,25 @@ fn fit<'a>(spans: Vec<Span<'a>>, width: usize) -> Vec<Span<'a>> {
         kept.push(span);
     }
     kept
+}
+
+/// Why a comment cannot stand where it was sent, for the head of its card.
+fn gone(outdated: Outdated) -> &'static str {
+    match outdated {
+        Outdated::LineGone => "the line it was on is gone",
+        Outdated::LineAmbiguous => "several lines read like the one it was on",
+        Outdated::FileGone => "its file is no longer changed",
+        Outdated::PatchGone => "its patch is gone from the series",
+    }
+}
+
+/// The box a card's head starts with: ticked when the comment is seen to.
+fn box_of(ticked: bool) -> Span<'static> {
+    if ticked {
+        "[x] ".green().bold()
+    } else {
+        dim("[ ] ")
+    }
 }
 
 /// Why a comment sits where it does, for the head of its card.
@@ -480,25 +548,33 @@ pub fn printable(text: &str) -> String {
 }
 
 /// The line above the column: what is shown, and what the series has collected.
-pub fn overview<'t>(thread: &'t AnchoredThread, view: &View, width: u16) -> Line<'t> {
+pub fn overview<'t>(
+    thread: &'t AnchoredThread,
+    sheet: &'t Sheet,
+    view: &View,
+    width: u16,
+) -> Line<'t> {
     let series = thread.series.get(view.series());
-    let mut left = vec![dim(" ")];
-    if let Some(series) = series {
-        left.push(format!("v{} ", series.version).cyan().bold());
-        let subject = cut(&series.subject, usize::from(width) / 2).into_owned();
-        left.push(Span::styled(
-            subject,
-            Style::new().add_modifier(Modifier::BOLD),
-        ));
-        if series.patches.len() > 1 {
-            left.push(dimmed(format!(
-                "  · patch {} of {}",
-                view.patch() + 1,
-                series.patches.len()
-            )));
-        }
-    } else {
-        left.push(dim("no patch series in this thread"));
+    let mut left = match series {
+        Some(series) => masthead(
+            sheet.branch.as_deref(),
+            series.version,
+            &series.subject,
+            width,
+        ),
+        None => vec![dim(" "), dim("no patch series in this thread")],
+    };
+    if let Some(series) = series
+        && series.patches.len() > 1
+    {
+        left.push(dimmed(format!(
+            "  · patch {} of {}",
+            view.patch() + 1,
+            series.patches.len()
+        )));
+    }
+    if let Some(version) = sheet.review_of {
+        left.push(dimmed(format!("  · review of v{version}")));
     }
     let mut right = Vec::new();
     for (tag, count) in series.map(trailer_counts).unwrap_or_default() {
@@ -510,34 +586,80 @@ pub fn overview<'t>(thread: &'t AnchoredThread, view: &View, width: u16) -> Line
     bar(width, left, right)
 }
 
-/// The line below the column: how many comments the thread has and how sure each of their
-/// places is, then what the program is doing.
-pub fn status<'t>(thread: &'t AnchoredThread, state: Vec<Span<'t>>, width: u16) -> Line<'t> {
-    let mut counts = [0; 3];
-    for comment in &thread.comments {
-        counts[match comment.anchor.confidence() {
-            AnchorConfidence::Low => 0,
-            AnchorConfidence::Medium => 1,
-            AnchorConfidence::High => 2,
-        }] += 1;
+/// The line above a page that shows no column: of the series shown, its branch, the version
+/// it works towards, and its title.
+pub fn heading<'t>(branch: &'t str, revision: u32, subject: &str, width: u16) -> Line<'t> {
+    bar(
+        width,
+        masthead(Some(branch), revision, subject, width),
+        Vec::new(),
+    )
+}
+
+/// How a top line starts: the branch when the series is on one, the version the series works
+/// towards, and its title.
+fn masthead<'t>(branch: Option<&'t str>, version: u32, subject: &str, width: u16) -> Vec<Span<'t>> {
+    let mut left = vec![dim(" ")];
+    if let Some(branch) = branch {
+        left.push(branch.cyan().bold());
+        left.push(dim(" "));
     }
-    let [low, medium, high] = counts;
-    let left = vec![
-        dim(" loreroll · "),
-        thread.comments.len().to_string().bold(),
-        dim(" comments · "),
-        high.to_string().fg(Color::Green),
-        dim(" high · "),
-        medium.to_string().fg(Color::Yellow),
-        dim(" medium · "),
-        low.to_string().fg(Color::DarkGray),
-        dim(" low "),
-    ];
+    left.push(format!("v{version} ").cyan().bold());
+    left.push(Span::styled(
+        cut(subject, usize::from(width) / 2).into_owned(),
+        Style::new().add_modifier(Modifier::BOLD),
+    ));
+    left
+}
+
+/// The line below the column: how many comments the thread has, and of a series on a
+/// branch how many are ticked and how many cannot stand where they were sent, else how sure
+/// each of their places is; then what the program is doing.
+pub fn status<'t>(
+    thread: &'t AnchoredThread,
+    sheet: &Sheet,
+    state: Vec<Span<'t>>,
+    width: u16,
+) -> Line<'t> {
+    let left = if sheet.branch.is_some() {
+        let ticked = sheet.ticked.iter().filter(|ticked| **ticked).count();
+        let outdated = sheet.outdated.iter().flatten().count();
+        vec![
+            dim(" loreroll · "),
+            thread.comments.len().to_string().bold(),
+            dim(" comments · "),
+            ticked.to_string().bold(),
+            dim(" ticked · "),
+            outdated.to_string().yellow(),
+            dim(" outdated "),
+        ]
+    } else {
+        let mut counts = [0; 3];
+        for comment in &thread.comments {
+            counts[match comment.anchor.confidence() {
+                AnchorConfidence::Low => 0,
+                AnchorConfidence::Medium => 1,
+                AnchorConfidence::High => 2,
+            }] += 1;
+        }
+        let [low, medium, high] = counts;
+        vec![
+            dim(" loreroll · "),
+            thread.comments.len().to_string().bold(),
+            dim(" comments · "),
+            high.to_string().fg(Color::Green),
+            dim(" high · "),
+            medium.to_string().fg(Color::Yellow),
+            dim(" medium · "),
+            low.to_string().fg(Color::DarkGray),
+            dim(" low "),
+        ]
+    };
     bar(width, left, state)
 }
 
 /// One line of a bar: `left` from the left edge, `right` from the right.
-fn bar<'t>(width: u16, mut left: Vec<Span<'t>>, right: Vec<Span<'t>>) -> Line<'t> {
+pub fn bar<'t>(width: u16, mut left: Vec<Span<'t>>, right: Vec<Span<'t>>) -> Line<'t> {
     let width = usize::from(width);
     let room = width.saturating_sub(spanned_width(&left));
     let taken = spanned_width(&right);
@@ -574,7 +696,7 @@ pub fn dump(thread: &AnchoredThread, width: u16) -> String {
             out.push('\n');
         }
         for row in view.rows() {
-            for line in row_lines(&view, thread, *row, false) {
+            for line in row_lines(&view, &Sheet::default(), thread, *row, false) {
                 // The screen pads a blank line after its sigil; a file needs no such tail.
                 let _ = writeln!(out, "{}", line.to_string().trim_end());
             }
@@ -598,7 +720,7 @@ mod tests {
     }
 
     fn texts(view: &View, thread: &AnchoredThread, row: Row, selected: bool) -> Vec<String> {
-        row_lines(view, thread, row, selected)
+        row_lines(view, &Sheet::default(), thread, row, selected)
             .iter()
             .map(|line| line.to_string())
             .collect()
@@ -787,7 +909,7 @@ mod tests {
                 view.layout(&thread, width, u16::MAX);
                 for (index, row) in view.rows().iter().enumerate() {
                     for selected in [false, true] {
-                        for line in row_lines(&view, &thread, *row, selected) {
+                        for line in row_lines(&view, &Sheet::default(), &thread, *row, selected) {
                             let cells = spanned_width(&line.spans);
                             // Cut short, a line of the patch or of the text is left to the
                             // terminal. So is the indentation and the first word of a line
@@ -812,7 +934,7 @@ mod tests {
     fn the_overview_counts_each_trailer_value_once() {
         let thread = fixture::thread();
         let view = page(&thread, 100);
-        let overview = overview(&thread, &view, 100).to_string();
+        let overview = overview(&thread, &Sheet::default(), &view, 100).to_string();
         assert_eq!(overview.chars().count(), 100, "the bar fills the width");
         assert!(
             overview.starts_with(" v1 frob: check the return value  · patch 1 of 2"),
@@ -827,7 +949,7 @@ mod tests {
     #[test]
     fn the_status_counts_comments_by_how_sure_their_places_are() {
         let thread = fixture::thread();
-        let status = status(&thread, vec!["? for keys".into()], 80).to_string();
+        let status = status(&thread, &Sheet::default(), vec!["? for keys".into()], 80).to_string();
         assert_eq!(status.chars().count(), 80);
         assert!(
             status.starts_with(" loreroll · 5 comments · 2 high · 1 medium · 2 low"),
@@ -875,5 +997,64 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
         }
+    }
+
+    #[test]
+    fn a_series_on_a_branch_shows_its_ticks_and_what_cannot_stand_where_it_was_sent() {
+        let thread = fixture::thread();
+        let mut view = page(&thread, 100);
+        let said = thread.comments.len();
+        let sheet = Sheet {
+            branch: Some(String::from("b4/probe")),
+            review_of: Some(2),
+            ticked: vec![true; said],
+            outdated: vec![Some(Outdated::LineGone); said],
+        };
+        let overview = overview(&thread, &sheet, &view, 100).to_string();
+        assert!(
+            overview.contains(" b4/probe v") && overview.contains(" · review of v2"),
+            "{overview}"
+        );
+        let status = status(&thread, &sheet, vec!["? for keys".into()], 80).to_string();
+        assert!(
+            status.contains(&format!(
+                " loreroll · {said} comments · {said} ticked · {said} outdated "
+            )),
+            "{status}"
+        );
+
+        // Every card starts with a ticked box, open or folded, and says why it is not where
+        // it was sent. The one on the series as a whole never folds.
+        let mut open = 0;
+        for row in view.rows() {
+            if row.comment().is_some() {
+                let head = row_lines(&view, &sheet, &thread, *row, false)
+                    .remove(0)
+                    .to_string();
+                assert!(head.contains("[x] "), "{head}");
+                assert!(head.contains("the line it was on is gone"), "{head}");
+                open += 1;
+            }
+        }
+        assert!(open > 0, "the thread has comments");
+        view.fold_cards(&thread, true);
+        view.layout(&thread, 100, u16::MAX);
+        let mut folded = 0;
+        for row in view.rows() {
+            if row.comment().is_some() {
+                let head = row_lines(&view, &sheet, &thread, *row, false)
+                    .remove(0)
+                    .to_string();
+                folded += usize::from(head.starts_with("  ▸ "));
+            }
+        }
+        assert!(folded > 0, "the cards fold, box and all");
+    }
+
+    #[test]
+    fn the_top_line_of_a_page_without_a_column_names_the_series() {
+        let line = heading("b4/probe", 3, "probe: a series", 60).to_string();
+        assert!(line.starts_with(" b4/probe v3 probe: a series"), "{line}");
+        assert_eq!(line.chars().count(), 60, "the bar fills the width");
     }
 }

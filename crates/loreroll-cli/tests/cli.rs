@@ -4,12 +4,16 @@
 mod archive;
 #[path = "support/mbox.rs"]
 mod mbox;
+#[path = "support/repository.rs"]
+#[allow(dead_code)]
+mod repository;
 
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use archive::{Answer, Archive, PATCH, gzipped};
+use repository::{COVER_SENT, COVER_UNSENT, kept_away, repo};
 use tempfile::TempDir;
 
 const EXE: &str = env!("CARGO_BIN_EXE_loreroll");
@@ -416,96 +420,6 @@ fn without_a_state_dir_the_users_state_directory_is_used() {
     );
 }
 
-/// The cover letter as b4 leaves it once v1 was sent: working towards v2, and remembering
-/// that v1 went out under the patch's Message-ID.
-const COVER_SENT: &str = "frobnicator: check the return value
-
-A series.
-
---- b4-submit-tracking ---
-# This section is used internally by b4 prep for tracking purposes.
-{
-  \"series\": {
-    \"revision\": 2,
-    \"change-id\": \"20261207-frobnicator-dfecd3601f64\",
-    \"prefixes\": [],
-    \"history\": {\"v1\": [\"p1@example.org\"]}
-  }
-}
-";
-
-/// The cover letter as b4 writes it before anything was sent.
-const COVER_UNSENT: &str = "frobnicator: check the return value
-
-A series.
-
---- b4-submit-tracking ---
-# This section is used internally by b4 prep for tracking purposes.
-{
-  \"series\": {
-    \"revision\": 1,
-    \"change-id\": \"20261207-frobnicator-dfecd3601f64\",
-    \"prefixes\": []
-  }
-}
-";
-
-/// A repository with a series on `b4/probe`: the cover letter `cover`, and when `patched` a
-/// patch that changes `a.c` as the mail in [`mbox::thread`] does. `main` is left checked out.
-#[allow(clippy::expect_used)]
-fn repo(cover: &str, patched: bool) -> TempDir {
-    let dir = tempfile::tempdir().expect("a repository");
-    let git = |args: &[&str]| {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .expect("git runs");
-        assert!(
-            output.status.success(),
-            "git {} was refused: {}{}",
-            args.join(" "),
-            text(&output.stdout),
-            text(&output.stderr)
-        );
-    };
-    git(&["init", "-q", "-b", "main"]);
-    git(&["config", "user.name", "Probe"]);
-    git(&["config", "user.email", "probe@example.org"]);
-    std::fs::write(dir.path().join("a.c"), "\treturn 0;\n}\n").expect("a.c is written");
-    git(&["add", "."]);
-    git(&["commit", "-q", "-m", "base: start"]);
-    git(&["checkout", "-q", "-b", "b4/probe"]);
-    std::fs::write(dir.path().join("cover.txt"), cover).expect("the letter is written");
-    git(&["commit", "-q", "--allow-empty", "-F", "cover.txt"]);
-    if patched {
-        std::fs::write(
-            dir.path().join("a.c"),
-            "\tint ret = frob_enable(f);\n\tif (ret)\n\t\treturn ret;\n\treturn 0;\n}\n",
-        )
-        .expect("a.c is changed");
-        git(&["commit", "-q", "-am", "frobnicator: check the return value"]);
-    }
-    git(&["checkout", "-q", "main"]);
-    dir
-}
-
-/// What a run needs to find `git` and `b4`, and to see none of the person's own files.
-#[allow(clippy::expect_used)]
-fn kept_away(home: &Path) -> Vec<(String, String)> {
-    vec![
-        (
-            String::from("HOME"),
-            home.to_str().expect("a path of text").to_string(),
-        ),
-        (String::from("PATH"), std::env::var("PATH").expect("a path")),
-        (String::from("GIT_CONFIG_GLOBAL"), String::from("/dev/null")),
-        (String::from("GIT_CONFIG_NOSYSTEM"), String::from("1")),
-    ]
-}
-
 #[allow(clippy::expect_used)]
 fn within(env: &[(String, String)]) -> Vec<(&str, &str)> {
     env.iter()
@@ -635,5 +549,51 @@ fn the_status_outside_a_repository_is_one_sentence() {
         text(&output.stderr).starts_with("loreroll: "),
         "{}",
         text(&output.stderr)
+    );
+}
+
+#[test]
+fn with_no_command_the_series_are_told_of_as_status_does() {
+    let repo = repo(COVER_UNSENT, false);
+    let home = tempfile::tempdir().expect("a home");
+    let kept = kept_away(home.path());
+    let env = within(&kept);
+    let bare = run_from(repo.path(), &[], &[], &env);
+    assert!(bare.status.success(), "{}", text(&bare.stderr));
+    assert!(
+        text(&bare.stdout).contains("b4/probe v1 0 patches"),
+        "{}",
+        text(&bare.stdout)
+    );
+    assert_eq!(
+        text(&bare.stdout),
+        text(&run_from(repo.path(), &["status"], &[], &env).stdout)
+    );
+}
+
+#[test]
+fn a_branch_names_the_series_to_open_on_and_the_workbench_has_no_json() {
+    let repo = repo(COVER_UNSENT, false);
+    let home = tempfile::tempdir().expect("a home");
+    let kept = kept_away(home.path());
+    let env = within(&kept);
+    let named = run_from(repo.path(), &["b4/probe", "--refresh"], &[], &env);
+    assert!(named.status.success(), "{}", text(&named.stderr));
+    assert_eq!(
+        text(&named.stdout),
+        text(&run_from(repo.path(), &["status"], &[], &env).stdout)
+    );
+
+    let refused = run_from(repo.path(), &["--json"], &[], &env);
+    assert_eq!(refused.status.code(), Some(2));
+    let stderr = text(&refused.stderr);
+    assert!(
+        stderr.starts_with("loreroll: the workbench draws on a terminal"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Usage:"), "the help follows the sentence");
+    assert_eq!(
+        run_from(repo.path(), &["a", "b"], &[], &env).status.code(),
+        Some(2)
     );
 }

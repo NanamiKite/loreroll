@@ -84,8 +84,19 @@ impl Anchor {
         )
     }
 
-    /// A line picked out with help from its surroundings: review order, the hunk under
-    /// discussion, or the combined votes of individually ambiguous lines.
+    /// A line named by the quoted lines together: each of them has several places, the run
+    /// of them has only one.
+    pub fn confirmed_line(series: u16, patch_no: u16, line: PatchLine) -> Self {
+        Self::at_line(
+            series,
+            patch_no,
+            line,
+            AnchorConfidence::High,
+            AnchorReason::ResolvedByContext,
+        )
+    }
+
+    /// A line picked out by its surroundings alone: review order, or the hunk under discussion.
     pub fn medium_line(series: u16, patch_no: u16, line: PatchLine) -> Self {
         Self::at_line(
             series,

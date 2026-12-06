@@ -81,8 +81,8 @@ pub enum MessageSection {
 }
 
 pub use self::anchored::{
-    Anchor, AnchorConfidence, AnchorReason, AnchoredComment, AnchoredThread, PatchFallback,
-    PatchLine,
+    Anchor, AnchorConfidence, AnchorReason, AnchorTarget, AnchoredComment, AnchoredThread,
+    PatchFallback, PatchLine,
 };
 pub use self::snapshot::{
     DiffFile, DiffLine, FileStatus, Hunk, LineKind, PatchSnapshot, SeriesSnapshot, Trailer,

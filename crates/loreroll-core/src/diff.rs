@@ -169,6 +169,31 @@ impl FileBuilder {
     }
 }
 
+/// The two paths of a quoted `diff --git a/x b/y` line.
+pub(crate) fn quoted_files(line: &str) -> Option<(Option<String>, Option<String>)> {
+    line.strip_prefix("diff --git ").map(split_git_header)
+}
+
+/// The paths of a quoted `--- a/x` or `+++ b/y` line.
+pub(crate) fn quoted_file(line: &str) -> Option<(Option<String>, Option<String>)> {
+    if let Some(old) = line.strip_prefix("--- ") {
+        return Some((parse_path(old, "a/"), None));
+    }
+    let new = line.strip_prefix("+++ ")?;
+    Some((None, parse_path(new, "b/")))
+}
+
+/// The counts of a quoted `@@` line.
+pub(crate) fn quoted_hunk(line: &str) -> Option<(u32, u32, u32, u32)> {
+    let header = parse_hunk_header(line)?;
+    Some((
+        header.old_start,
+        header.old_count,
+        header.new_start,
+        header.new_count,
+    ))
+}
+
 fn parse_diff(lines: &[&str], next_id: &mut DiffLineId) -> Vec<DiffFile> {
     let mut files = Vec::new();
     let mut current: Option<FileBuilder> = None;

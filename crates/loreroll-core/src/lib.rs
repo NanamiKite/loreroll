@@ -24,10 +24,12 @@ pub const ENGINE_REVISION: u32 = 1;
 /// Largest thread accepted once decompressed, in bytes.
 pub const MAX_THREAD_BYTES: u64 = 64 * 1024 * 1024;
 
+pub mod anchor;
 pub mod diff;
 pub mod mail;
 pub mod model;
 pub mod series;
+mod text;
 
 /// Signals from a reader that a thread exceeded [`MAX_THREAD_BYTES`].
 #[derive(Debug)]

@@ -1,0 +1,15 @@
+[package]
+name = "loreroll-core"
+version.workspace = true
+edition.workspace = true
+description = "Headless review engine for patch series archived on public-inbox"
+
+[dependencies]
+serde = { version = "1", features = ["derive", "rc"] }
+
+[dev-dependencies]
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+serde_json = "1"
+
+[lints]
+workspace = true

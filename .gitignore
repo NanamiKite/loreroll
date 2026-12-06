@@ -1,0 +1,21 @@
+# Rust build & caches
+/target
+**/*.rs.bk
+
+# Ephemeral runtime & test artifacts
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.eml
+*.mbox
+/tmp/
+
+# Non-public notes, scratchpads & local agent artifacts
+/.local/
+/notes/
+/scratch/
+*.scratch.md
+*.draft.md
+REVIEW_LOG*.md
+AGENTS.md

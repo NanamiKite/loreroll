@@ -1,43 +1,15 @@
 //! Raw mail on its way to a series snapshot: quoting, MIME, charsets, flowed text, binding.
 
+mod common;
+
+use common::{load, mail, text};
 use loreroll_core::Error;
 use loreroll_core::mail::parse_mbox;
 use loreroll_core::model::{DiffLineId, FileStatus, LineKind, MsgId};
 use loreroll_core::series::{Binding, Thread};
 
-const SEPARATOR: &str = "From mboxrd@z Thu Jan  1 00:00:00 1970\n";
 const MINIMAL_PATCH: &str =
     "Do the thing.\n---\ndiff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1 +1,2 @@\n x\n+y\n";
-
-fn mbox(mails: &[String]) -> String {
-    mails
-        .iter()
-        .map(|mail| format!("{SEPARATOR}{mail}\n"))
-        .collect()
-}
-
-fn mail(headers: &[(&str, &str)], body: &str) -> String {
-    let mut text = String::new();
-    for (name, value) in headers {
-        text.push_str(&format!("{name}: {value}\n"));
-    }
-    text.push('\n');
-    text.push_str(body);
-    text
-}
-
-/// Joins body lines. Leading whitespace belongs to the content, so every line is written out
-/// in full instead of hiding it behind a string continuation.
-fn text(lines: &[&str]) -> String {
-    let mut text = lines.join("\n");
-    text.push('\n');
-    text
-}
-
-fn load(mails: &[String]) -> Result<Thread, Error> {
-    let bytes = mbox(mails);
-    Thread::new(parse_mbox(bytes.as_bytes())?)
-}
 
 fn series(thread: &Thread) -> Vec<loreroll_core::model::SeriesSnapshot> {
     let mut next_id = DiffLineId::FIRST;

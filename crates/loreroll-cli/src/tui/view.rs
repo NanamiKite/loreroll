@@ -15,8 +15,8 @@ pub const MIN_WIDTH: u16 = 24;
 pub const DIFF_TEXT: usize = 18;
 /// Columns before the text of a line of prose.
 pub const PROSE_TEXT: usize = 4;
-/// Columns before the text of a comment: its rule.
-pub const CARD_TEXT: usize = 2;
+/// Columns before the text of a comment: the mark and its rule.
+pub const CARD_TEXT: usize = 4;
 
 /// One selectable line of the column. An open card fills several screen lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

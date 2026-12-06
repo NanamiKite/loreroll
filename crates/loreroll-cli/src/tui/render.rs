@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use loreroll_core::model::{
     AnchorConfidence, AnchorReason, AnchorTarget, AnchoredComment, AnchoredThread, FileStatus,
@@ -165,6 +166,7 @@ pub fn row_lines<'t>(
     } else {
         "  ".into()
     };
+    let indent = spanned_width(std::slice::from_ref(&mark));
     let patch = thread
         .series
         .get(view.series())
@@ -190,8 +192,7 @@ pub fn row_lines<'t>(
             // The title is what the row is for. It keeps the room it needs, and the author
             // and the date give way when they would leave it less than a line's worth.
             let after = format!("  {} · {}", patch.author, date(patch.date));
-            let rest =
-                width.saturating_sub(spanned_width(std::slice::from_ref(&mark)) + width_of("── "));
+            let rest = width.saturating_sub(indent + width_of("── "));
             let spare = rest.saturating_sub(width_of(&after));
             let mut spans = vec![mark, dim("── ")];
             if spare >= MIN_TITLE_WIDTH {
@@ -207,7 +208,8 @@ pub fn row_lines<'t>(
                 MessageSection::Message => "commit message",
                 MessageSection::Notes => "notes",
             };
-            let used = PROSE_TEXT + width_of(label) + 1;
+            // The rule is one column wider than the text's, and a space follows the label.
+            let used = PROSE_TEXT + width_of(label) + 2;
             screen.push(vec![
                 mark,
                 dim("── "),
@@ -243,25 +245,22 @@ pub fn row_lines<'t>(
                 (FileStatus::Modified, true) => " (binary)",
                 (FileStatus::Modified, false) => "",
             };
-            screen.push(vec![
-                mark,
-                format!("diff --git a/{from} b/{}", file.path).cyan(),
-                dim(note),
-            ]);
+            // A path is never wrapped: where a line starts is what tells the files apart.
+            let room = width.saturating_sub(indent + width_of(note));
+            let text = cut(&format!("diff --git a/{from} b/{}", file.path), room).into_owned();
+            screen.push(vec![mark, text.cyan(), dim(note)]);
         }
         Row::Hunk(index, hunk) => {
             let Some(hunk) = file(index).and_then(|file| file.hunks.get(hunk)) else {
                 return Vec::new();
             };
-            screen.push(vec![
-                mark,
-                format!(
-                    "@@ -{},{} +{},{} @@ ",
-                    hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
-                )
-                .cyan(),
-                dimmed(hunk.section.as_deref().unwrap_or("")),
-            ]);
+            let head = format!(
+                "@@ -{},{} +{},{} @@ ",
+                hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+            );
+            let room = width.saturating_sub(indent + width_of(&head));
+            let section = cut(hunk.section.as_deref().unwrap_or(""), room).into_owned();
+            screen.push(vec![mark, head.cyan(), dimmed(section)]);
         }
         Row::Diff(index, hunk, line) => {
             let Some(line) = file(index)
@@ -330,12 +329,11 @@ fn card<'t>(
             .map(str::trim)
             .find(|line| !line.is_empty())
             .unwrap_or("");
-        let room = usize::from(width).saturating_sub(4 + width_of(who) + 2);
         head.push(dim("▸ "));
         head.push(who.to_string().bold());
         head.push(dim(": "));
-        head.push(Span::raw(cut(first, room)));
-        screen.push(head);
+        head.push(Span::raw(first));
+        screen.push(fit(head, usize::from(width)));
         return;
     }
     let (confidence, color) = match comment.anchor.confidence() {
@@ -357,14 +355,36 @@ fn card<'t>(
         AnchorTarget::Series { .. } => {}
         _ => {}
     }
-    screen.push(head);
+    screen.push(fit(head, usize::from(width)));
     for piece in wrap(&comment.text, usize::from(width) - CARD_TEXT) {
         screen.push(vec![dim("  │ "), Span::raw(piece)]);
     }
     screen.push(vec![
         dim("  ╰"),
-        dimmed("─".repeat(usize::from(width).saturating_sub(2))),
+        dimmed("─".repeat(usize::from(width).saturating_sub(3))),
     ]);
+}
+
+/// The spans as far as `width` cells reach. The one the line cuts through is cut itself, and
+/// ends in an ellipsis.
+fn fit<'a>(spans: Vec<Span<'a>>, width: usize) -> Vec<Span<'a>> {
+    let mut used = 0;
+    let mut kept = Vec::with_capacity(spans.len());
+    for mut span in spans {
+        let cells = width_of(span.content.as_ref());
+        if used + cells > width {
+            let room = width.saturating_sub(used);
+            if room > 0 {
+                let shown = cut(&span.content, room).into_owned();
+                span.content = shown.into();
+                kept.push(span);
+            }
+            break;
+        }
+        used += cells;
+        kept.push(span);
+    }
+    kept
 }
 
 /// Why a comment sits where it does, for the head of its card.
@@ -396,6 +416,53 @@ fn trailer_counts(series: &SeriesSnapshot) -> Vec<(&str, usize)> {
     tags.into_iter()
         .map(|(tag, values)| (tag, values.len()))
         .collect()
+}
+
+/// The thread with every control character but the line break and the tab written out.
+fn printable_thread(thread: &AnchoredThread) -> AnchoredThread {
+    fn written(text: &mut String) {
+        *text = printable(text);
+    }
+    fn named(author: &mut Arc<str>) {
+        *author = Arc::from(printable(author.as_ref()));
+    }
+
+    let mut thread = thread.clone();
+    for series in &mut thread.series {
+        written(&mut series.subject);
+        let trailers = series.trailers.iter_mut().chain(
+            series
+                .patches
+                .iter_mut()
+                .flat_map(|patch| patch.trailers.iter_mut()),
+        );
+        for trailer in trailers {
+            written(&mut trailer.tag);
+            written(&mut trailer.value);
+            named(&mut trailer.author);
+        }
+        for patch in &mut series.patches {
+            written(&mut patch.subject);
+            named(&mut patch.author);
+            patch.message.iter_mut().for_each(written);
+            patch.notes.iter_mut().for_each(written);
+            for file in &mut patch.files {
+                written(&mut file.path);
+                file.old_path.iter_mut().for_each(written);
+                for hunk in &mut file.hunks {
+                    hunk.section.iter_mut().for_each(written);
+                    for line in &mut hunk.lines {
+                        written(&mut line.text);
+                    }
+                }
+            }
+        }
+    }
+    for comment in &mut thread.comments {
+        named(&mut comment.author);
+        written(&mut comment.text);
+    }
+    thread
 }
 
 /// The text with every control character but the line break and the tab written out. Mail
@@ -489,6 +556,10 @@ fn bar<'t>(width: u16, mut left: Vec<Span<'t>>, right: Vec<Span<'t>>) -> Line<'t
 /// Every patch of the newest series as plain text, cards open: what the column shows, for a
 /// pipe or a file.
 pub fn dump(thread: &AnchoredThread, width: u16) -> String {
+    // What is measured is what is printed: a control character takes no room while the rows
+    // are cut, and is written out as several columns afterwards.
+    let thread = printable_thread(thread);
+    let thread = &thread;
     let mut view = View::new(thread);
     view.fold_cards(thread, false);
     let patches = thread
@@ -504,7 +575,7 @@ pub fn dump(thread: &AnchoredThread, width: u16) -> String {
         }
         for row in view.rows() {
             for line in row_lines(&view, thread, *row, false) {
-                let _ = writeln!(out, "{}", printable(&line.to_string()));
+                let _ = writeln!(out, "{line}");
             }
         }
     }
@@ -615,7 +686,7 @@ mod tests {
             [
                 "  ╭ Rev · 1970-01-01 · high (unique quote)".to_string(),
                 "  │ Needs a comment.".to_string(),
-                format!("  ╰{}", "─".repeat(78)),
+                format!("  ╰{}", "─".repeat(77)),
             ]
         );
         assert_eq!(
@@ -690,6 +761,53 @@ mod tests {
     }
 
     #[test]
+    fn every_row_is_as_wide_as_the_column_and_no_wider() {
+        let mut thread = fixture::thread();
+        // Long in every way a row can be.
+        let patch = &mut thread.series[0].patches[0];
+        patch.subject = "title ".repeat(40);
+        patch.author = Arc::from("author ".repeat(30));
+        patch.message[0] = "word ".repeat(60);
+        for file in &mut patch.files {
+            file.path = format!("drivers/{}", "very/".repeat(40));
+            for hunk in &mut file.hunks {
+                hunk.section = Some("static void probe(void) ".repeat(20));
+            }
+        }
+        thread.comments[0].author = Arc::from("someone ".repeat(20));
+        thread.comments[0].text = "a long sentence that keeps going ".repeat(20);
+
+        for wrapped in [false, true] {
+            for width in [24, 25, 40, 79, 80, 100, 120] {
+                let mut view = View::new(&thread);
+                if !wrapped {
+                    view.toggle_wrap(&thread);
+                }
+                view.layout(&thread, width, u16::MAX);
+                for (index, row) in view.rows().iter().enumerate() {
+                    for selected in [false, true] {
+                        for line in row_lines(&view, &thread, *row, selected) {
+                            let cells = spanned_width(&line.spans);
+                            // Cut short, a line of the patch or of the text is left to the
+                            // terminal. So is the indentation and the first word of a line
+                            // that are too wide to be told apart.
+                            let text = line.spans.last().map_or("", |span| span.content.as_ref());
+                            let indented =
+                                text.starts_with(' ') && !text.trim_start().contains(' ');
+                            let clipped = (!wrapped || indented)
+                                && matches!(row, Row::Line(..) | Row::Diff(..));
+                            assert!(
+                                clipped || cells <= usize::from(width),
+                                "width {width}, wrapped {wrapped}, row {index} {row:?}: {line}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_overview_counts_each_trailer_value_once() {
         let thread = fixture::thread();
         let view = page(&thread, 100);
@@ -728,6 +846,15 @@ mod tests {
         let shown = dump(&thread, 100);
         assert!(shown.contains("\\u{1b}]0;owned\\u{7} here"), "{shown:?}");
         assert!(!shown.contains('\u{1b}'), "{shown:?}");
+
+        // They are written out before anything is measured, so a row stays as wide as it
+        // was cut to be.
+        thread.series[0].patches[0].subject = "a\u{1b}".repeat(60);
+        thread.series[0].patches[0].author = Arc::from("x\u{7}".repeat(20));
+        thread.comments[0].text = "b\u{1f}".repeat(60);
+        let shown = dump(&thread, 100);
+        let widest = shown.lines().map(width_of).max();
+        assert_eq!(widest, Some(100), "{shown:?}");
     }
 
     #[test]

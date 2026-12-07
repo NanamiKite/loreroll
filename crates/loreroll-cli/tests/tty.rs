@@ -54,8 +54,9 @@ struct Session {
     shown: Arc<Mutex<String>>,
     /// The terminal's settings before the interface started.
     before: String,
-    /// The thread read through a file, kept as long as the interface runs.
-    kept: Option<TempDir>,
+    /// What is kept as long as the interface runs: a thread read from a file, the home of a
+    /// workbench.
+    kept: Vec<TempDir>,
 }
 
 #[allow(clippy::expect_used)]
@@ -76,7 +77,7 @@ impl Session {
         let path = kept.path().join("thread.mbox");
         std::fs::write(&path, thread).expect("the thread is written");
         let mut session = Self::started(&["open", "-"], Some(path), None);
-        session.kept = Some(kept);
+        session.kept.push(kept);
         session
     }
 
@@ -171,7 +172,7 @@ impl Session {
             keys,
             shown,
             before,
-            kept: None,
+            kept: Vec::new(),
         }
     }
 
@@ -1131,7 +1132,9 @@ fn unsent_in(
                 .map(|(name, value)| (String::from(*name), String::from(*value))),
         )
         .collect::<Vec<_>>();
-    let session = Session::started(&[], input, Some((repo.path(), &env)));
+    let mut session = Session::started(&[], input, Some((repo.path(), &env)));
+    // b4 and loreroll write under the home while the workbench runs: it goes with the session.
+    session.kept.push(home);
     assert!(
         session.shows_all(&["has not been sent yet"]),
         "the workbench is up:\n{}",

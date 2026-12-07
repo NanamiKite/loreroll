@@ -600,30 +600,9 @@ pub(crate) fn said(
     env: &BTreeMap<OsString, OsString>,
     patience: Duration,
 ) -> Result<Said, Error> {
-    let command = format!("{program} {}", args.join(" "));
-    let refused = |message: String| Error::Command {
-        command: command.clone(),
-        dir: dir.display().to_string(),
-        status: None,
-        message,
-    };
-    let mut command = Command::new(program);
+    let refused = |message: String| refusal(program, args, dir, message);
+    let mut command = started(program, args, dir, env);
     command
-        .args(args)
-        .current_dir(dir)
-        // Nothing here may stop to ask the person at the terminal, or wait on the network.
-        .env("GIT_TERMINAL_PROMPT", "0")
-        // A status asked in passing must not take the index lock from under the person's
-        // own git.
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_PAGER", "cat")
-        // A hook or a rebase names its repository in these; the one asked about is the one
-        // around `dir`.
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .envs(env)
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -688,6 +667,70 @@ pub(crate) fn said(
         status: status.code(),
         ..said_by(&out, &err, deadline.min(Instant::now() + GRACE))
     })
+}
+
+/// The program as loreroll starts one: in `dir`, with nothing around it naming another
+/// repository, and with `env` added to what the process has.
+fn started(
+    program: &str,
+    args: &[&str],
+    dir: &Path,
+    env: &BTreeMap<OsString, OsString>,
+) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(dir)
+        // Nothing here may stop to ask the person at the terminal, or wait on the network.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // A status asked in passing must not take the index lock from under the person's
+        // own git.
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_PAGER", "cat")
+        // A hook or a rebase names its repository in these; the one asked about is the one
+        // around `dir`.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .envs(env);
+    command
+}
+
+/// Why a program could not be run, in the shape every refusal of one has.
+fn refusal(program: &str, args: &[&str], dir: &Path, message: String) -> Error {
+    Error::Command {
+        command: format!("{program} {}", args.join(" ")),
+        dir: dir.display().to_string(),
+        status: None,
+        message,
+    }
+}
+
+/// Runs the program where the person sees it, with the terminal of whoever calls: for a
+/// program that talks to them, an editor. It is of the caller's own process group, so that
+/// the shell that runs the caller sees one job, and gives it the keyboard back when it is
+/// continued. It is waited for as long as it runs: none but the person is kept waiting.
+/// `Err` only when it could not be run or waited for. What comes back is its exit code, and
+/// `None` when a signal ended it.
+pub(crate) fn in_person(
+    program: &str,
+    args: &[&str],
+    dir: &Path,
+    env: &BTreeMap<OsString, OsString>,
+) -> Result<Option<i32>, Error> {
+    let mut child = started(program, args, dir, env)
+        .spawn()
+        .map_err(|error| refusal(program, args, dir, format!("could not be run: {error}")))?;
+    let status = child.wait().map_err(|error| {
+        refusal(
+            program,
+            args,
+            dir,
+            format!("could not be waited for: {error}"),
+        )
+    })?;
+    Ok(status.code())
 }
 
 /// How long what a program wrote is waited for once it ended.

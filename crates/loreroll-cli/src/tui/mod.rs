@@ -2090,6 +2090,7 @@ mod tests {
                 .to_vec(),
                 stdin: None,
                 cwd: PathBuf::from("/repo"),
+                env: std::collections::BTreeMap::new(),
                 risk: Risk::LocalMutate,
                 summary: String::from("adds them"),
             }],

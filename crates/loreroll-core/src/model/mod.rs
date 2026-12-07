@@ -80,6 +80,7 @@ pub enum MessageSection {
     Notes,
 }
 
+pub(crate) use self::action::shell_word;
 pub use self::action::{ActionPlan, ActionStep, Risk};
 pub use self::anchored::{
     Anchor, AnchorConfidence, AnchorReason, AnchorTarget, AnchoredComment, AnchoredThread,

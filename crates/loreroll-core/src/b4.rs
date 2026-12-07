@@ -1,5 +1,6 @@
 //! `b4` asked for what it alone knows of a branch, and for what it alone does to one.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -187,6 +188,7 @@ impl Trailers {
                 // Answered so, b4 only lists what it found.
                 stdin: Some(String::from("n\n")),
                 cwd,
+                env: BTreeMap::new(),
                 risk: Risk::ReadOnly,
                 summary: String::from(
                     "b4 trailers -u, declined: says which trailers the review collected",
@@ -196,6 +198,7 @@ impl Trailers {
                 argv: asked(false),
                 stdin: None,
                 cwd: worktree.to_path_buf(),
+                env: BTreeMap::new(),
                 risk: Risk::LocalMutate,
                 summary: String::from(
                     "b4 trailers -u: adds the trailers the review collected to the patches",

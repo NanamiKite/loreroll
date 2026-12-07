@@ -915,10 +915,10 @@ fn a_signal_with_the_box_of_trailers_up_takes_the_mailbox_with_it() {
     );
 }
 
-/// A `b4` ahead of the real one on the path that says nothing of the trailers for a long
-/// time: asking it is still going on when a session ends.
+/// A `b4` ahead of the real one on the path that, asked about `word`, says nothing for
+/// `seconds` and then fails: the asking is still going on when a session ends.
 #[allow(clippy::expect_used)]
-fn slow_b4() -> TempDir {
+fn slow_b4(word: &str, seconds: u64) -> TempDir {
     let real = std::env::var_os("PATH")
         .expect("a path")
         .to_string_lossy()
@@ -931,7 +931,7 @@ fn slow_b4() -> TempDir {
     std::fs::write(
         &shim,
         format!(
-            "#!/bin/sh\ncase \" $* \" in *' trailers '*) sleep 15; exit 1;; esac\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in *' {word} '*) sleep {seconds}; exit 1;; esac\nexec '{}' \"$@\"\n",
             real.display()
         ),
     )
@@ -944,7 +944,7 @@ fn slow_b4() -> TempDir {
 /// what `slow_b4` made, the directory the mailbox b4 reads is written to, and the session.
 #[allow(clippy::expect_used)]
 fn asking() -> (TempDir, TempDir, Session) {
-    let slow = slow_b4();
+    let slow = slow_b4("trailers", 15);
     let scratch = tempfile::tempdir().expect("a directory for what is written out");
     let path = format!(
         "{}:{}",
@@ -1423,6 +1423,60 @@ fn what_would_go_out_is_written_out_and_looked_over_before_anything_is_asked() {
     assert_eq!(ended.code, 0, "{}", ended.shown);
     assert!(ended.terminal_is_as_it_was);
 }
+
+#[test]
+fn quitting_while_b4_is_still_writing_the_messages_out_waits_for_it_and_leaves_nothing() {
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let slow = slow_b4("send", 3);
+    let path = format!(
+        "{}:{}",
+        slow.path().display(),
+        std::env::var("PATH").expect("a path")
+    );
+    let repo = repository::repo(&letter(&["To: Series List <series@example.org>"]), true);
+    repository::checkout(repo.path(), "b4/probe");
+    let (scratch, mut session) = unsent(&repo, &[("PATH", &path)]);
+
+    // The tab of what would go out has b4 write the messages out, into a room that is there
+    // while b4 writes.
+    session.press(b"p");
+    session.press(b"\t");
+    session.press(b"\t");
+    assert!(
+        session.shows_all(&["b4 is writing the messages out"]),
+        "b4 is writing:\n{}",
+        screen(&session)
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while nothing_left(&scratch) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !nothing_left(&scratch),
+        "the room b4 writes into is there while it writes"
+    );
+
+    // The workbench ends only once b4 ended: the room goes with the work that made it.
+    session.press(b"q");
+    session.press(b"q");
+    let quitting = Instant::now();
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert!(
+        quitting.elapsed() >= Duration::from_secs(2),
+        "the workbench waited for b4: {} ms",
+        quitting.elapsed().as_millis()
+    );
+    assert_eq!(ended.code, 0, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+    assert!(
+        nothing_left(&scratch),
+        "the room b4 wrote into goes with the workbench"
+    );
+}
+
 #[test]
 fn a_state_file_that_cannot_be_opened_is_said_before_the_terminal_is_taken() {
     let repo = repository::repo(repository::COVER_UNSENT, false);
@@ -1488,8 +1542,10 @@ fn sending_is_asked_of_the_terminal_first_and_b4_asks_once_more() {
         .expect("git runs");
     assert!(configured.success());
     let home = tempfile::tempdir().expect("a home");
+    let scratch = tempfile::tempdir().expect("a directory for what is written out");
     let surroundings = [
         ("HOME", home.path().display().to_string()),
+        ("TMPDIR", scratch.path().display().to_string()),
         ("GIT_CONFIG_GLOBAL", String::from("/dev/null")),
         ("GIT_CONFIG_NOSYSTEM", String::from("1")),
     ];
@@ -1531,6 +1587,10 @@ fn sending_is_asked_of_the_terminal_first_and_b4_asks_once_more() {
     );
     assert!(ended.terminal_is_as_it_was);
     assert!(tags().is_empty());
+    assert!(
+        nothing_left(&scratch),
+        "what was written out goes with the command that wrote it"
+    );
 
     // Answered yes: b4 runs, and asks once more before anything leaves. Said no there too.
     let mut session = asked_in(
@@ -1548,7 +1608,30 @@ fn sending_is_asked_of_the_terminal_first_and_b4_asks_once_more() {
     session.press(b"\x03");
     let ended = session.end("");
 
-    assert_ne!(ended.code, 0, "{}", ended.shown);
+    // The break is b4's: the command ends as on a break of its own, and what was written out
+    // went with it.
+    assert_eq!(ended.code, 130, "{}", ended.shown);
     assert!(ended.terminal_is_as_it_was);
     assert!(tags().is_empty(), "no version was sent");
+    assert!(
+        nothing_left(&scratch),
+        "what was written out goes with the command, cut short as it was"
+    );
+
+    // A break typed at the question of the command's own ends it the same way.
+    let mut session = asked_in(
+        repo.path(),
+        &["send", "--reflect", "--no-sign"],
+        &surroundings,
+    );
+    assert!(asking(&session), "{}", screen(&session));
+    session.press(b"\x03");
+    let ended = session.end("");
+    assert_eq!(ended.code, 130, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+    assert!(tags().is_empty(), "no version was sent");
+    assert!(
+        nothing_left(&scratch),
+        "what was written out goes with the command, cut short as it was"
+    );
 }

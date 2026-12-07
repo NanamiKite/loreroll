@@ -12,20 +12,23 @@ use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use loreroll_core::Error;
 use loreroll_core::action;
-use loreroll_core::b4::Collected;
+use loreroll_core::b4::Refusal;
 use loreroll_core::cover;
 use loreroll_core::editor;
 use loreroll_core::git::{Git, Said};
 use loreroll_core::local::{self, Series};
 use loreroll_core::lore::{Cache, LoadInfo, LoreClient, Revalidate, load};
-use loreroll_core::model::{ActionPlan, ActionStep, AnchoredThread, MsgId, ThreadOrigin};
+use loreroll_core::model::{ActionPlan, ActionStep, AnchoredThread, LoreLocator, ThreadOrigin};
 use loreroll_core::preflight;
-use loreroll_core::review::{self, Sources};
+use loreroll_core::review::{self, Mailbox, Sources};
 use loreroll_core::send::{self, Whom};
 use loreroll_core::store::Store;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+use signal_hook::iterator::Signals;
 use tui::render::printable;
 
 use args::{Bench, Check, Command, EditCover, Open, Send, Status, Trailers};
@@ -286,34 +289,48 @@ fn read_series(series: &Series, sources: &Sources<'_>) -> Result<report::Read, F
 /// Asks b4 what the review of the version a series sent last collected, and has it add the
 /// trailers when `--apply` is given: as JSON when asked for, as text otherwise.
 fn show_trailers(asked: Trailers) -> ExitCode {
-    let AskedOf {
-        branch,
+    let ToAsk {
+        git,
+        series,
         version,
-        msgid,
-        collected,
+        where_at,
+        mailbox,
     } = match asked_of(&asked) {
-        Ok(asked_of) => asked_of,
+        Ok(to_ask) => to_ask,
         Err(failure) => return complain(&failure),
     };
-    let told = report::Trailers::of(&branch, version, &msgid, &collected);
-    tell(asked.json, || told.json(), told.text())
+    // b4 reads the mail from a room of the command's, and with --apply rewrites the commits:
+    // a signal that lands meanwhile is answered once b4 ended and the room went with it.
+    let held = match Held::off() {
+        Ok(held) => held,
+        Err(failure) => return complain(&failure),
+    };
+    let told = review::trailers(&series, &mailbox, &git, asked.apply).map(|collected| {
+        let told = report::Trailers::of(&series.branch, version, &where_at.msgid, &collected);
+        tell(asked.json, || told.json(), told.text())
+    });
+    drop(mailbox);
+    held.answer(told.unwrap_or_else(|failure| complain(&failure.into())))
 }
 
-/// What was asked of b4, and what it came to.
-struct AskedOf {
-    branch: String,
+/// What the trailers are asked of b4 from.
+struct ToAsk {
+    git: Git,
+    series: Series,
+    /// The version whose review collected them.
     version: u32,
-    msgid: MsgId,
-    collected: Collected,
+    where_at: LoreLocator,
+    /// The mail of its thread, written out where b4 reads it.
+    mailbox: Mailbox,
 }
 
-/// Asks b4 about the trailers of the series `branch` names, or of the one committed to last:
-/// which it would add, or — with `apply` — has it add them.
-fn asked_of(asked: &Trailers) -> Result<AskedOf, Failure> {
+/// Finds the series `branch` names, or the one committed to last, and writes the thread of
+/// the version it sent last out where b4 reads it.
+fn asked_of(asked: &Trailers) -> Result<ToAsk, Failure> {
     let cache = cache_for(&asked.cache_dir)?;
     let git = Git::at(&std::env::current_dir()?)?;
     let workspace = local::find(&git)?;
-    let series = the_series(&workspace, asked.branch.as_deref())?;
+    let series = the_series(&workspace, asked.branch.as_deref())?.clone();
     // b4 reads the trailers from the thread of the version sent last.
     let version = series.last_sent().ok_or_else(|| {
         Failure::Said(format!(
@@ -332,13 +349,18 @@ fn asked_of(asked: &Trailers) -> Result<AskedOf, Failure> {
         &mut |_| {},
     )?;
     let mailbox = review::mailbox(&cache, &where_at)?;
-    let collected = review::trailers(series, &mailbox, &git, asked.apply)?;
-    Ok(AskedOf {
-        branch: series.branch.clone(),
+    Ok(ToAsk {
+        git,
+        series,
         version,
-        msgid: where_at.msgid,
-        collected,
+        where_at,
+        mailbox,
     })
+}
+
+/// Why b4 could not do what was asked of the series on `branch`, said of that branch.
+fn refused_of(branch: &str, refusal: Refusal) -> Failure {
+    Failure::Said(format!("{branch}: {refusal}"))
 }
 
 /// Asks b4 what the checker said of the patches of a series, and tells of it: as JSON when
@@ -350,7 +372,7 @@ fn show_check(asked: Check) -> ExitCode {
     };
     let checked = match preflight::check(&git, &series) {
         Ok(checked) => checked,
-        Err(refusal) => return complain(&Failure::Said(refusal.to_string())),
+        Err(refusal) => return complain(&refused_of(&series.branch, refusal)),
     };
     let told = report::Check::of(&series, &checked);
     tell(asked.json, || told.json(), told.text())
@@ -359,6 +381,17 @@ fn show_check(asked: Check) -> ExitCode {
 /// Tells whom the cover letter of a series names; has b4 collect into the letter, and opens
 /// it in the editor, as asked for: as JSON when asked, as text otherwise.
 fn edit_cover(asked: EditCover) -> ExitCode {
+    // b4 rewrites the letter, and the editor has the terminal: a signal that lands meanwhile
+    // is theirs, and is answered once the command is done.
+    let held = match Held::off() {
+        Ok(held) => held,
+        Err(failure) => return complain(&failure),
+    };
+    let code = edited_cover(asked);
+    held.answer(code)
+}
+
+fn edited_cover(asked: EditCover) -> ExitCode {
     let branch = asked.branch.clone();
     let (git, series) = match series_at(branch.as_deref()) {
         Ok(found) => found,
@@ -370,7 +403,7 @@ fn edit_cover(asked: EditCover) -> ExitCode {
     if asked.collect {
         let plan = match cover::collect(&series) {
             Ok(plan) => plan,
-            Err(refusal) => return complain(&Failure::Said(refusal.to_string())),
+            Err(refusal) => return complain(&refused_of(&series.branch, refusal)),
         };
         match ran(&plan, git.environment()) {
             Ok(words) => said.push(words),
@@ -381,7 +414,7 @@ fn edit_cover(asked: EditCover) -> ExitCode {
     if asked.edit {
         let step = match cover::edit(&series, &editor) {
             Ok(step) => step,
-            Err(refusal) => return complain(&Failure::Said(refusal.to_string())),
+            Err(refusal) => return complain(&refused_of(&series.branch, refusal)),
         };
         if let Err(failure) = at_terminal(&step, git.environment()) {
             return complain(&failure);
@@ -406,46 +439,59 @@ fn edit_cover(asked: EditCover) -> ExitCode {
 /// only where the terminal is asked first: as JSON when asked, as text otherwise. Nothing is
 /// sent with `--json`.
 fn send_series(asked: Send) -> ExitCode {
-    let (git, series) = match series_at(asked.branch.as_deref()) {
-        Ok(found) => found,
+    // From the room b4 writes into to b4 asking on the terminal, a signal that lands is held
+    // off: it is answered once what the command holds went with it.
+    let mut held = match Held::off() {
+        Ok(held) => held,
         Err(failure) => return complain(&failure),
     };
-    let preview = match send::preview(&git, &series, asked.sign) {
-        Ok(preview) => preview,
-        Err(refusal) => return complain(&Failure::Said(refusal.to_string())),
+    let (git, series) = match series_at(asked.branch.as_deref()) {
+        Ok(found) => found,
+        Err(failure) => return held.answer(complain(&failure)),
     };
-    let told = match report::Preview::of(&series, &preview, asked.sign) {
+    let code = written_out(&asked, &git, &series, &mut held);
+    held.answer(code)
+}
+
+fn written_out(asked: &Send, git: &Git, series: &Series, held: &mut Held) -> ExitCode {
+    // Sent from nowhere but the terminal, where what goes out is seen and said so: said
+    // before b4 is asked to write anything out.
+    if asked.whom.is_some() && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
+        return complain(&Failure::Said(String::from(
+            "sending needs the terminal, to ask first: nothing was sent. `loreroll send` \
+             shows the messages as they would go out, and sends nothing",
+        )));
+    }
+    let preview = match send::preview(git, series, asked.sign) {
+        Ok(preview) => preview,
+        Err(refusal) => return complain(&refused_of(&series.branch, refusal)),
+    };
+    let told = match report::Preview::of(series, &preview, asked.sign) {
         Ok(told) => told,
         Err(error) => return complain(&error.into()),
     };
     let Some(whom) = asked.whom else {
         return tell(asked.json, || told.json(), told.text());
     };
-    // Sent from nowhere but the terminal, where what goes out is seen and said so.
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return complain(&Failure::Said(String::from(
-            "sending needs the terminal, to ask first: nothing was sent. `loreroll send` \
-             shows the messages as they would go out, and sends nothing",
-        )));
-    }
-    let step = match send::step(&series, whom, asked.sign) {
+    let step = match send::step(series, whom, asked.sign) {
         Ok(step) => step,
-        Err(refusal) => return complain(&Failure::Said(refusal.to_string())),
+        Err(refusal) => return complain(&refused_of(&series.branch, refusal)),
     };
     let goes_to = match whom {
         Whom::Myself => "you alone",
         Whom::Everyone => "everyone they are addressed to",
     };
-    let mut out = io::stdout().lock();
-    let _ = writeln!(
-        out,
-        "{}\n\nThey go to {goes_to}:\n    {}\n\nb4 asks once more before anything leaves.\nSend? [y/N] ",
-        told.listed(),
-        step.shown()
-    );
-    let _ = out.flush();
-    let mut answer = String::new();
-    if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "y" {
+    {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(
+            out,
+            "{}\n\nThey go to {goes_to}:\n    {}\n\nb4 asks once more before anything leaves.\nSend? [y/N] ",
+            told.listed(),
+            step.shown()
+        );
+        let _ = out.flush();
+    }
+    if !said_yes(held) {
         return complain(&Failure::Said(String::from("nothing was sent")));
     }
     match action::send(&step, git.environment()) {
@@ -453,6 +499,71 @@ fn send_series(asked: Send) -> ExitCode {
         Ok(status) => complain(&ended_with(&step, status, "")),
         Err(error) => complain(&error.into()),
     }
+}
+
+/// The signals that end the program, held off while b4 has the terminal or rewrites the
+/// branch: a break typed there is b4's, and the program ends with the signal's number once
+/// b4 ended and what the command holds went with it. Once held they stay held: signal-hook
+/// puts no default back, so `answer` is what ends the command.
+struct Held {
+    signals: Signals,
+    /// The first that came, once one did.
+    signal: Option<i32>,
+}
+
+impl Held {
+    fn off() -> Result<Self, Failure> {
+        Ok(Self {
+            signals: Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM])?,
+            signal: None,
+        })
+    }
+
+    /// Whether one came since they were held off.
+    fn came(&mut self) -> bool {
+        if self.signal.is_none() {
+            self.signal = self.signals.pending().next();
+        }
+        self.signal.is_some()
+    }
+
+    /// How the command ends: with `code`, or with the number of a signal that came, as the
+    /// program would have ended by it.
+    fn answer(mut self, code: ExitCode) -> ExitCode {
+        let signal = self.signals.pending().next().or(self.signal);
+        if let Some(signal) = signal {
+            let _ = io::stdout().flush();
+            std::process::exit(128 + signal);
+        }
+        code
+    }
+}
+
+/// Whether a line saying `y` was typed on the terminal. The signals are held off while the
+/// line is waited for, as b4 is about to have the terminal: one that comes ends the wait.
+fn said_yes(held: &mut Held) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let stdin = io::stdin();
+    let mut typed = [PollFd::new(&stdin, PollFlags::IN)];
+    let Ok(until) = Timespec::try_from(Duration::from_millis(100)) else {
+        return false;
+    };
+    while !held.came() {
+        if let Err(error) = poll(&mut typed, Some(&until)) {
+            // Interrupted, the terminal is asked again; anything else ends the waiting.
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if !typed[0].revents().contains(PollFlags::IN) {
+            continue;
+        }
+        let mut answer = String::new();
+        return io::stdin().read_line(&mut answer).is_ok() && answer.trim() == "y";
+    }
+    false
 }
 
 /// The series `branch` names in the repository around the current directory — the one

@@ -253,9 +253,10 @@ fn session(
     // ending anyway.
     let leaving = Leaving(Arc::clone(&posted));
     let outcome = shown(&mut terminal, &keys, &rx, &mut app);
-    // b4 let to rewrite the commits is waited for: ended halfway it would leave the branch
-    // between two states, and what it came to would be lost with the session.
-    let unadded = if app.rewriting() {
+    // b4 let to rewrite the commits, or to write into a room of the job's, is waited for:
+    // ended with the session, the one would leave the branch between two states, and the
+    // other the room behind.
+    let unadded = if app.waits_for_b4() {
         drop(app);
         let _ = worker.join();
         unadded(&rx)
@@ -658,6 +659,16 @@ impl Job {
         }
     }
 
+    /// Whether the session waits for it at its end. b4 rewrites the commits of the branch, or
+    /// writes into a room of the job's: ended with the session, the one would leave the
+    /// branch between two states, and the other the room behind.
+    fn whole(&self) -> bool {
+        matches!(
+            self,
+            Self::Trailers { apply: true, .. } | Self::Cover { .. } | Self::WriteOut { .. }
+        )
+    }
+
     /// Does it on the worker's thread. Whatever comes of it, a panic included, is one message:
     /// the interface must not be left waiting for news that never comes.
     fn run(self, tx: &Sender<Message>, client: &LoreClient, cache: Option<&Cache>) {
@@ -1012,8 +1023,9 @@ struct App {
     sheet: Sheet,
     /// The worker's queue.
     worker: Sender<Job>,
-    /// The jobs still out, the last given last.
-    out: Vec<&'static str>,
+    /// The jobs still out, the last given last, each with whether the session waits for it
+    /// at its end.
+    out: Vec<(&'static str, bool)>,
     /// The review the page is about, when it is about one: a series' branch and a version.
     about: Option<(String, u32)>,
     /// Whether a thread the cache holds is asked about again.
@@ -1031,9 +1043,6 @@ struct App {
     flight: Option<Flight>,
     /// What goes on once the step running before the person came back.
     after: Option<After>,
-    /// b4 is rewriting the commits of the series: what it comes to is not lost with the
-    /// session.
-    rewriting: bool,
     /// The room of the mailbox for b4, which the thread that ends the session takes away.
     posted: Arc<Mutex<Posted>>,
 }
@@ -1081,7 +1090,6 @@ impl App {
             offer: None,
             flight: None,
             after: None,
-            rewriting: false,
             posted,
         };
         app.give(first);
@@ -1126,24 +1134,25 @@ impl App {
     /// What the worker is doing, when it is doing something: the job it took first, the
     /// others waiting behind it.
     fn busy(&self) -> Option<String> {
-        self.out.first().map(|what| format!("{what}…"))
+        self.out.first().map(|(what, _)| format!("{what}…"))
     }
 
-    /// Whether b4 is rewriting the commits of the series.
-    fn rewriting(&self) -> bool {
-        self.rewriting
+    /// Whether a job is out that the session waits for at its end: b4 rewriting the commits
+    /// of the series, or writing into a room of the job's.
+    fn waits_for_b4(&self) -> bool {
+        self.out.iter().any(|(_, whole)| *whole)
     }
 
     /// Gives the job to the worker, and the status line something to say of it.
     fn give(&mut self, job: Job) {
-        self.out.push(job.what());
+        let whole = job.whole();
+        self.out.push((job.what(), whole));
         let _ = self.worker.send(job);
     }
 
     /// Takes the job the worker reported on as done.
     fn done(&mut self) {
         self.out.pop();
-        self.rewriting = false;
         if self.out.is_empty() {
             // Until the reader asks again, a thread the cache holds is asked about only
             // once its copy is stale.
@@ -1161,7 +1170,7 @@ impl App {
             *note = format!("{said}…");
         }
         if let Some(out) = self.out.first_mut() {
-            *out = said;
+            out.0 = said;
         }
     }
 
@@ -1511,7 +1520,6 @@ impl App {
             apply: true,
         };
         self.give(job);
-        self.rewriting = true;
     }
 
     /// Scrolls what the box over the page says.
@@ -1524,7 +1532,7 @@ impl App {
     /// Takes the room of the mailbox back once b4 is not adding: the offer is over, or the
     /// box was closed. While b4 adds it reads the mail, and the room stays until it is done.
     fn clear_room(&mut self) {
-        if !self.rewriting {
+        if !self.waits_for_b4() {
             self.posted
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1685,8 +1693,6 @@ impl App {
         if let Some(flight) = &mut self.flight {
             flight.remark = None;
         }
-        // b4 rewrites the letter, and every commit after it: not to be cut short.
-        self.rewriting = true;
         self.give(Job::Cover {
             dir,
             series: Box::new(series),
@@ -3398,7 +3404,7 @@ mod tests {
             matches!(given.try_recv(), Ok(Job::Cover { did: Letter::Collect, dir, .. }) if dir == Path::new("/repo"))
         );
         assert!(
-            app.rewriting(),
+            app.waits_for_b4(),
             "b4 rewrites the commits: it is not to be cut short"
         );
         on_key(&mut app, pressed(KeyCode::Enter));
@@ -3414,7 +3420,7 @@ mod tests {
         ))
         .expect("the answer arrives");
         assert!(matches!(inbox(&rx, &mut app), Ok(None)));
-        assert!(!app.rewriting());
+        assert!(!app.waits_for_b4());
         assert!(
             matches!(given.try_recv(), Ok(Job::Survey { .. })),
             "what the branch says is read again"
@@ -3478,7 +3484,7 @@ mod tests {
         assert!(matches!(inbox(&rx, &mut app), Ok(None)));
         assert_eq!(given.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(remark(&app).as_deref(), Some(refused));
-        assert!(!app.rewriting());
+        assert!(!app.waits_for_b4());
 
         // The panel goes with the series.
         tx.send(Message::Surveyed(Box::new(Ok((

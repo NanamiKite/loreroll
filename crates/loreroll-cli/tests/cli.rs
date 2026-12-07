@@ -1119,6 +1119,20 @@ echo 'a.c:2: WARNING: missing a blank line after declarations'
         text(&elsewhere.stderr),
         "loreroll: no series b4 prep manages is on a branch named `b4/elsewhere`\n"
     );
+
+    // A series checked out nowhere is refused as `trailers` refuses it, said of its branch,
+    // with `--json` too.
+    let sent = repository::repo(COVER_SENT, true);
+    for asked in [&["check"][..], &["check", "--json"][..]] {
+        let refused = run_from(sent.path(), asked, &[], &env);
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(refused.stdout.is_empty(), "{}", text(&refused.stdout));
+        assert_eq!(
+            text(&refused.stderr),
+            "loreroll: b4/probe: is checked out in no work tree, and `b4` works on a branch \
+             where it is checked out\n"
+        );
+    }
 }
 
 #[test]

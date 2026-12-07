@@ -10,7 +10,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -494,7 +494,7 @@ fn written_out(asked: &Send, git: &Git, series: &Series, held: &mut Held) -> Exi
     if !said_yes(held) {
         return complain(&Failure::Said(String::from("nothing was sent")));
     }
-    match action::send(&step, git.environment()) {
+    match action::send(&step, git.environment(), Stdio::inherit()) {
         Ok(Some(0)) => ExitCode::SUCCESS,
         Ok(status) => complain(&ended_with(&step, status, "")),
         Err(error) => complain(&error.into()),
@@ -595,7 +595,7 @@ pub(crate) fn ran(
 /// The step run where the person sees it, an editor: its terminal is where it says all it
 /// has to, and nothing is taken down here. It ended with anything but 0 is the failure.
 fn at_terminal(step: &ActionStep, env: &BTreeMap<OsString, OsString>) -> Result<String, Failure> {
-    match action::in_person(step, env)? {
+    match action::in_person(step, env, Stdio::inherit())? {
         Some(0) => Ok(String::new()),
         status => Err(ended_with(step, status, "")),
     }

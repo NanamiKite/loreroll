@@ -1108,16 +1108,30 @@ sed -i '1s/.*/\\tint ret = 0;/' \"$2\"
 /// once the page is up.
 #[allow(clippy::expect_used)]
 fn unsent(repo: &TempDir, more: &[(&str, &str)]) -> (TempDir, Session) {
+    unsent_in(repo, more, None)
+}
+
+/// The same, with the workbench's standard input fed from the file `input`, as a shell's `<`
+/// leaves it: the keys come from the terminal all the same.
+#[allow(clippy::expect_used)]
+fn unsent_in(
+    repo: &TempDir,
+    more: &[(&str, &str)],
+    input: Option<std::path::PathBuf>,
+) -> (TempDir, Session) {
     let home = tempfile::tempdir().expect("a home");
     let scratch = tempfile::tempdir().expect("a directory for what is written out");
-    let mut surroundings = surroundings("http://127.0.0.1:9", home.path().to_str().expect("text"));
-    surroundings.push(("TMPDIR", scratch.path().display().to_string()));
-    let surroundings = surroundings
+    let mut around = surroundings("http://127.0.0.1:9", home.path().to_str().expect("text"));
+    around.push(("TMPDIR", scratch.path().display().to_string()));
+    let env = around
         .iter()
-        .map(|(name, value)| (*name, value.as_str()))
-        .chain(more.iter().copied())
+        .map(|(name, value)| (String::from(*name), value.clone()))
+        .chain(
+            more.iter()
+                .map(|(name, value)| (String::from(*name), String::from(*value))),
+        )
         .collect::<Vec<_>>();
-    let session = Session::in_dir(repo.path(), &surroundings);
+    let session = Session::started(&[], input, Some((repo.path(), &env)));
     assert!(
         session.shows_all(&["has not been sent yet"]),
         "the workbench is up:\n{}",
@@ -1477,6 +1491,84 @@ fn quitting_while_b4_is_still_writing_the_messages_out_waits_for_it_and_leaves_n
         nothing_left(&scratch),
         "the room b4 wrote into goes with the workbench"
     );
+}
+
+#[test]
+fn b4_is_answered_on_the_terminal_when_the_workbench_reads_its_standard_input_from_somewhere_else()
+{
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let repo = repository::repo(&letter(&["To: Series List <series@example.org>"]), true);
+    repository::checkout(repo.path(), "b4/probe");
+    // The series has somewhere to go, so that b4 comes to its own question.
+    said_in(
+        repo.path(),
+        &[
+            "config",
+            "b4.send-series-to",
+            "Series List <series@example.org>",
+        ],
+    );
+    let tags = || said_in(repo.path(), &["tag", "-l"]);
+    // As a shell starts it, `< /dev/null`: the keys come from the terminal all the same.
+    let (scratch, mut session) = unsent_in(&repo, &[], Some(std::path::PathBuf::from("/dev/null")));
+    session.press(b"p");
+    session.press(b"\t");
+    session.press(b"\t");
+    assert!(
+        session.shows_all(&["b4 wrote nothing:", "S has b4 not sign"]),
+        "b4 could not sign:\n{}",
+        screen(&session)
+    );
+    session.press(b"S");
+    assert!(
+        session.shows_all(&[
+            "1 message as they would go out",
+            "0001-frobnicator-check-the-return-value.eml",
+        ]),
+        "the messages are listed:\n{}",
+        screen(&session)
+    );
+
+    // The second yes has b4 send from the terminal, where it asks once more. It waits for the
+    // answer there: on a standard input at its end it would have read nothing, and ended at
+    // once.
+    session.press(b"s");
+    session.press(b"y");
+    session.press(b"y");
+    assert!(
+        session.shows("Ctrl-C to abort"),
+        "b4 asks once more on the terminal:\n{}",
+        screen(&session)
+    );
+    thread::sleep(Duration::from_millis(1500));
+    assert!(
+        session.comes_to(
+            &["Ctrl-C to abort"],
+            &["Traceback", "`b4 send --reflect --no-sign` in "]
+        ),
+        "b4 waits for what the terminal says:\n{}",
+        screen(&session)
+    );
+    session.press(b"\x03");
+    assert!(
+        session.shows_all(&["`b4 send --reflect --no-sign` in "]),
+        "the panel is back, and says how b4 ended:\n{}",
+        screen(&session)
+    );
+    assert!(tags().is_empty(), "nothing was sent");
+    assert!(
+        nothing_left(&scratch),
+        "what was written out goes with the work that wrote it"
+    );
+
+    session.press(b"q");
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert_eq!(ended.code, 0, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
 }
 
 #[test]

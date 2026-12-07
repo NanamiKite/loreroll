@@ -14,6 +14,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::panic;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -365,10 +366,16 @@ fn before_the_person(
 ) -> Result<(), Failure> {
     restore();
     WITH_THE_PERSON.store(true, Ordering::Relaxed);
+    // The step reads what the person answers where the keys come from: the terminal, and not
+    // the program's own standard input, which a shell may have sent elsewhere.
+    let stdin = match &keys.tty {
+        Some(tty) => Stdio::from(tty.try_clone()?),
+        None => Stdio::inherit(),
+    };
     let answer = if before.sends {
-        action::send(&before.step, &before.env)
+        action::send(&before.step, &before.env, stdin)
     } else {
-        action::in_person(&before.step, &before.env)
+        action::in_person(&before.step, &before.env, stdin)
     };
     WITH_THE_PERSON.store(false, Ordering::Relaxed);
     app.came_back(before, answer);

@@ -232,7 +232,12 @@ fn the_step_that_sends_is_shown_as_it_runs_and_never_runs_unconfirmed() {
         "a plan sends no mail"
     );
     assert!(
-        action::in_person(&to_everyone, git.environment()).is_err(),
+        action::in_person(
+            &to_everyone,
+            git.environment(),
+            std::process::Stdio::inherit()
+        )
+        .is_err(),
         "it sends mail"
     );
 }

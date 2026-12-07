@@ -731,18 +731,21 @@ fn refusal(program: &str, args: &[&str], dir: &Path, message: String) -> Error {
 }
 
 /// Runs the program where the person sees it, with the terminal of whoever calls: for a
-/// program that talks to them, an editor. It is of the caller's own process group, so that
-/// the shell that runs the caller sees one job, and gives it the keyboard back when it is
-/// continued. It is waited for as long as it runs: none but the person is kept waiting.
-/// `Err` only when it could not be run or waited for. What comes back is its exit code, and
-/// `None` when a signal ended it.
+/// program that talks to them, an editor. It reads what the person answers on `stdin`, the
+/// terminal as the caller has it. It is of the caller's own process group, so that the shell
+/// that runs the caller sees one job, and gives it the keyboard back when it is continued.
+/// It is waited for as long as it runs: none but the person is kept waiting. `Err` only when
+/// it could not be run or waited for. What comes back is its exit code, and `None` when a
+/// signal ended it.
 pub(crate) fn in_person(
     program: &str,
     args: &[&str],
     dir: &Path,
     env: &BTreeMap<OsString, OsString>,
+    stdin: Stdio,
 ) -> Result<Option<i32>, Error> {
     let mut child = started(program, args, dir, env)
+        .stdin(stdin)
         .spawn()
         .map_err(|error| refusal(program, args, dir, format!("could not be run: {error}")))?;
     let status = child.wait().map_err(|error| {

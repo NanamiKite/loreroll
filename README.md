@@ -225,7 +225,7 @@ Completely finished after 0.02 seconds.
 To open the letter in the editor: `loreroll edit-cover --edit b4/probe`.
 ```
 
-With `--edit`, `b4 prep --edit-cover` opens the letter in the editor, with the terminal to it. The editor is the one `core.editor` names in the repository, else `EDITOR`, else `vi`; it is handed to `b4` through git's configuration for that one run, and nothing is written to any configuration. What `b4` says of it is said on the terminal by `b4` itself and taken down nowhere; once the editor ended, the list is printed as the letter is then. With both, `b4` collects first and the editor opens after.
+With `--edit`, `b4 prep --edit-cover` opens the letter in the editor, with the terminal to it. The editor is the one `core.editor` names in the repository, else `EDITOR`, else `vi`; it is handed to `b4` through git's configuration for that one run, and nothing is written to any configuration. A `GIT_CONFIG_*` the person exported stays whole: the editor is added to it, numbered after their entries, and being numbered last is the one git goes by. What `b4` says of it is said on the terminal by `b4` itself and taken down nowhere; once the editor ended, the list is printed as the letter is then. With both, `b4` collects first and the editor opens after.
 
 Both are offered only when the branch is checked out in a work tree; without one the letter is told of all the same. With `--collect` or `--edit`, a work tree that has changes not committed is refused by `b4` itself, and the exit code is 1. With `--collect` the sentence names the command as it ran and says what `b4` said of it:
 
@@ -301,7 +301,7 @@ The tab of what would go out has `b4` write the messages out, as `send` does, in
 
 `s` asks, in a box over the panel, whether anything goes out. Two commands stand in it, `to you alone` over `b4 send --reflect` and `to everyone` over `b4 send`, each with `--no-sign` when `b4` was asked not to sign; the mark is on the first. `Tab` moves the mark, and `c` copies the command under the mark through the terminal. `y` asks once more, and a second `y` has `b4` send from the terminal, where `b4` asks once more itself; any other key sends nothing. Nothing is sent that was not written out and looked over first.
 
-A break (`Ctrl+C`) typed while the editor or `b4` has the terminal is theirs: the workbench goes on. Ending the workbench while `b4` is rewriting the letter waits for `b4`, as it does for the trailers.
+A break (`Ctrl+C`) typed while the editor or `b4` has the terminal is theirs: the workbench goes on. Ending the workbench while `b4` is rewriting the letter waits for `b4`, as it does for the trailers. The editor and `b4` read what the person answers on the terminal, whatever loreroll's standard input is: a workbench started with it redirected, as `loreroll < /dev/null`, is answered on the terminal all the same.
 
 ### Keys
 

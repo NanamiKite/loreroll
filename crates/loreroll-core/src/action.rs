@@ -2,7 +2,8 @@
 //! only where the person can answer, through [`send`].
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::process::Stdio;
 use std::time::Duration;
 
 use crate::Error;
@@ -90,13 +91,16 @@ pub fn carry_through(
 
 /// Runs the step where the person sees it, with the terminal of whoever calls: for a program
 /// that talks to them, an editor. The caller gives the terminal up before and takes it back
-/// after. It is waited for as long as it runs, and what the step says of its input is not
-/// written: the terminal is its input. `Err` when it could not be run or waited for, and for
-/// a step that sends mail: only [`send`] runs one. What comes back is its exit code, and
-/// `None` when a signal ended it.
+/// after. The program reads what the person answers on `stdin`: the terminal, as the caller
+/// has it — not the caller's own standard input, which a shell may have sent elsewhere. It is
+/// waited for as long as it runs, and what the step says of its input is not written: the
+/// terminal is its input. `Err` when it could not be run or waited for, and for a step that
+/// sends mail: only [`send`] runs one. What comes back is its exit code, and `None` when a
+/// signal ended it.
 pub fn in_person(
     step: &ActionStep,
     env: &BTreeMap<OsString, OsString>,
+    stdin: Stdio,
 ) -> Result<Option<i32>, Error> {
     if step.risk == Risk::Send {
         return Err(refusal(
@@ -104,30 +108,36 @@ pub fn in_person(
             "sends mail: only action::send runs a step that does, where the person answers",
         ));
     }
-    at_the_terminal(step, env)
+    at_the_terminal(step, env, stdin)
 }
 
-/// Runs the step that sends mail, where the person sees it: b4 asks there once more before
-/// anything leaves, and the person answers b4. It is the only way such a step runs —
-/// [`execute`], [`carry_out`] and [`in_person`] refuse it — so nothing sends mail where nobody
-/// can answer. `Err` when the step sends no mail, or could not be run or waited for. What
-/// comes back is its exit code, and `None` when a signal ended it.
-pub fn send(step: &ActionStep, env: &BTreeMap<OsString, OsString>) -> Result<Option<i32>, Error> {
+/// Runs the step that sends mail, where the person sees it, reading what they answer on
+/// `stdin` as [`in_person`] runs a step: b4 asks there once more before anything leaves, and
+/// the person answers b4. It is the only way such a step runs — [`execute`], [`carry_out`] and
+/// [`in_person`] refuse it — so nothing sends mail where nobody can answer. `Err` when the
+/// step sends no mail, or could not be run or waited for. What comes back is its exit code,
+/// and `None` when a signal ended it.
+pub fn send(
+    step: &ActionStep,
+    env: &BTreeMap<OsString, OsString>,
+    stdin: Stdio,
+) -> Result<Option<i32>, Error> {
     if step.risk != Risk::Send {
         return Err(refusal(
             step,
             "sends no mail: it is run with execute or in_person",
         ));
     }
-    at_the_terminal(step, env)
+    at_the_terminal(step, env, stdin)
 }
 
 fn at_the_terminal(
     step: &ActionStep,
     env: &BTreeMap<OsString, OsString>,
+    stdin: Stdio,
 ) -> Result<Option<i32>, Error> {
     let (program, args) = named(step)?;
-    git::in_person(program, &args, &step.cwd, &environment(env, step))
+    git::in_person(program, &args, &step.cwd, &environment(env, step), stdin)
 }
 
 /// Why a step is not run the way it was handed over.
@@ -154,19 +164,49 @@ fn named(step: &ActionStep) -> Result<(&str, Vec<&str>), Error> {
 }
 
 /// What the step runs with in its environment: what the caller gives every program, and what
-/// the step adds over it.
+/// the step adds over it. Git's configuration comes counted through the environment, and a
+/// step that sets some of its own adds to what the caller gives — a person's `GIT_CONFIG_*`
+/// exported is kept whole: the step's entries are numbered past the caller's, and the two
+/// counts are summed. Git goes by the entry numbered last, so the step's setting is the one
+/// in force.
 fn environment(
     given: &BTreeMap<OsString, OsString>,
     step: &ActionStep,
 ) -> BTreeMap<OsString, OsString> {
+    let theirs = given
+        .get(OsStr::new("GIT_CONFIG_COUNT"))
+        .and_then(|count| count.to_str())
+        .and_then(|count| count.parse::<usize>().ok())
+        .unwrap_or(0);
+    let added = step
+        .env
+        .get("GIT_CONFIG_COUNT")
+        .and_then(|count| count.parse::<usize>().ok())
+        .unwrap_or(0);
     given
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
-        .chain(
-            step.env
-                .iter()
-                .map(|(name, value)| (OsString::from(name), OsString::from(value))),
-        )
+        .chain(step.env.iter().map(|(name, value)| {
+            let name = match name
+                .strip_prefix("GIT_CONFIG_")
+                .and_then(|rest| rest.split_once('_'))
+            {
+                Some((kind @ ("KEY" | "VALUE"), at)) if theirs > 0 => {
+                    at.parse::<usize>().map_or_else(
+                        |_| name.clone(),
+                        |at| format!("GIT_CONFIG_{kind}_{}", at + theirs),
+                    )
+                }
+                _ => name.clone(),
+            };
+            (OsString::from(name), OsString::from(value))
+        }))
+        .chain((added > 0).then(|| {
+            (
+                OsString::from("GIT_CONFIG_COUNT"),
+                OsString::from((theirs + added).to_string()),
+            )
+        }))
         .collect()
 }
 
@@ -231,6 +271,83 @@ mod tests {
     }
 
     #[test]
+    fn git_configuration_a_step_sets_adds_to_what_the_caller_gives() {
+        let given = [
+            (OsString::from("GIT_CONFIG_COUNT"), OsString::from("2")),
+            (
+                OsString::from("GIT_CONFIG_KEY_0"),
+                OsString::from("user.email"),
+            ),
+            (
+                OsString::from("GIT_CONFIG_VALUE_0"),
+                OsString::from("ada@example.org"),
+            ),
+            (
+                OsString::from("GIT_CONFIG_KEY_1"),
+                OsString::from("core.editor"),
+            ),
+            (
+                OsString::from("GIT_CONFIG_VALUE_1"),
+                OsString::from("their own"),
+            ),
+            (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+        ]
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+        let asked = step(&["git", "config", "--get", "core.editor"], None)
+            .with_git_config("core.editor", "the step's own");
+
+        let surroundings = environment(&given, &asked);
+        let said = |name: &str| surroundings.get(OsStr::new(name));
+        assert_eq!(said("GIT_CONFIG_COUNT"), Some(&OsString::from("3")));
+        assert_eq!(
+            said("GIT_CONFIG_KEY_0"),
+            Some(&OsString::from("user.email"))
+        );
+        assert_eq!(
+            said("GIT_CONFIG_KEY_1"),
+            Some(&OsString::from("core.editor"))
+        );
+        assert_eq!(
+            said("GIT_CONFIG_KEY_2"),
+            Some(&OsString::from("core.editor"))
+        );
+        assert_eq!(
+            said("GIT_CONFIG_VALUE_2"),
+            Some(&OsString::from("the step's own"))
+        );
+        assert_eq!(said("GIT_CONFIG_NOSYSTEM"), Some(&OsString::from("1")));
+
+        // Git goes by the entry numbered last: the step's setting is the one in force.
+        let said = execute(&asked, &given).expect("git runs");
+        assert_eq!(said.stdout(), "the step's own\n");
+    }
+
+    #[test]
+    fn a_step_before_the_person_reads_what_is_answered_from_the_stdin_it_is_given() {
+        let room = tempfile::tempdir().expect("a place");
+        let answers = room.path().join("answers");
+        std::fs::write(&answers, "yes\n").expect("the answer is written");
+        let heard = room.path().join("heard");
+        let asked = step(
+            &[
+                "sh",
+                "-c",
+                &format!("read answer; echo \"$answer\" > '{}'", heard.display()),
+            ],
+            None,
+        );
+        let stdin = Stdio::from(std::fs::File::open(&answers).expect("the answers are read"));
+
+        in_person(&asked, &BTreeMap::new(), stdin).expect("it runs");
+
+        assert_eq!(
+            std::fs::read_to_string(&heard).expect("what was heard"),
+            "yes\n"
+        );
+    }
+
+    #[test]
     fn a_program_that_cannot_be_run_and_one_that_names_nothing_are_errors() {
         let gone = execute(&step(&["loreroll-no-such-program"], None), &BTreeMap::new())
             .expect_err("it is not installed");
@@ -242,15 +359,24 @@ mod tests {
 
     #[test]
     fn a_step_runs_where_the_person_sees_it_and_comes_back_with_how_it_ended() {
-        let ended =
-            in_person(&step(&["sh", "-c", "exit 7"], None), &BTreeMap::new()).expect("it runs");
+        let ended = in_person(
+            &step(&["sh", "-c", "exit 7"], None),
+            &BTreeMap::new(),
+            Stdio::inherit(),
+        )
+        .expect("it runs");
         assert_eq!(ended, Some(7));
 
-        let gone = in_person(&step(&["loreroll-no-such-program"], None), &BTreeMap::new())
-            .expect_err("it is not installed");
+        let gone = in_person(
+            &step(&["loreroll-no-such-program"], None),
+            &BTreeMap::new(),
+            Stdio::inherit(),
+        )
+        .expect_err("it is not installed");
         assert!(gone.to_string().contains("could not be run"), "{gone}");
 
-        let empty = in_person(&step(&[], None), &BTreeMap::new()).expect_err("nothing is named");
+        let empty = in_person(&step(&[], None), &BTreeMap::new(), Stdio::inherit())
+            .expect_err("nothing is named");
         assert!(empty.to_string().contains("names no program"), "{empty}");
     }
 
@@ -293,7 +419,8 @@ mod tests {
 
         let refused = execute(&mailing, &BTreeMap::new()).expect_err("it is refused");
         assert!(refused.to_string().contains("sends mail"), "{refused}");
-        let refused = in_person(&mailing, &BTreeMap::new()).expect_err("it is refused");
+        let refused =
+            in_person(&mailing, &BTreeMap::new(), Stdio::inherit()).expect_err("it is refused");
         assert!(refused.to_string().contains("sends mail"), "{refused}");
         let plan = ActionPlan {
             title: String::from("would send"),
@@ -303,8 +430,12 @@ mod tests {
         assert!(refused.to_string().contains("sends mail"), "{refused}");
 
         // Where the person answers, it runs like any step at the terminal.
-        assert_eq!(send(&mailing, &BTreeMap::new()).expect("it runs"), Some(7));
-        let refused = send(&step(&["true"], None), &BTreeMap::new()).expect_err("it sends no mail");
+        assert_eq!(
+            send(&mailing, &BTreeMap::new(), Stdio::inherit()).expect("it runs"),
+            Some(7)
+        );
+        let refused = send(&step(&["true"], None), &BTreeMap::new(), Stdio::inherit())
+            .expect_err("it sends no mail");
         assert!(refused.to_string().contains("sends no mail"), "{refused}");
     }
 

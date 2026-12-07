@@ -1,4 +1,5 @@
-//! Running what a plan says, as it says it.
+//! Running what a plan says, as it says it. A step that sends mail is the exception: it runs
+//! only where the person can answer, through [`send`].
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -19,9 +20,15 @@ const CHANGING: Duration = Duration::from_secs(30 * 60);
 /// Runs the step as it is written — the program and the arguments it names, in its directory,
 /// with its environment and nothing to read but what it says — and comes back with all it
 /// said and how it ended. `Err` when it could not be run or waited for: one that failed is
-/// one that said why.
+/// one that said why. A step that sends mail is refused: only [`send`] runs one.
 pub fn execute(step: &ActionStep, env: &BTreeMap<OsString, OsString>) -> Result<Said, Error> {
     let (program, args) = named(step)?;
+    if step.risk == Risk::Send {
+        return Err(refusal(
+            step,
+            "sends mail: only action::send runs a step that does, where the person answers",
+        ));
+    }
     said(
         program,
         &args,
@@ -38,7 +45,7 @@ pub fn execute(step: &ActionStep, env: &BTreeMap<OsString, OsString>) -> Result<
 /// Runs the steps of the plan one after another, each as [`execute`] runs a step, and comes
 /// back with what the first to end with anything but 0 said: nothing runs after it, and what
 /// it left is for the person to finish or to undo. `Ok(None)` when every step ended with 0.
-/// `Err` only when a step could not be run or waited for.
+/// `Err` only when a step could not be run or waited for, or sends mail.
 pub fn carry_out(
     plan: &ActionPlan,
     env: &BTreeMap<OsString, OsString>,
@@ -55,14 +62,53 @@ pub fn carry_out(
 /// Runs the step where the person sees it, with the terminal of whoever calls: for a program
 /// that talks to them, an editor. The caller gives the terminal up before and takes it back
 /// after. It is waited for as long as it runs, and what the step says of its input is not
-/// written: the terminal is its input. `Err` when it could not be run or waited for. What
-/// comes back is its exit code, and `None` when a signal ended it.
+/// written: the terminal is its input. `Err` when it could not be run or waited for, and for
+/// a step that sends mail: only [`send`] runs one. What comes back is its exit code, and
+/// `None` when a signal ended it.
 pub fn in_person(
+    step: &ActionStep,
+    env: &BTreeMap<OsString, OsString>,
+) -> Result<Option<i32>, Error> {
+    if step.risk == Risk::Send {
+        return Err(refusal(
+            step,
+            "sends mail: only action::send runs a step that does, where the person answers",
+        ));
+    }
+    at_the_terminal(step, env)
+}
+
+/// Runs the step that sends mail, where the person sees it: b4 asks there once more before
+/// anything leaves, and the person answers b4. It is the only way such a step runs —
+/// [`execute`], [`carry_out`] and [`in_person`] refuse it — so nothing sends mail where nobody
+/// can answer. `Err` when the step sends no mail, or could not be run or waited for. What
+/// comes back is its exit code, and `None` when a signal ended it.
+pub fn send(step: &ActionStep, env: &BTreeMap<OsString, OsString>) -> Result<Option<i32>, Error> {
+    if step.risk != Risk::Send {
+        return Err(refusal(
+            step,
+            "sends no mail: it is run with execute or in_person",
+        ));
+    }
+    at_the_terminal(step, env)
+}
+
+fn at_the_terminal(
     step: &ActionStep,
     env: &BTreeMap<OsString, OsString>,
 ) -> Result<Option<i32>, Error> {
     let (program, args) = named(step)?;
     git::in_person(program, &args, &step.cwd, &environment(env, step))
+}
+
+/// Why a step is not run the way it was handed over.
+fn refusal(step: &ActionStep, message: &str) -> Error {
+    Error::Command {
+        command: step.shown(),
+        dir: step.cwd.display().to_string(),
+        status: None,
+        message: String::from(message),
+    }
 }
 
 /// The program the step names and its arguments. `Err` when it names no program.
@@ -101,12 +147,16 @@ mod tests {
     use super::*;
 
     fn step(argv: &[&str], stdin: Option<&str>) -> ActionStep {
+        step_of(Risk::ReadOnly, argv, stdin)
+    }
+
+    fn step_of(risk: Risk, argv: &[&str], stdin: Option<&str>) -> ActionStep {
         ActionStep {
             argv: argv.iter().map(|word| word.to_string()).collect(),
             stdin: stdin.map(str::to_string),
             cwd: std::env::temp_dir(),
             env: BTreeMap::new(),
-            risk: Risk::ReadOnly,
+            risk,
             summary: String::from("says something"),
         }
     }
@@ -206,5 +256,26 @@ mod tests {
                 .expect("they run")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_step_that_sends_mail_runs_only_before_the_person() {
+        let mailing = step_of(Risk::Send, &["sh", "-c", "exit 7"], None);
+
+        let refused = execute(&mailing, &BTreeMap::new()).expect_err("it is refused");
+        assert!(refused.to_string().contains("sends mail"), "{refused}");
+        let refused = in_person(&mailing, &BTreeMap::new()).expect_err("it is refused");
+        assert!(refused.to_string().contains("sends mail"), "{refused}");
+        let plan = ActionPlan {
+            title: String::from("would send"),
+            steps: vec![mailing.clone()],
+        };
+        let refused = carry_out(&plan, &BTreeMap::new()).expect_err("it is refused");
+        assert!(refused.to_string().contains("sends mail"), "{refused}");
+
+        // Where the person answers, it runs like any step at the terminal.
+        assert_eq!(send(&mailing, &BTreeMap::new()).expect("it runs"), Some(7));
+        let refused = send(&step(&["true"], None), &BTreeMap::new()).expect_err("it sends no mail");
+        assert!(refused.to_string().contains("sends no mail"), "{refused}");
     }
 }

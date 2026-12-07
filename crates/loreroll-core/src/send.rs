@@ -1,0 +1,294 @@
+//! What would go out for a series, and what makes it go out. b4 writes every message to have
+//! it looked over first; what sends them is a step of the one risk that runs only where the
+//! person can answer b4.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use mail_parser::MessageParser;
+use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
+
+use crate::Error;
+use crate::b4::Refusal;
+use crate::git::{Git, answered};
+use crate::local::Series;
+use crate::mail::display_name;
+use crate::model::{ActionStep, Risk};
+
+/// How long `b4 send` may take with a series: it formats every patch, and signs each message.
+const SENDING: Duration = Duration::from_secs(30 * 60);
+
+/// Whether b4 signs what it sends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sign {
+    /// As the person has it configured. With no key to sign with, b4 sends nothing.
+    #[default]
+    AsConfigured,
+    /// Not at all. b4 refuses to send without a key to sign with; this is for the person who
+    /// has none, and is never put in for them.
+    Not,
+}
+
+impl Sign {
+    /// What `b4 send` is told of it.
+    fn switches(self) -> &'static [&'static str] {
+        match self {
+            Self::AsConfigured => &[],
+            Self::Not => &["--no-sign"],
+        }
+    }
+}
+
+/// Whom a series is sent to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Whom {
+    /// The person alone: b4's `--reflect`, to see that all arrives as it should.
+    Myself,
+    /// Everyone the series is addressed to.
+    Everyone,
+}
+
+/// One message of the series as b4 wrote it to be looked over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outgoing {
+    /// The file b4 wrote it in: its place in the series, a dash, and a slug of its subject.
+    pub name: String,
+    /// The subject, tags intact.
+    pub subject: String,
+    /// Whom it is to, as it names them: `Name <address>`.
+    pub to: Vec<String>,
+    /// Whom it copies, as it names them.
+    pub cc: Vec<String>,
+}
+
+/// What b4 wrote instead of sending: every message of the series as it would go out, kept in
+/// a directory of its own for as long as it is looked over.
+#[derive(Debug)]
+pub struct Preview {
+    /// Kept so that the messages are there for as long as they are looked over.
+    #[allow(dead_code)]
+    kept: TempDir,
+    /// Where b4 wrote them.
+    out: PathBuf,
+    messages: Vec<Outgoing>,
+    /// What b4 said, on standard error.
+    said: String,
+}
+
+/// Has b4 write every message of the series as it would go out — the cover letter first, then
+/// each patch — without sending anything, and without a tag or a commit made. `Err` when no
+/// work tree has the branch without changes not committed, and with b4's words when it
+/// refused: no key to sign with, where `sign` does not say not to sign.
+pub fn preview(git: &Git, series: &Series, sign: Sign) -> Result<Preview, Refusal> {
+    let worktree = sending_from(series)?;
+    let kept = tempfile::tempdir().map_err(|error| Error::Io {
+        context: String::from("a place for the messages as they would go out"),
+        source: error,
+    })?;
+    let out = kept.path().join("out");
+    let Some(place) = out.to_str() else {
+        return Err(Refusal::Other(format!(
+            "{}: where the messages would be written is not text",
+            out.display()
+        )));
+    };
+    let asked: Vec<&str> = ["send", "-o", place]
+        .iter()
+        .copied()
+        .chain(sign.switches().iter().copied())
+        .collect();
+    let said = answered("b4", &asked, None, worktree, git.environment(), SENDING)
+        .map_err(Refusal::from)?;
+
+    Ok(Preview {
+        messages: written(&out)?,
+        kept,
+        out,
+        said: said.stderr(),
+    })
+}
+
+/// What b4 wrote into `out`, in the order it goes out.
+fn written(out: &Path) -> Result<Vec<Outgoing>, Error> {
+    let context = String::from("reading the messages b4 wrote");
+    let mut names: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(out).map_err(|error| Error::Io {
+        context: context.clone(),
+        source: error,
+    })? {
+        let entry = entry.map_err(|error| Error::Io {
+            context: context.clone(),
+            source: error,
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".eml") {
+            names.push(name);
+        }
+    }
+    names.sort();
+    let mut messages: Vec<Outgoing> = Vec::with_capacity(names.len());
+    for name in &names {
+        let read = std::fs::read(out.join(name)).map_err(|error| Error::Io {
+            context: context.clone(),
+            source: error,
+        })?;
+        messages.push(read_message(name, &read));
+    }
+    Ok(messages)
+}
+
+/// The message in `bytes` as b4 wrote it: what it is about and whom it goes to. What is no
+/// message says none of it.
+fn read_message(name: &str, bytes: &[u8]) -> Outgoing {
+    let mut read = Outgoing {
+        name: name.to_string(),
+        subject: String::new(),
+        to: Vec::new(),
+        cc: Vec::new(),
+    };
+    let Some(message) = MessageParser::new().parse(bytes) else {
+        return read;
+    };
+    let named = |list: Option<mail_parser::AddressList<'_>>| {
+        list.map(|list| list.mailboxes().map(display_name).collect())
+            .unwrap_or_default()
+    };
+    read.subject = message.subject().unwrap_or_default().to_string();
+    read.to = named(message.to());
+    read.cc = named(message.cc());
+    read
+}
+
+impl Preview {
+    /// The messages in the order they go out.
+    pub fn messages(&self) -> &[Outgoing] {
+        &self.messages
+    }
+
+    /// One message as b4 wrote it, headers and all: `None` when there is no message number
+    /// `at`. `Err` when it could not be read.
+    pub fn text(&self, at: usize) -> Result<Option<String>, Error> {
+        let Some(message) = self.messages.get(at) else {
+            return Ok(None);
+        };
+        let read = std::fs::read(self.out.join(&message.name)).map_err(|error| Error::Io {
+            context: format!("reading {}", message.name),
+            source: error,
+        })?;
+        Ok(Some(String::from_utf8_lossy(&read).into_owned()))
+    }
+
+    /// What b4 said of it, on standard error.
+    pub fn said(&self) -> &str {
+        &self.said
+    }
+}
+
+/// The step that sends the series, to `whom`: to the person alone, or to everyone it is
+/// addressed to. b4 asks once more on the terminal before anything leaves, so the step runs
+/// only with [`action::send`](crate::action::send).
+pub fn step(series: &Series, whom: Whom, sign: Sign) -> Result<ActionStep, Refusal> {
+    let worktree = sending_from(series)?;
+    let mut argv: Vec<String> = ["b4", "send"].map(String::from).to_vec();
+    if whom == Whom::Myself {
+        argv.push(String::from("--reflect"));
+    }
+    argv.extend(sign.switches().iter().map(|switch| switch.to_string()));
+    Ok(ActionStep {
+        argv,
+        stdin: None,
+        cwd: worktree.to_path_buf(),
+        env: BTreeMap::new(),
+        risk: Risk::Send,
+        summary: String::from(match whom {
+            Whom::Myself => "b4 send --reflect: sends the series to you alone",
+            Whom::Everyone => "b4 send: sends the series to everyone it is addressed to",
+        }),
+    })
+}
+
+/// The work tree b4 sends the series from: the one that has the branch, without changes not
+/// committed.
+fn sending_from(series: &Series) -> Result<&Path, Refusal> {
+    if series.dirty {
+        return Err(Refusal::Dirty);
+    }
+    series.worktree.as_deref().ok_or(Refusal::UncheckedOut)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// The first patch of a series as b4 writes it to a directory.
+    const PATCH: &str = "From: Probe <probe@example.org>
+Date: Mon, 07 Dec 2026 03:19:53 +0000
+Subject: [PATCH v2 1/2] probe: add a variable
+Message-Id: <20261207-probe-v2-1-f9593a93370a@example.org>
+To: Alice Maintainer <alice@example.org>, Rev <rev@example.org>,
+ Bob Maintainer <bob@example.org>
+Cc: List A <list-a@lists.example.org>
+X-Mailer: b4 0.14.3
+
+---
+ a.c | 1 +
+";
+
+    #[test]
+    fn a_message_is_read_for_what_it_is_about_and_whom_it_goes_to() {
+        let read = read_message("0001-probe-add-a-variable.eml", PATCH.as_bytes());
+
+        assert_eq!(
+            read,
+            Outgoing {
+                name: String::from("0001-probe-add-a-variable.eml"),
+                subject: String::from("[PATCH v2 1/2] probe: add a variable"),
+                to: vec![
+                    String::from("Alice Maintainer <alice@example.org>"),
+                    String::from("Rev <rev@example.org>"),
+                    String::from("Bob Maintainer <bob@example.org>"),
+                ],
+                cc: vec![String::from("List A <list-a@lists.example.org>")],
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&read).expect("it is written"),
+            concat!(
+                r#"{"name":"0001-probe-add-a-variable.eml","subject":"[PATCH v2 1/2] probe: add a variable","#,
+                r#""to":["Alice Maintainer <alice@example.org>","Rev <rev@example.org>","Bob Maintainer <bob@example.org>"],"#,
+                r#""cc":["List A <list-a@lists.example.org>"]}"#,
+            )
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_no_message_is_read_as_saying_nothing() {
+        let read = read_message("0000-nothing.eml", b"not a message at all\n");
+
+        assert_eq!(
+            read,
+            Outgoing {
+                name: String::from("0000-nothing.eml"),
+                subject: String::new(),
+                to: Vec::new(),
+                cc: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn signing_is_told_off_only_when_the_person_says_so() {
+        assert_eq!(Sign::default(), Sign::AsConfigured);
+        assert!(Sign::AsConfigured.switches().is_empty());
+        assert_eq!(Sign::Not.switches(), ["--no-sign"]);
+        assert_eq!(
+            serde_json::to_string(&Whom::Myself).expect("it is written"),
+            r#""myself""#
+        );
+    }
+}

@@ -1,0 +1,238 @@
+//! What would go out for a series, with the real git and the real `b4`, offline: the messages
+//! b4 writes to be looked over, and the step that sends them — which nothing here runs, as
+//! nothing automated may.
+
+#[path = "common/repo.rs"]
+mod repo;
+
+use std::process::Command;
+
+use loreroll_core::action;
+use loreroll_core::b4::Refusal;
+use loreroll_core::local::{self, Series};
+use loreroll_core::model::{ActionPlan, Risk};
+use loreroll_core::send::{self, Sign, Whom};
+use repo::Repo;
+
+/// The cover letter as b4 keeps it: whom it goes to, and what the person signed.
+const LETTER: &str = "probe: a series
+
+The series does a thing.
+
+To: Alice Maintainer <alice@example.org>
+Cc: List A <list-a@lists.example.org>
+Signed-off-by: Probe <probe@example.org>
+
+--- b4-submit-tracking ---
+# This section is used internally by b4 prep for tracking purposes.
+{
+  \"series\": {
+    \"revision\": 2,
+    \"change-id\": \"20261207-probe-dfecd3601f64\",
+    \"prefixes\": []
+  }
+}
+";
+
+/// Whether `b4` is installed here.
+#[allow(clippy::expect_used)]
+fn has_b4() -> bool {
+    Command::new("b4")
+        .args(["--version"])
+        .output()
+        .expect("b4 is looked for")
+        .status
+        .success()
+}
+
+/// The repository with the series on `b4/probe`, left checked out.
+#[allow(clippy::expect_used)]
+fn held() -> Repo {
+    let repo = Repo::new();
+    repo.base();
+    repo.series_on(
+        "b4/probe",
+        LETTER,
+        &["probe: add a variable", "probe: return it"],
+    );
+    repo.git(&["checkout", "-q", "b4/probe"]);
+    repo
+}
+
+/// The series as loreroll finds it on `b4/probe`.
+#[allow(clippy::expect_used)]
+fn the_series(repo: &Repo) -> Series {
+    local::find(&repo.opened())
+        .expect("the repository is read")
+        .series
+        .remove(0)
+}
+
+#[test]
+fn b4_writes_every_message_as_it_would_go_out_and_sends_nothing() {
+    if !has_b4() {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let held = held();
+    let series = the_series(&held);
+    let tip = series.tip.clone();
+
+    let preview = send::preview(&held.opened(), &series, Sign::Not).expect("b4 writes them");
+
+    let messages = preview.messages();
+    assert_eq!(messages.len(), 3, "{messages:#?}");
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| &message.subject)
+            .collect::<Vec<_>>(),
+        [
+            "[PATCH v2 0/2] probe: a series",
+            "[PATCH v2 1/2] probe: add a variable",
+            "[PATCH v2 2/2] probe: return it",
+        ]
+    );
+    assert_eq!(messages[1].to, ["Alice Maintainer <alice@example.org>"]);
+    // b4 copies the sender as well as whom the letter names.
+    assert_eq!(
+        messages[1].cc,
+        [
+            "List A <list-a@lists.example.org>",
+            "Probe <probe@example.org>"
+        ]
+    );
+    assert_eq!(messages[1].name, "0001-probe-add-a-variable.eml");
+
+    let patch = preview
+        .text(1)
+        .expect("it is read")
+        .expect("the patch is there");
+    assert!(
+        patch.starts_with("From: Probe <probe@example.org>"),
+        "{patch}"
+    );
+    assert!(patch.contains("Subject: [PATCH v2 1/2] probe: add a variable"));
+    assert!(patch.contains("diff --git a/a.c b/a.c"), "{patch}");
+    assert!(
+        patch.contains("+line 1 of probe: add a variable"),
+        "{patch}"
+    );
+    assert!(preview.text(3).expect("it is read").is_none());
+
+    let said = preview.said();
+    assert!(said.contains("Would have sent 3 messages"), "{said}");
+
+    // Nothing was sent, and nothing was made in the repository: no tag, no commit.
+    let after = the_series(&held);
+    assert!(after.sent.is_empty());
+    assert_eq!(after.tip, tip);
+    assert_eq!(held.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn with_no_key_to_sign_with_b4_sends_nothing_unless_told_not_to_sign() {
+    if !has_b4() {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let held = held();
+    let series = the_series(&held);
+
+    let refused = send::preview(&held.opened(), &series, Sign::AsConfigured)
+        .expect_err("there is no key to sign with");
+    let Refusal::Other(said) = refused else {
+        panic!("{refused}")
+    };
+    assert!(said.contains("no key configured"), "{said}");
+
+    send::preview(&held.opened(), &series, Sign::Not).expect("told not to sign, b4 writes them");
+}
+
+#[test]
+fn a_series_with_changes_or_in_no_work_tree_is_not_sent() {
+    let held = held();
+
+    // With b4, a work tree with changes is refused before b4 is asked.
+    held.write("a.c", "a\nchanged, not committed\n");
+    let dirty = the_series(&held);
+    assert!(dirty.dirty);
+    assert!(
+        matches!(
+            send::preview(&held.opened(), &dirty, Sign::Not),
+            Err(Refusal::Dirty)
+        ),
+        "{:?}",
+        send::preview(&held.opened(), &dirty, Sign::Not)
+    );
+    assert!(
+        matches!(
+            send::step(&dirty, Whom::Myself, Sign::Not),
+            Err(Refusal::Dirty)
+        ),
+        "{:?}",
+        send::step(&dirty, Whom::Myself, Sign::Not)
+    );
+
+    held.git(&["checkout", "-q", "--", "a.c"]);
+    held.git(&["checkout", "-q", "main"]);
+    let elsewhere = the_series(&held);
+    assert!(
+        matches!(
+            send::preview(&held.opened(), &elsewhere, Sign::Not),
+            Err(Refusal::UncheckedOut)
+        ),
+        "{:?}",
+        send::preview(&held.opened(), &elsewhere, Sign::Not)
+    );
+    assert!(
+        matches!(
+            send::step(&elsewhere, Whom::Everyone, Sign::AsConfigured),
+            Err(Refusal::UncheckedOut)
+        ),
+        "{:?}",
+        send::step(&elsewhere, Whom::Everyone, Sign::AsConfigured)
+    );
+}
+
+#[test]
+fn the_step_that_sends_is_shown_as_it_runs_and_never_runs_unconfirmed() {
+    let held = held();
+    let series = the_series(&held);
+
+    let to_myself = send::step(&series, Whom::Myself, Sign::Not).expect("it is named");
+    assert_eq!(to_myself.argv, ["b4", "send", "--reflect", "--no-sign"]);
+    assert_eq!(to_myself.shown(), "b4 send --reflect --no-sign");
+    assert_eq!(to_myself.cwd, held.path());
+    assert_eq!(to_myself.risk, Risk::Send);
+    assert_eq!(
+        to_myself.summary,
+        "b4 send --reflect: sends the series to you alone"
+    );
+
+    let to_everyone = send::step(&series, Whom::Everyone, Sign::AsConfigured).expect("it is named");
+    assert_eq!(to_everyone.argv, ["b4", "send"]);
+    assert_eq!(
+        to_everyone.summary,
+        "b4 send: sends the series to everyone it is addressed to"
+    );
+
+    let plan = ActionPlan {
+        title: String::from("send the series"),
+        steps: vec![to_myself.clone()],
+    };
+    assert!(plan.needs_confirm());
+
+    // Nothing runs it but the person's answer: not the runner of steps, not a plan.
+    let git = held.opened();
+    let refused = action::execute(&to_myself, git.environment()).expect_err("it sends mail");
+    assert!(refused.to_string().contains("sends mail"), "{refused}");
+    assert!(
+        action::carry_out(&plan, git.environment()).is_err(),
+        "a plan sends no mail"
+    );
+    assert!(
+        action::in_person(&to_everyone, git.environment()).is_err(),
+        "it sends mail"
+    );
+}

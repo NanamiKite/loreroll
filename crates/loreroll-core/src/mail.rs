@@ -207,7 +207,7 @@ pub(crate) fn clean_msgid(raw: &str) -> Option<MsgId> {
     .then(|| MsgId::new(id))
 }
 
-fn display_name(mailbox: Mailbox<'_>) -> String {
+pub(crate) fn display_name(mailbox: Mailbox<'_>) -> String {
     let name = mailbox.name().filter(|name| !name.is_empty());
     match (name, mailbox.address()) {
         (Some(name), Some(address)) => format!("{name} <{address}>"),

@@ -296,8 +296,7 @@ fn a_branch_no_work_tree_has_or_whose_work_tree_is_dirty_is_refused_before_b4_is
             .trailers(&msgid, mailbox.path())
             .expect_err("no work tree has the branch")
             .to_string(),
-        "is checked out in no work tree, and `b4 trailers` works on the branch where it is \
-         checked out"
+        "is checked out in no work tree, and `b4` works on a branch where it is checked out"
     );
 }
 

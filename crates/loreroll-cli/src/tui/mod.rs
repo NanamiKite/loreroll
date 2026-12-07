@@ -2325,8 +2325,8 @@ mod tests {
             Ok(Job::Trailers { apply: false, .. })
         ));
         tx.send(answered(Err(String::from(
-            "b4/probe: is checked out in no work tree, and `b4 trailers` works on the branch \
-             where it is checked out",
+            "b4/probe: is checked out in no work tree, and `b4` works on a branch where it is \
+             checked out",
         ))))
         .expect("the answer arrives");
         assert!(matches!(inbox(&rx, &mut app), Ok(None)));

@@ -23,7 +23,7 @@ use crate::model::DiffFile;
 
 /// How long `git` may take with one question. Nothing asked of it here waits for a person
 /// or for the network.
-const PATIENCE: Duration = Duration::from_secs(60);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(60);
 /// How far back a cover letter is looked for, as far as b4 looks.
 const MEMORY: &str = "1.year";
 /// The line b4 ends the message of a cover letter commit with; its tracking follows.
@@ -552,9 +552,22 @@ pub(crate) fn feed(
     env: &BTreeMap<OsString, OsString>,
     patience: Duration,
 ) -> Result<Vec<u8>, Error> {
+    answered(program, args, input, dir, env, patience).map(|said| said.out)
+}
+
+/// The same as [`feed`], coming back with all the program said on both its outputs. A
+/// program that ended with anything but 0 is an error saying what it complained about.
+pub(crate) fn answered(
+    program: &str,
+    args: &[&str],
+    input: Option<&[u8]>,
+    dir: &Path,
+    env: &BTreeMap<OsString, OsString>,
+    patience: Duration,
+) -> Result<Said, Error> {
     let said = said(program, args, input, dir, env, patience)?;
     if said.status == Some(0) {
-        Ok(said.out)
+        Ok(said)
     } else {
         Err(Error::Command {
             command: format!("{program} {}", args.join(" ")),

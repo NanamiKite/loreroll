@@ -6,12 +6,17 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::git::{Git, Said, run};
+use crate::checks::Checks;
+use crate::git::{Git, Said, answered, run};
 use crate::model::{ActionPlan, ActionStep, MsgId, Risk};
 
 /// How long `b4` may take with one branch. It is Python, and it formats every patch of the
 /// series before it answers.
 const PATIENCE: Duration = Duration::from_secs(120);
+
+/// How long `b4 prep --check` may take with a series: it runs the checker on every patch, and
+/// a checker may build what it checks.
+const CHECKING: Duration = Duration::from_secs(30 * 60);
 
 /// Asks `b4 prep --show-info` about `branch`, in the work tree `at`: what the series is, and
 /// which of b4's checks still ask for something before it can be sent. b4 looks at that work
@@ -26,6 +31,23 @@ pub fn show_info(git: &Git, branch: &str, at: &Path) -> Result<ShowInfo, Refusal
     )
     .map_err(Refusal::from)?;
     ShowInfo::read(branch, &String::from_utf8_lossy(&said))
+}
+
+/// Asks `b4 prep --check` about the series on the branch checked out in the work tree `at`:
+/// what the checker said of each patch. b4 ends with 0 whatever the checker found, and says
+/// everything on standard error. As before every look at a branch, it refuses a work tree
+/// with uncommitted changes.
+pub fn check(git: &Git, at: &Path) -> Result<Checks, Refusal> {
+    let said = answered(
+        "b4",
+        &["prep", "--check"],
+        None,
+        at,
+        git.environment(),
+        CHECKING,
+    )
+    .map_err(Refusal::from)?;
+    Ok(Checks::read(&said.stderr()))
 }
 
 /// What `b4 prep --show-info` says of a branch. What it says nothing of is `None`.
@@ -113,9 +135,7 @@ pub enum Refusal {
     #[error("`b4` does not manage this branch")]
     NotManaged,
     /// The branch is checked out in no work tree.
-    #[error(
-        "is checked out in no work tree, and `b4 trailers` works on the branch where it is checked out"
-    )]
+    #[error("is checked out in no work tree, and `b4` works on a branch where it is checked out")]
     UncheckedOut,
     #[error("{0}")]
     Other(String),

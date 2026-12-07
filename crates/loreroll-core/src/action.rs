@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::Error;
 use crate::git::{self, Said, said};
-use crate::model::{ActionStep, Risk};
+use crate::model::{ActionPlan, ActionStep, Risk};
 
 /// How long a step that only reads may take. b4 is Python, and it formats every patch of the
 /// series before it answers.
@@ -33,6 +33,23 @@ pub fn execute(step: &ActionStep, env: &BTreeMap<OsString, OsString>) -> Result<
             _ => CHANGING,
         },
     )
+}
+
+/// Runs the steps of the plan one after another, each as [`execute`] runs a step, and comes
+/// back with what the first to end with anything but 0 said: nothing runs after it, and what
+/// it left is for the person to finish or to undo. `Ok(None)` when every step ended with 0.
+/// `Err` only when a step could not be run or waited for.
+pub fn carry_out(
+    plan: &ActionPlan,
+    env: &BTreeMap<OsString, OsString>,
+) -> Result<Option<Said>, Error> {
+    for step in &plan.steps {
+        let said = execute(step, env)?;
+        if said.status != Some(0) {
+            return Ok(Some(said));
+        }
+    }
+    Ok(None)
 }
 
 /// Runs the step where the person sees it, with the terminal of whoever calls: for a program
@@ -156,5 +173,38 @@ mod tests {
 
         let empty = in_person(&step(&[], None), &BTreeMap::new()).expect_err("nothing is named");
         assert!(empty.to_string().contains("names no program"), "{empty}");
+    }
+
+    #[test]
+    fn a_plan_runs_its_steps_in_turn_and_stops_at_the_first_that_did_not_end_well() {
+        let room = tempfile::tempdir().expect("a place for what a step leaves");
+        let marker = room.path().join("ran");
+        let plan = ActionPlan {
+            title: String::from("runs three steps"),
+            steps: vec![
+                step(&["true"], None),
+                step(&["sh", "-c", "echo why >&2; exit 5"], None),
+                step(&["touch", marker.to_str().expect("a path is text")], None),
+            ],
+        };
+
+        let said = carry_out(&plan, &BTreeMap::new())
+            .expect("the steps run")
+            .expect("one of them did not end well");
+
+        assert_eq!(said.status, Some(5));
+        assert_eq!(said.stderr(), "why\n");
+        // Nothing runs after the step that did not end well.
+        assert!(!marker.exists());
+
+        let whole = ActionPlan {
+            steps: vec![step(&["true"], None), step(&["true"], None)],
+            ..plan
+        };
+        assert!(
+            carry_out(&whole, &BTreeMap::new())
+                .expect("they run")
+                .is_none()
+        );
     }
 }

@@ -828,7 +828,7 @@ impl Written {
 }
 
 /// How the program ended, in the words of the shell.
-fn ended(status: Option<i32>) -> String {
+pub(crate) fn ended(status: Option<i32>) -> String {
     match status {
         Some(code) => format!("exited with status {code}"),
         None => String::from("was ended by a signal"),
@@ -836,7 +836,7 @@ fn ended(status: Option<i32>) -> String {
 }
 
 /// The end of what the program complained about: the lines that say why.
-fn tail(complaint: &str) -> String {
+pub(crate) fn tail(complaint: &str) -> String {
     let lines: Vec<&str> = complaint
         .lines()
         .filter(|line| !line.trim().is_empty())

@@ -461,7 +461,7 @@ impl<'a> Check<'a> {
 }
 
 /// How a patch came out, as a mark.
-fn mark(verdict: Verdict) -> &'static str {
+pub(crate) fn mark(verdict: Verdict) -> &'static str {
     match verdict {
         Verdict::Pass => "\u{2713}",
         Verdict::Warn => "!",
@@ -470,7 +470,7 @@ fn mark(verdict: Verdict) -> &'static str {
 }
 
 /// One finding as b4 writes it: the checker, where in the patch it is, and what it says.
-fn said_of(finding: &Finding) -> String {
+pub(crate) fn said_of(finding: &Finding) -> String {
     let said = match (&finding.file, finding.line) {
         (Some(file), Some(line)) => format!("{file}:{line}: {}", finding.message),
         (Some(file), None) => format!("{file}: {}", finding.message),
@@ -480,7 +480,7 @@ fn said_of(finding: &Finding) -> String {
 }
 
 /// What the patches came to, from what b4 counted.
-fn came_out(counted: Counted) -> String {
+pub(crate) fn came_out(counted: Counted) -> String {
     let mut said = vec![plural(counted.passed, "patch passed", "patches passed")];
     if counted.warnings > 0 {
         said.push(plural(counted.warnings, "warning", "warnings"));
@@ -582,7 +582,7 @@ impl<'a> Cover<'a> {
 }
 
 /// How the letter addresses someone.
-fn named(tag: Tag) -> &'static str {
+pub(crate) fn named(tag: Tag) -> &'static str {
     match tag {
         Tag::To => "To",
         Tag::Cc => "Cc",
@@ -786,7 +786,7 @@ pub(crate) fn wants(info: &ShowInfo) -> Vec<&'static str> {
 }
 
 /// What b4 says the cover letter wants before the series is sent.
-fn letter_wants(info: &ShowInfo) -> Vec<&'static str> {
+pub(crate) fn letter_wants(info: &ShowInfo) -> Vec<&'static str> {
     let mut wants = Vec::new();
     if info.needs_editing {
         wants.push("the letter to be edited");
@@ -801,7 +801,7 @@ fn letter_wants(info: &ShowInfo) -> Vec<&'static str> {
 }
 
 /// `1 patch`, `2 patches`.
-fn plural(count: usize, one: &str, many: &str) -> String {
+pub(crate) fn plural(count: usize, one: &str, many: &str) -> String {
     if count == 1 {
         format!("1 {one}")
     } else {

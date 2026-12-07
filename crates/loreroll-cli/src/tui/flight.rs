@@ -1,0 +1,949 @@
+//! What is done about a series before it is sent, over the page: what the checker said of each
+//! patch, and how a finding is fixed by hand in the editor; whom the cover letter goes to; and
+//! what would go out — shown, and sent only where the person says so twice.
+
+use loreroll_core::checks::{Checks, Finding};
+use loreroll_core::cover::{self, Recipient};
+use loreroll_core::local::Series;
+use loreroll_core::model::ActionStep;
+use loreroll_core::send::{Outgoing, Sign, Whom};
+use ratatui::Frame;
+use ratatui::style::Stylize;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Clear, Paragraph};
+
+use super::{centered, render};
+use crate::report;
+
+/// What is looked at of a series before it is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tab {
+    /// What the checker said of each patch.
+    Checks,
+    /// Whom the cover letter goes to.
+    Cover,
+    /// The messages as b4 would send them.
+    Send,
+}
+
+impl Tab {
+    /// The tabs, in the order the keys walk them.
+    const ALL: [Self; 3] = [Self::Checks, Self::Cover, Self::Send];
+
+    /// The tab after this one, or the one before it: a walk round.
+    fn step(self, forward: bool) -> Self {
+        let at = Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0);
+        let of = Self::ALL.len();
+        Self::ALL[(at + if forward { 1 } else { of - 1 }) % of]
+    }
+
+    /// The tab's place among them, as counted.
+    fn counted(self) -> usize {
+        Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0) + 1
+    }
+
+    fn named(self) -> &'static str {
+        match self {
+            Self::Checks => "the checker's findings",
+            Self::Cover => "the cover letter",
+            Self::Send => "what would go out",
+        }
+    }
+}
+
+/// What b4 wrote instead of sending: every message of the series as it would go out.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Written {
+    /// In the order they go out.
+    pub messages: Vec<Whole>,
+}
+
+/// One message of the series as b4 wrote it to be looked over.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Whole {
+    /// What it is about and whom it goes to.
+    pub of: Outgoing,
+    /// The message, headers and all.
+    pub text: String,
+}
+
+/// What asks, over the tab, whether what would go out goes out, and to whom.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Confirm {
+    /// What is under the mark: the person alone, unless they move it.
+    pub whom: Whom,
+    /// The step that sends to the person alone, as it would run.
+    pub to_myself: ActionStep,
+    /// The step that sends to everyone the series is addressed to, as it would run.
+    pub to_everyone: ActionStep,
+    /// `y` was said once already: the next `y` sends.
+    pub again: bool,
+}
+
+/// What the page shows of one series before it is sent.
+#[derive(Debug)]
+pub(super) struct Flight {
+    /// Of the series on this branch.
+    pub branch: String,
+    version: u32,
+    tab: Tab,
+    /// What the checker said of the patches, or why it could not: `None` until b4 answered.
+    checks: Option<Result<Checks, String>>,
+    /// Whom the cover letter names, and whether each of them stays.
+    recipients: Vec<Recipient>,
+    kept: Vec<bool>,
+    /// What b4 says the letter wants before the series is sent.
+    wants: Vec<&'static str>,
+    /// What b4 said of collecting into the letter, when it was asked to.
+    collected: Option<String>,
+    /// What b4 wrote instead of sending, or why it refused: `None` until b4 answered, and
+    /// once the series changed since.
+    written: Option<Result<Written, String>>,
+    /// b4 is being asked to write them out.
+    writing: bool,
+    /// Whether b4 signs the messages.
+    sign: Sign,
+    /// The message whose text is shown as b4 wrote it, when one is.
+    opened: Option<usize>,
+    /// The box over the tab that asks whether, and to whom.
+    pub confirm: Option<Confirm>,
+    /// The row under the mark, among those the mark can stand on.
+    mark: usize,
+    /// How far the tab is scrolled.
+    top: u16,
+    /// What was last done, or why nothing was, until something else is.
+    pub remark: Option<String>,
+}
+
+impl Flight {
+    /// The page of the series before anything was asked of b4, on the checker's findings.
+    pub fn of(series: &Series) -> Self {
+        let mut flight = Self {
+            branch: series.branch.clone(),
+            version: 0,
+            tab: Tab::Checks,
+            checks: None,
+            recipients: Vec::new(),
+            kept: Vec::new(),
+            wants: Vec::new(),
+            collected: None,
+            written: None,
+            writing: false,
+            sign: Sign::AsConfigured,
+            opened: None,
+            confirm: None,
+            mark: 0,
+            top: 0,
+            remark: None,
+        };
+        flight.adopt(series);
+        flight
+    }
+
+    /// Takes what the series is now: whom its letter names, and what b4 says it wants. What
+    /// was marked stays so by who was marked: one the letter names anew is kept.
+    pub fn adopt(&mut self, series: &Series) {
+        self.version = series.cover.tracking.series.revision;
+        let before = std::mem::take(&mut self.recipients);
+        self.recipients = cover::recipients(series);
+        let marked = self.kept.clone();
+        self.kept = self
+            .recipients
+            .iter()
+            .map(|recipient| {
+                before
+                    .iter()
+                    .position(|old| old == recipient)
+                    .is_none_or(|at| marked[at])
+            })
+            .collect();
+        self.wants = series
+            .said
+            .as_ref()
+            .map(report::letter_wants)
+            .unwrap_or_default();
+    }
+
+    /// The tab after the one shown, or the one before it. `true` when the tab shown is now
+    /// what would go out and nothing was written out for it: b4 is to be asked.
+    pub fn step_tab(&mut self, forward: bool) -> bool {
+        self.tab = self.tab.step(forward);
+        self.opened = None;
+        self.mark = 0;
+        self.top = 0;
+        self.tab == Tab::Send && !self.writing && self.written.is_none()
+    }
+
+    /// The next row the mark can stand on, or the one before it.
+    pub fn step_mark(&mut self, by: i32) {
+        let count = self.marks() as i32;
+        if count > 0 {
+            self.mark = (self.mark as i32 + by).clamp(0, count - 1) as usize;
+        }
+    }
+
+    pub fn scroll(&mut self, by: i16) {
+        self.top = self.top.saturating_add_signed(by);
+    }
+
+    /// How many rows the mark can stand on.
+    fn marks(&self) -> usize {
+        match self.tab {
+            Tab::Checks => self.findings().count(),
+            Tab::Cover => self.recipients.len(),
+            Tab::Send if self.opened.is_some() => 0,
+            Tab::Send => self
+                .written
+                .as_ref()
+                .and_then(|written| written.as_ref().ok())
+                .map_or(0, |written| written.messages.len()),
+        }
+    }
+
+    /// Every finding, with the patch it is about and its place among that patch's findings.
+    fn findings(&self) -> impl Iterator<Item = (usize, usize)> {
+        let patches = self
+            .checks
+            .as_ref()
+            .and_then(|checks| checks.as_ref().ok())
+            .map(|checks| checks.patches.as_slice())
+            .unwrap_or(&[]);
+        patches.iter().enumerate().flat_map(|(patch, checked)| {
+            checked
+                .findings
+                .iter()
+                .enumerate()
+                .map(move |(at, _)| (patch, at))
+        })
+    }
+
+    /// The finding under the mark, with the patch it is about.
+    pub fn finding(&self) -> Option<(usize, &Finding)> {
+        let checks = self.checks.as_ref()?.as_ref().ok()?;
+        let (patch, at) = self.findings().nth(self.mark)?;
+        Some((patch, &checks.patches[patch].findings[at]))
+    }
+
+    /// Keeps the recipient under the mark in the letter, or drops them from it.
+    pub fn toggle_kept(&mut self) {
+        if let Some(kept) = self.kept.get_mut(self.mark) {
+            *kept = !*kept;
+        }
+    }
+
+    /// Whom of the letter's recipients stays in it, by place.
+    pub fn kept(&self) -> &[bool] {
+        &self.kept
+    }
+
+    /// Shows the message under the mark as b4 wrote it, or leaves it.
+    pub fn open_message(&mut self) {
+        self.opened = match self.opened {
+            Some(_) => None,
+            None => (self.mark < self.marks()).then_some(self.mark),
+        };
+        self.top = 0;
+    }
+
+    fn message(&self, at: usize) -> Option<&Whole> {
+        self.written.as_ref()?.as_ref().ok()?.messages.get(at)
+    }
+
+    /// Has b4 not sign, or sign as configured again. What was written out stood for the one
+    /// before, and is asked for again.
+    pub fn toggle_sign(&mut self) -> Sign {
+        self.sign = match self.sign {
+            Sign::AsConfigured => Sign::Not,
+            Sign::Not => Sign::AsConfigured,
+        };
+        self.stale();
+        self.sign
+    }
+
+    pub fn sign(&self) -> Sign {
+        self.sign
+    }
+
+    /// The tab shown.
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// Whether the messages b4 wrote out are there to be looked over.
+    pub fn is_written_out(&self) -> bool {
+        self.written
+            .as_ref()
+            .is_some_and(|written| written.as_ref().is_ok())
+    }
+
+    /// b4 is being asked what the checker said.
+    pub fn asking_checks(&mut self) {
+        self.checks = None;
+    }
+
+    /// b4's answer about the patches: what the checker said, or why b4 could not check.
+    pub fn checked(&mut self, result: Result<Checks, String>) {
+        self.checks = Some(result);
+        self.mark = 0;
+        self.top = 0;
+        self.remark = None;
+    }
+    /// b4 is being asked to write the messages out.
+    pub fn asking_to_write(&mut self) {
+        self.written = None;
+        self.writing = true;
+    }
+
+    /// The series changed since b4 wrote the messages out: what was written stood for the one
+    /// before, and is asked for again where the tab is entered.
+    pub fn stale(&mut self) {
+        self.written = None;
+        self.writing = false;
+    }
+
+    /// b4's answer about what would go out: the messages, or why b4 wrote none.
+    pub fn wrote(&mut self, result: Result<Written, String>) {
+        self.written = Some(result);
+        self.writing = false;
+        self.mark = 0;
+        self.top = 0;
+        self.remark = None;
+    }
+
+    /// What b4 said of collecting into the letter.
+    pub fn collected(&mut self, said: String) {
+        self.collected = Some(said);
+    }
+
+    /// Asks, over the tab, whether what would go out goes out: to the person alone under
+    /// the mark, which is b4's `--reflect`.
+    pub fn ask_to_send(&mut self, to_myself: ActionStep, to_everyone: ActionStep) {
+        self.opened = None;
+        self.remark = None;
+        self.confirm = Some(Confirm {
+            whom: Whom::Myself,
+            to_myself,
+            to_everyone,
+            again: false,
+        });
+    }
+
+    /// Moves the mark to the other place the series could go.
+    pub fn move_the_mark(&mut self) {
+        if let Some(confirm) = &mut self.confirm {
+            confirm.whom = match confirm.whom {
+                Whom::Myself => Whom::Everyone,
+                Whom::Everyone => Whom::Myself,
+            };
+        }
+    }
+
+    /// Says yes. The first yes is only noted; the second comes back with the step under the
+    /// mark, and whom it sends to. `None` when nothing is asked.
+    pub fn said_yes(&mut self) -> Option<(ActionStep, Whom)> {
+        let confirm = self.confirm.as_mut()?;
+        if !confirm.again {
+            confirm.again = true;
+            return None;
+        }
+        Some((
+            match confirm.whom {
+                Whom::Myself => &confirm.to_myself,
+                Whom::Everyone => &confirm.to_everyone,
+            }
+            .clone(),
+            confirm.whom,
+        ))
+    }
+
+    /// The command under the mark, as it would run: `None` when nothing is asked.
+    pub fn command_under_the_mark(&self) -> Option<String> {
+        let confirm = self.confirm.as_ref()?;
+        let step = match confirm.whom {
+            Whom::Myself => &confirm.to_myself,
+            Whom::Everyone => &confirm.to_everyone,
+        };
+        Some(step.shown())
+    }
+
+    /// Whether the row numbered `at` among the markable ones stands under the mark.
+    fn under(&self, at: usize) -> bool {
+        match &self.confirm {
+            Some(confirm) => at == usize::from(confirm.whom == Whom::Everyone),
+            None => at == self.mark,
+        }
+    }
+
+    /// What the box shows, row by row.
+    fn rows(&self) -> Vec<Row> {
+        if let Some(at) = self.opened {
+            return self
+                .message(at)
+                .map(|whole| whole.text.lines().map(said).collect())
+                .unwrap_or_default();
+        }
+        let mut rows = match &self.confirm {
+            Some(confirm) => confirm_rows(self, confirm),
+            None => match self.tab {
+                Tab::Checks => self.check_rows(),
+                Tab::Cover => self.cover_rows(),
+                Tab::Send => self.send_rows(),
+            },
+        };
+        if let Some(remark) = &self.remark {
+            rows.push(said(String::new()));
+            rows.extend(remark.lines().map(said));
+        }
+        rows.push(said(String::new()));
+        rows.push(said(self.keys()));
+        // The box that asks whether anything goes out says all it answers to itself.
+        if self.confirm.is_none() {
+            rows.push(said(KEYS_HERE));
+        }
+        rows
+    }
+
+    /// What the keys do where the tab stands, as the box says under what it shows.
+    fn keys(&self) -> &'static str {
+        if let Some(confirm) = &self.confirm {
+            return if confirm.again {
+                "y once more sends it · anything else sends nothing"
+            } else {
+                "Tab moves · y says yes · c copies the command under the mark · anything else sends nothing"
+            };
+        }
+        match self.tab {
+            Tab::Checks => "Enter opens the finding under the mark in the editor, at its line",
+            Tab::Cover => {
+                "Space keeps or drops the one under the mark · Enter writes the letter as marked\n\
+                 c has b4 collect whom the patches name · e opens the letter in the editor"
+            }
+            Tab::Send if self.opened.is_some() => "Enter leaves the message",
+            Tab::Send => {
+                "Enter shows the message under the mark as b4 wrote it · s sends · S signs as configured, or not at all"
+            }
+        }
+    }
+
+    fn check_rows(&self) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let checks = self
+            .checks
+            .as_ref()
+            .map(|checks| checks.as_ref().map_err(String::as_str));
+        match checks {
+            None => rows.push(said("asking b4 what the checker said of the patches…")),
+            Some(Err(why)) => rows.extend(complaint("b4 could not check the patches:", why)),
+            Some(Ok(checks)) => match checks.complaint() {
+                Some(why) => rows.extend(complaint("b4 could not check the patches:", &why)),
+                None => {
+                    let mut at = 0;
+                    for patch in &checks.patches {
+                        rows.push(said(format!(
+                            "{} {} {}",
+                            report::mark(patch.verdict()),
+                            patch.commit,
+                            patch.subject
+                        )));
+                        for finding in &patch.findings {
+                            rows.push(Row::Marked(at, format!("    {}", report::said_of(finding))));
+                            at += 1;
+                        }
+                    }
+                    rows.push(said(String::new()));
+                    rows.push(said(format!("  {}", report::came_out(checks.counted()))));
+                }
+            },
+        }
+        rows
+    }
+
+    fn cover_rows(&self) -> Vec<Row> {
+        let mut rows = vec![said(format!(
+            "the cover letter of {}, v{}, as it goes out:",
+            self.branch, self.version
+        ))];
+        if self.recipients.is_empty() {
+            rows.push(said("  names no one yet."));
+        }
+        for (at, (recipient, kept)) in self.recipients.iter().zip(&self.kept).enumerate() {
+            rows.push(Row::Marked(
+                at,
+                format!(
+                    "[{}] {}: {}",
+                    if *kept { "x" } else { " " },
+                    report::named(recipient.tag),
+                    recipient.address
+                ),
+            ));
+        }
+        if !self.wants.is_empty() {
+            rows.push(said(format!(
+                "b4 says it wants: {}.",
+                self.wants.join(", ")
+            )));
+        }
+        if let Some(words) = &self.collected {
+            rows.push(said(String::new()));
+            rows.extend(words.lines().map(said));
+        }
+        rows
+    }
+
+    fn send_rows(&self) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let written = self
+            .written
+            .as_ref()
+            .map(|written| written.as_ref().map_err(String::as_str));
+        match written {
+            None if self.writing => rows.push(said("b4 is writing the messages out…")),
+            None => rows.push(said(
+                "the messages are not written out for the series as it is now: r has b4 write them.",
+            )),
+            Some(Err(why)) => {
+                rows.extend(complaint("b4 wrote nothing:", why));
+                if why.contains("no key configured") {
+                    rows.push(said(String::new()));
+                    rows.push(said(
+                        "S has b4 not sign: for a person who has no key to sign with.",
+                    ));
+                }
+            }
+            Some(Ok(written)) => {
+                let unsigned = if self.sign == Sign::Not {
+                    ", not signed as asked"
+                } else {
+                    ""
+                };
+                rows.push(said(format!(
+                    "{} as they would go out{unsigned}:",
+                    report::plural(written.messages.len(), "message", "messages")
+                )));
+                for (at, whole) in written.messages.iter().enumerate() {
+                    rows.push(Row::Marked(
+                        at,
+                        format!("{}  {}", whole.of.name, whole.of.subject),
+                    ));
+                    rows.push(said(format!("    to: {}", whole.of.to.join(", "))));
+                    if !whole.of.cc.is_empty() {
+                        rows.push(said(format!("    cc: {}", whole.of.cc.join(", "))));
+                    }
+                }
+            }
+        }
+        rows
+    }
+}
+
+/// Why b4 could not do what it was asked, in its words.
+fn complaint(what: &str, why: &str) -> Vec<Row> {
+    let mut rows = vec![said(what), said(String::new())];
+    rows.extend(why.trim_end().lines().map(said));
+    rows
+}
+
+/// What asks whether, and to whom: the commands as they would run, the person alone under
+/// the mark.
+fn confirm_rows(flight: &Flight, confirm: &Confirm) -> Vec<Row> {
+    let mut rows = vec![
+        said(format!(
+            "what would go out for {}, and to whom:",
+            flight.branch
+        )),
+        said(String::new()),
+    ];
+    for (at, whom, step) in [
+        (0, Whom::Myself, &confirm.to_myself),
+        (1, Whom::Everyone, &confirm.to_everyone),
+    ] {
+        rows.push(Row::Marked(
+            at,
+            format!("to {:<9}  {}", goes_to(whom), step.shown()),
+        ));
+    }
+    rows.push(said(String::new()));
+    rows.push(said(
+        "b4 asks once more on the terminal before anything leaves.",
+    ));
+    rows
+}
+
+/// Whom a send goes to, in a word.
+fn goes_to(whom: Whom) -> &'static str {
+    match whom {
+        Whom::Myself => "you alone",
+        Whom::Everyone => "everyone",
+    }
+}
+
+/// What the keys do in the panel, whatever tab is shown, as the box says under them.
+const KEYS_HERE: &str = "Tab changes the tab · j k move the mark · J K scroll · r asks b4 again · q Esc close the panel";
+
+/// One row of what the box shows: the mark stands on those that carry their place.
+enum Row {
+    Said(String),
+    Marked(usize, String),
+}
+
+fn said(text: impl Into<String>) -> Row {
+    Row::Said(text.into())
+}
+
+/// Draws the box over the page: the tab as it stands, with the row under the mark pointed at
+/// and kept in view.
+pub fn draw(frame: &mut Frame, flight: &Flight) {
+    let width = 110.min(frame.area().width);
+    let rows = flight.rows();
+    let room = usize::from(width.saturating_sub(4));
+    let mut lines: Vec<Line> = Vec::with_capacity(rows.len());
+    let mut marks: Vec<(usize, usize)> = Vec::new();
+    for row in &rows {
+        let (text, at) = match row {
+            Row::Said(text) => (text, None),
+            Row::Marked(at, text) => (text, Some(*at)),
+        };
+        if let Some(at) = at {
+            marks.push((at, lines.len()));
+        }
+        let pointed = at.is_some_and(|at| flight.under(at));
+        for (n, piece) in render::wrap(&render::printable(text), room)
+            .into_iter()
+            .enumerate()
+        {
+            let point = if n == 0 && pointed {
+                "› ".cyan().bold()
+            } else {
+                "  ".into()
+            };
+            lines.push(Line::from(vec![point, piece.into()]));
+        }
+    }
+    let whole = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    // The box leaves a line above and below it.
+    let height = whole
+        .saturating_add(2)
+        .min(frame.area().height.saturating_sub(2));
+    let shown = usize::from(height.saturating_sub(2));
+    // Scrolled no further than its last line, and never off the row under the mark.
+    let last = lines.len().saturating_sub(shown);
+    let mut top = usize::from(flight.top).min(last);
+    if let Some(line) = marks
+        .iter()
+        .find(|(at, _)| flight.under(*at))
+        .map(|(_, line)| *line)
+        && (line < top || line >= top + shown)
+    {
+        top = line.saturating_sub(1).min(last);
+    }
+    let area = centered(frame.area(), width, height);
+    let title = match &flight.confirm {
+        Some(_) => format!(" sending {} ", flight.branch),
+        None => format!(
+            " before sending {} · {} ({}/3) ",
+            flight.branch,
+            flight.tab.named(),
+            flight.tab.counted()
+        ),
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((u16::try_from(top).unwrap_or(u16::MAX), 0))
+            .block(Block::bordered().title(title)),
+        area,
+    );
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// What b4 says of two patches, without the marks it paints: what `Checks::read` reads
+    /// of it then.
+    const SAID: &str = "1a2b3c4d5e6f: probe: add a variable
+  check: a.c:3: ERROR: do not use C99 // comments
+  check: a.c:5: WARNING: missing a blank line after declarations
+fedcba987654: probe: return it
+Success: 1, Warning: 1, Error: 1
+";
+
+    fn flight() -> Flight {
+        Flight::of(&crate::tui::bench::series("b4/probe", &[1]))
+    }
+
+    /// What the box shows, row by row as one text.
+    fn text_of(flight: &Flight) -> String {
+        flight
+            .rows()
+            .into_iter()
+            .map(|row| match row {
+                Row::Said(text) | Row::Marked(_, text) => text,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_findings_are_rows_the_mark_walks_and_the_one_under_it_is_found() {
+        let mut flight = flight();
+        assert!(flight.finding().is_none());
+        assert!(text_of(&flight).starts_with("asking b4 what the checker said"));
+        flight.checked(Ok(Checks::read(SAID)));
+
+        let rows = flight.rows();
+        let marked: Vec<(usize, &str)> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Marked(at, text) => Some((*at, text.as_str())),
+                Row::Said(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                (0, "    check: a.c:3: ERROR: do not use C99 // comments"),
+                (
+                    1,
+                    "    check: a.c:5: WARNING: missing a blank line after declarations"
+                ),
+            ]
+        );
+        let text = text_of(&flight);
+        assert!(
+            text.contains("✗ 1a2b3c4d5e6f probe: add a variable")
+                && text.contains("✓ fedcba987654 probe: return it")
+                && text.contains("\n  1 patch passed, 1 warning, 1 error\n"),
+            "{text}"
+        );
+
+        let line = |flight: &Flight| {
+            flight
+                .finding()
+                .map(|(patch, finding)| (patch, finding.line))
+        };
+        assert_eq!(line(&flight), Some((0, Some(3))));
+        flight.step_mark(1);
+        assert_eq!(line(&flight), Some((0, Some(5))));
+        // No further than the last one, and no back before the first.
+        flight.step_mark(1);
+        assert_eq!(line(&flight), Some((0, Some(5))));
+        flight.step_mark(-5);
+        assert_eq!(line(&flight), Some((0, Some(3))));
+    }
+
+    #[test]
+    fn what_b4_could_not_do_is_its_own_words_and_nothing_stands_under_the_mark() {
+        let mut flight = flight();
+        flight.checked(Err(String::from("is checked out in no work tree\n")));
+        let text = text_of(&flight);
+        assert!(
+            text.contains("b4 could not check the patches:\n\nis checked out in no work tree\n"),
+            "{text}"
+        );
+        assert!(flight.finding().is_none());
+
+        // b4 saying nothing of any patch is its complaint.
+        flight.checked(Ok(Checks::read("CRITICAL: no series here\n")));
+        assert!(
+            text_of(&flight)
+                .contains("b4 could not check the patches:\n\nCRITICAL: no series here")
+        );
+    }
+
+    #[test]
+    fn the_tabs_walk_round_and_the_mark_starts_over_in_each() {
+        let mut flight = flight();
+        flight.checked(Ok(Checks::read(SAID)));
+        flight.step_mark(1);
+        flight.step_tab(true);
+        assert_eq!(flight.tab, Tab::Cover);
+        flight.step_tab(true);
+        assert_eq!(flight.tab, Tab::Send);
+        flight.step_tab(true);
+        assert_eq!(flight.tab, Tab::Checks, "a walk round");
+        assert_eq!(
+            flight.finding().map(|(_, finding)| finding.line),
+            Some(Some(3))
+        );
+
+        flight.step_tab(false);
+        assert_eq!(flight.tab, Tab::Send);
+        flight.step_tab(false);
+        assert_eq!(flight.tab, Tab::Cover);
+        assert!(
+            text_of(&flight)
+                .contains("the cover letter of b4/probe, v2, as it goes out:\n  names no one yet.")
+        );
+    }
+
+    #[test]
+    fn a_recipient_is_kept_or_dropped_by_the_mark_and_a_message_is_opened_and_left() {
+        let mut held = crate::tui::bench::series("b4/probe", &[1]);
+        held.cover.lines.extend([
+            String::new(),
+            String::from("To: Alice Maintainer <alice@example.org>"),
+            String::from("Cc: list-a@lists.example.org"),
+        ]);
+        let mut flight = Flight::of(&held);
+        flight.step_tab(true);
+        assert_eq!(flight.tab, Tab::Cover);
+        let text = text_of(&flight);
+        assert!(
+            text.contains(
+                "[x] To: Alice Maintainer <alice@example.org>\n[x] Cc: list-a@lists.example.org"
+            ),
+            "{text}"
+        );
+        assert_eq!(flight.kept(), [true, true]);
+        flight.toggle_kept();
+        assert_eq!(flight.kept(), [false, true]);
+        flight.step_mark(1);
+        flight.toggle_kept();
+        assert_eq!(flight.kept(), [false, false]);
+        assert!(text_of(&flight).contains("[ ] Cc: list-a@lists.example.org"));
+
+        // What b4 says of collecting stays with the tab.
+        flight.collected(String::from("+ To: Series List <series@example.org>"));
+        assert!(text_of(&flight).contains("\n\n+ To: Series List <series@example.org>"));
+
+        flight.wrote(Err(String::from("`b4 send -o …` in /repo: exited with status 1: CRITICAL: Error signing: no key configured")));
+        flight.step_tab(true);
+        let text = text_of(&flight);
+        assert!(
+            text.contains("b4 wrote nothing:")
+                && text.contains("S has b4 not sign: for a person who has no key to sign with."),
+            "{text}"
+        );
+        flight.wrote(Ok(Written {
+            messages: vec![Whole {
+                of: Outgoing {
+                    name: String::from("0000-cover-letter.patch.eml"),
+                    subject: String::from("[PATCH v2 0/1] probe: a series"),
+                    to: vec![String::from("List <list@example.org>")],
+                    cc: Vec::new(),
+                },
+                text: String::from("From: Probe <probe@example.org>\n\nnothing"),
+            }],
+        }));
+        let text = text_of(&flight);
+        assert!(
+            text.contains(concat!(
+                "1 message as they would go out:\n",
+                "0000-cover-letter.patch.eml  [PATCH v2 0/1] probe: a series\n",
+                "    to: List <list@example.org>\n",
+            )),
+            "{text}"
+        );
+        flight.open_message();
+        assert!(text_of(&flight).starts_with("From: Probe <probe@example.org>\n\nnothing"));
+        flight.open_message();
+        assert!(
+            text_of(&flight).contains("[PATCH v2 0/1] probe: a series"),
+            "the list again"
+        );
+
+        // Not signing stands for nothing that was written out: b4 is asked again.
+        assert_eq!(flight.toggle_sign(), Sign::Not);
+        assert!(text_of(&flight).contains("the messages are not written out"));
+        flight.asking_to_write();
+        assert!(text_of(&flight).contains("b4 is writing the messages out"));
+    }
+
+    #[test]
+    fn marks_follow_who_they_are_for_as_the_letter_changes() {
+        let mut held = crate::tui::bench::series("b4/probe", &[1]);
+        let lines = |names: &[&str]| {
+            std::iter::once(String::from("probe: a series"))
+                .chain(
+                    names
+                        .iter()
+                        .map(|name| format!("{name} <{name}@example.org>")),
+                )
+                .collect()
+        };
+        held.cover.lines = lines(&["To: alice", "Cc: list"]);
+        let mut flight = Flight::of(&held);
+        flight.toggle_kept();
+        assert_eq!(flight.kept(), [false, true]);
+
+        // b4 collected one more: the two there stay as marked, the new one is kept.
+        held.cover.lines = lines(&["To: alice", "Cc: list", "Cc: dev"]);
+        flight.adopt(&held);
+        assert_eq!(flight.kept(), [false, true, true]);
+
+        // The letter was written as marked: who was dropped is gone.
+        held.cover.lines = lines(&["Cc: list"]);
+        flight.adopt(&held);
+        assert_eq!(flight.kept(), [true]);
+    }
+    #[test]
+    fn sending_is_asked_with_the_person_alone_under_the_mark_until_it_is_moved() {
+        let step = |words: &[&str]| ActionStep {
+            argv: words.iter().map(|word| word.to_string()).collect(),
+            stdin: None,
+            cwd: std::env::temp_dir(),
+            env: std::collections::BTreeMap::new(),
+            risk: loreroll_core::model::Risk::Send,
+            summary: String::from("sends"),
+        };
+        let to_myself = step(&["b4", "send", "--reflect"]);
+        let to_everyone = step(&["b4", "send"]);
+        let mut flight = flight();
+        assert!(flight.said_yes().is_none(), "nothing is asked yet");
+
+        flight.ask_to_send(to_myself.clone(), to_everyone.clone());
+        let text = text_of(&flight);
+        assert!(
+            text.contains("to you alone  b4 send --reflect\n")
+                && text.contains("to everyone   b4 send\n")
+                && text.ends_with(
+                    "b4 asks once more on the terminal before anything leaves.\n\nTab moves · y says yes · c copies the command under the mark · anything else sends nothing"
+                ),
+            "{text}"
+        );
+        assert_eq!(
+            flight.command_under_the_mark().as_deref(),
+            Some("b4 send --reflect")
+        );
+        // Nothing is sent before yes was said twice.
+        assert_eq!(flight.said_yes(), None, "the first yes is only noted");
+        assert!(
+            text_of(&flight).ends_with("y once more sends it · anything else sends nothing"),
+            "{}",
+            text_of(&flight)
+        );
+        assert_eq!(flight.said_yes(), Some((to_myself.clone(), Whom::Myself)));
+
+        flight.ask_to_send(to_myself.clone(), to_everyone.clone());
+        flight.move_the_mark();
+        assert_eq!(flight.command_under_the_mark().as_deref(), Some("b4 send"));
+        assert_eq!(flight.said_yes(), None);
+        assert_eq!(flight.said_yes(), Some((to_everyone, Whom::Everyone)));
+    }
+
+    #[test]
+    fn the_send_tab_is_entered_with_the_messages_asked_for_once_the_series_changed() {
+        let mut flight = flight();
+        assert!(!flight.step_tab(true), "the cover letter asks for nothing");
+        assert!(flight.step_tab(true), "nothing was written out yet");
+        flight.asking_to_write();
+        assert!(
+            !flight.step_tab(false) && !flight.step_tab(true),
+            "b4 is writing"
+        );
+        flight.wrote(Ok(Written {
+            messages: Vec::new(),
+        }));
+        assert!(
+            !flight.step_tab(true) && !flight.step_tab(true),
+            "what was written out is there, and a walk round asks for nothing"
+        );
+        flight.stale();
+        assert!(
+            flight.step_tab(true),
+            "asked for again once the series changed"
+        );
+    }
+}

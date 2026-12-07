@@ -466,19 +466,19 @@ fn series_at(branch: Option<&str>) -> Result<(Git, Series), Failure> {
 }
 
 /// What the steps of the plan said, run one after another where nobody has to answer. A step
-/// that ended with anything but 0 is the failure, in its own words, and nothing runs after it.
-fn ran(plan: &ActionPlan, env: &BTreeMap<OsString, OsString>) -> Result<String, Failure> {
-    let mut said = Vec::new();
-    for step in &plan.steps {
-        let answer = action::execute(step, env)?;
-        let status = answer.status;
-        let words = words_of(&answer);
-        match status {
-            Some(0) => said.push(words),
-            _ => return Err(ended_with(step, status, &words)),
-        }
-    }
-    Ok(said.join("\n"))
+/// that ended with anything but 0 is the failure, in its last words, and nothing runs after
+/// it.
+pub(crate) fn ran(
+    plan: &ActionPlan,
+    env: &BTreeMap<OsString, OsString>,
+) -> Result<String, Failure> {
+    let said = action::carry_through(plan, env)?;
+    Ok(said
+        .iter()
+        .map(words_of)
+        .filter(|words| !words.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 /// The step run where the person sees it, an editor: its terminal is where it says all it
@@ -491,14 +491,14 @@ fn at_terminal(step: &ActionStep, env: &BTreeMap<OsString, OsString>) -> Result<
 }
 
 /// What a program said on its outputs, as it said it.
-fn words_of(answer: &Said) -> String {
+pub(crate) fn words_of(answer: &Said) -> String {
     format!("{}{}", answer.stderr(), answer.stdout())
         .trim()
         .to_string()
 }
 
 /// A step that ended with anything but 0, as the failure of the command.
-fn ended_with(step: &ActionStep, status: Option<i32>, words: &str) -> Failure {
+pub(crate) fn ended_with(step: &ActionStep, status: Option<i32>, words: &str) -> Failure {
     let how = match status {
         Some(code) => format!("status {code}"),
         None => String::from("a signal"),

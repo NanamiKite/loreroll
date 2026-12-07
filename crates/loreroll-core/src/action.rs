@@ -59,6 +59,35 @@ pub fn carry_out(
     Ok(None)
 }
 
+/// Runs the steps of the plan one after another, each as [`execute`] runs a step, and comes
+/// back with what each of them said, the first first. `Err` when one could not be run or
+/// waited for, or ended with anything but 0: nothing runs after it, its last words are the
+/// error's, and what it left is for the person to finish or to undo. A step that sends mail
+/// is refused, as [`execute`] refuses it.
+pub fn carry_through(
+    plan: &ActionPlan,
+    env: &BTreeMap<OsString, OsString>,
+) -> Result<Vec<Said>, Error> {
+    let mut said = Vec::with_capacity(plan.steps.len());
+    for step in &plan.steps {
+        let answer = execute(step, env)?;
+        if answer.status != Some(0) {
+            return Err(Error::Command {
+                command: step.shown(),
+                dir: step.cwd.display().to_string(),
+                status: answer.status,
+                message: format!(
+                    "{}: {}",
+                    git::ended(answer.status),
+                    git::tail(&format!("{}{}", answer.stderr(), answer.stdout()))
+                ),
+            });
+        }
+        said.push(answer);
+    }
+    Ok(said)
+}
+
 /// Runs the step where the person sees it, with the terminal of whoever calls: for a program
 /// that talks to them, an editor. The caller gives the terminal up before and takes it back
 /// after. It is waited for as long as it runs, and what the step says of its input is not
@@ -277,5 +306,45 @@ mod tests {
         assert_eq!(send(&mailing, &BTreeMap::new()).expect("it runs"), Some(7));
         let refused = send(&step(&["true"], None), &BTreeMap::new()).expect_err("it sends no mail");
         assert!(refused.to_string().contains("sends no mail"), "{refused}");
+    }
+
+    #[test]
+    fn a_plan_comes_back_with_what_every_step_said_and_with_the_words_of_one_that_did_not_end_well()
+    {
+        let plan = ActionPlan {
+            title: String::from("says"),
+            steps: vec![
+                step(&["sh", "-c", "echo one"], None),
+                step(&["sh", "-c", "echo two >&2"], None),
+            ],
+        };
+
+        let said = carry_through(&plan, &BTreeMap::new()).expect("they end well");
+
+        assert_eq!(said[0].stdout(), "one\n");
+        assert_eq!(said[1].stderr(), "two\n");
+
+        let plan = ActionPlan {
+            steps: vec![
+                step(&["true"], None),
+                step(&["sh", "-c", "echo why >&2; exit 5"], None),
+            ],
+            ..plan
+        };
+        let refused = carry_through(&plan, &BTreeMap::new()).expect_err("one did not end well");
+        assert!(
+            matches!(
+                &refused,
+                Error::Command {
+                    status: Some(5),
+                    ..
+                }
+            ),
+            "{refused}"
+        );
+        assert!(
+            refused.to_string().ends_with("exited with status 5: why"),
+            "{refused}"
+        );
     }
 }

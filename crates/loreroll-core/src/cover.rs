@@ -160,6 +160,19 @@ impl Draft {
             )],
         })
     }
+
+    /// Whether the cover letter of the series is the draft now, as the branch holds it: what
+    /// `b4` says of taking it is checked against what it wrote.
+    pub fn taken(&self, git: &Git, series: &Series) -> Result<bool, Error> {
+        let Some(now) = git.cover_of(&series.branch)? else {
+            return Ok(false);
+        };
+        let drafted = std::fs::read_to_string(&self.file).map_err(|error| Error::Io {
+            context: String::from("reading the cover letter as it was to be"),
+            source: error,
+        })?;
+        Ok(git.letter(&now.commit)?.trim_end() == drafted.trim_end())
+    }
 }
 
 /// `b4 prep` with `argument` in the work tree of the series, changing the cover letter.

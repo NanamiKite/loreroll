@@ -69,6 +69,7 @@ pub fn repo(cover: &str, patched: bool) -> TempDir {
     git(&["checkout", "-q", "-b", "b4/probe"]);
     std::fs::write(dir.path().join("cover.txt"), cover).expect("the letter is written");
     git(&["commit", "-q", "--allow-empty", "-F", "cover.txt"]);
+    std::fs::remove_file(dir.path().join("cover.txt")).expect("the letter leaves nothing behind");
     if patched {
         std::fs::write(
             dir.path().join("a.c"),

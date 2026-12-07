@@ -12,6 +12,8 @@ mod repository;
 
 use archive::{Answer, Archive, gzipped};
 
+use base64::Engine as _;
+
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -197,6 +199,21 @@ impl Session {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if texts.iter().all(|text| screen(self).contains(text)) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// Whether the screen as it stands comes to say every one of `texts` and none of `gone`.
+    fn comes_to(&self, texts: &[&str], gone: &[&str]) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            let page = screen(self);
+            if texts.iter().all(|text| page.contains(text))
+                && gone.iter().all(|text| !page.contains(text))
+            {
                 return true;
             }
             thread::sleep(Duration::from_millis(20));
@@ -998,6 +1015,414 @@ fn a_signal_while_b4_is_still_asked_about_the_trailers_takes_the_mailbox_with_it
     );
 }
 
+/// The cover letter as b4 writes it before anything was sent, going to `recipients`.
+fn letter(recipients: &[&str]) -> String {
+    let mut letter = String::from("frobnicator: check the return value\n\nA series.\n\n");
+    for recipient in recipients {
+        letter.push_str(recipient);
+        letter.push('\n');
+    }
+    if !recipients.is_empty() {
+        letter.push('\n');
+    }
+    letter.push_str(
+        "--- b4-submit-tracking ---\n\
+         # This section is used internally by b4 prep for tracking purposes.\n\
+         {\n  \"series\": {\n    \"revision\": 1,\n    \
+         \"change-id\": \"20261207-frobnicator-dfecd3601f64\",\n    \"prefixes\": []\n  }\n}\n",
+    );
+    letter
+}
+
+/// What git said in `dir` of `args`, which ran well.
+#[allow(clippy::expect_used)]
+fn said_in(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {} was refused: {}{}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// A checker of the test's own, outside any repository: it says `said` of a patch that calls
+/// `frob_enable`, and nothing of any other. Kept so that it is there as long as b4 runs it.
+#[allow(clippy::expect_used)]
+fn checker(said: &str) -> TempDir {
+    let dir = tempfile::tempdir().expect("a place for the checker");
+    let script = dir.path().join("check");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh
+# Says of a patch what checkpatch would of it.
+patch=$(cat)
+case \"$patch\" in
+*\"frob_enable\"*)
+\techo '{said}'
+\t;;
+esac
+"
+        ),
+    )
+    .expect("the checker is written");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("the checker can be run");
+    dir
+}
+
+/// An editor of the test's own: it writes down how it was called into `notes`, and makes the
+/// first line of the file it was opened on what the checker would have it.
+#[allow(clippy::expect_used)]
+fn editor_at(notes: &Path) -> std::path::PathBuf {
+    let script = notes.join("editor");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh
+# Says how the editor was called, and makes the first line what the checker would have it.
+printf '%s\\n' \"$@\" > '{}/saw'
+sed -i '1s/.*/\\tint ret = 0;/' \"$2\"
+",
+            notes.display()
+        ),
+    )
+    .expect("the editor is written");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("the editor can be run");
+    script
+}
+
+/// The workbench on the series of `repo`, which sent nothing yet: with a home and a scratch
+/// directory of the test's own — the latter is `TMPDIR`, where what b4 writes out goes — and
+/// with `more` in its surroundings. What comes back is the scratch directory and the session,
+/// once the page is up.
+#[allow(clippy::expect_used)]
+fn unsent(repo: &TempDir, more: &[(&str, &str)]) -> (TempDir, Session) {
+    let home = tempfile::tempdir().expect("a home");
+    let scratch = tempfile::tempdir().expect("a directory for what is written out");
+    let mut surroundings = surroundings("http://127.0.0.1:9", home.path().to_str().expect("text"));
+    surroundings.push(("TMPDIR", scratch.path().display().to_string()));
+    let surroundings = surroundings
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .chain(more.iter().copied())
+        .collect::<Vec<_>>();
+    let session = Session::in_dir(repo.path(), &surroundings);
+    assert!(
+        session.shows_all(&["has not been sent yet"]),
+        "the workbench is up:\n{}",
+        screen(&session)
+    );
+    (scratch, session)
+}
+
+/// The status line once b4 answered and the panel waits for a key.
+const SETTLED: &str = "Tab · j k · Enter · r · ? keys · Esc closes";
+
+/// What the terminal is told to keep of `text`.
+fn copied(text: &str) -> String {
+    format!(
+        "\x1b]52;c;{}\x07",
+        base64::engine::general_purpose::STANDARD.encode(text)
+    )
+}
+
+#[test]
+fn a_finding_is_fixed_in_the_editor_at_its_line_and_the_checker_is_asked_again() {
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let repo = repository::repo(&letter(&[]), true);
+    repository::checkout(repo.path(), "b4/probe");
+    let checker = checker("a.c:1: ERROR: frob_enable is not to be called");
+    said_in(
+        repo.path(),
+        &[
+            "config",
+            "b4.prep-perpatch-check-cmd",
+            &checker.path().join("check").display().to_string(),
+        ],
+    );
+    let notes = tempfile::tempdir().expect("a directory for the editor's notes");
+    let editor = editor_at(notes.path());
+    let (_scratch, mut session) = unsent(&repo, &[("EDITOR", editor.to_str().expect("text"))]);
+
+    // The panel says what the checker said of the patch, and where.
+    session.press(b"p");
+    assert!(
+        session.shows_all(&[
+            "before sending b4/probe",
+            "check: a.c:1: ERROR: frob_enable is not to be called",
+            "1 error",
+        ]),
+        "the panel says what the checker said:\n{}",
+        screen(&session)
+    );
+
+    // Enter opens the editor on that line, in the patch as the checker saw it. What the
+    // editor left is folded into the patch, and the checker is asked again.
+    session.press(b"\r");
+    assert!(
+        session.shows_all(&["the patch is as the editor left it."]),
+        "the patch is taken as the editor left it:\n{}",
+        screen(&session)
+    );
+    assert!(
+        session.comes_to(&["1 patch passed"], &["ERROR: frob_enable"]),
+        "the patch passes now:\n{}",
+        screen(&session)
+    );
+    assert!(
+        session.shows("loreroll: fold what the editor left"),
+        "the terminal is told what is done to the branch meanwhile"
+    );
+    let saw = std::fs::read_to_string(notes.path().join("saw"))
+        .expect("the editor said how it was called");
+    assert_eq!(saw, format!("+1\n{}\n", repo.path().join("a.c").display()));
+    let file = said_in(repo.path(), &["show", "b4/probe:a.c"]);
+    assert!(
+        file.contains("\tint ret = 0;") && !file.contains("frob_enable"),
+        "{file}"
+    );
+    assert_eq!(
+        said_in(repo.path(), &["status", "--short", "--branch"]).trim(),
+        "## b4/probe",
+        "the branch is checked out again, with nothing left over"
+    );
+
+    // The panel goes with q; the next q ends the workbench.
+    session.press(b"q");
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert_eq!(ended.code, 0, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+}
+
+#[test]
+fn the_cover_letter_says_whom_it_goes_to_and_is_taken_as_marked() {
+    if !b4_is_here() {
+        return;
+    }
+    let repo = repository::repo(
+        &letter(&[
+            "To: Alice Maintainer <alice@example.org>",
+            "Cc: List <list@example.org>",
+        ]),
+        true,
+    );
+    repository::checkout(repo.path(), "b4/probe");
+    let (scratch, mut session) = unsent(&repo, &[]);
+
+    // The panel's tab of the cover letter says whom the letter goes to, all kept.
+    session.press(b"p");
+    assert!(
+        session.shows_all(&[SETTLED]),
+        "b4 is not asked of:\n{}",
+        screen(&session)
+    );
+    session.press(b"\t");
+    assert!(
+        session.shows_all(&[
+            "[x] To: Alice Maintainer <alice@example.org>",
+            "[x] Cc: List <list@example.org>",
+        ]),
+        "the letter's recipients are marked as kept:\n{}",
+        screen(&session)
+    );
+
+    // Space drops the one under the mark; Enter has b4 take the letter as marked.
+    session.press(b" ");
+    assert!(
+        session.shows_all(&["[ ] To: Alice Maintainer <alice@example.org>"]),
+        "{}",
+        screen(&session)
+    );
+    session.press(b"\r");
+    assert!(
+        session.shows_all(&["the cover letter is written as marked."]),
+        "b4 took the letter:\n{}",
+        screen(&session)
+    );
+    assert!(
+        session.shows_all(&[SETTLED, "[x] Cc: List <list@example.org>"]),
+        "the series is read again, with the letter as it goes out now:\n{}",
+        screen(&session)
+    );
+    assert!(
+        !screen(&session).contains("To: Alice"),
+        "Alice is dropped from the letter:\n{}",
+        screen(&session)
+    );
+    let commits = said_in(repo.path(), &["log", "--format=%B", "b4/probe"]);
+    assert!(
+        commits.contains("Cc: List <list@example.org>") && !commits.contains("To: Alice"),
+        "{commits}"
+    );
+    assert_eq!(
+        said_in(repo.path(), &["rev-list", "--count", "main..b4/probe"]).trim(),
+        "2",
+        "the cover letter and the patch are the series still"
+    );
+    assert_eq!(
+        said_in(repo.path(), &["status", "--short", "--branch"]).trim(),
+        "## b4/probe"
+    );
+
+    session.press(b"q");
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert_eq!(ended.code, 0, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+    assert!(
+        nothing_left(&scratch),
+        "the draft of the letter goes with the work that took it"
+    );
+}
+
+#[test]
+fn what_would_go_out_is_written_out_and_looked_over_before_anything_is_asked() {
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let repo = repository::repo(&letter(&["To: Series List <series@example.org>"]), true);
+    repository::checkout(repo.path(), "b4/probe");
+    // The series has somewhere to go, so that b4 comes to its own question.
+    said_in(
+        repo.path(),
+        &[
+            "config",
+            "b4.send-series-to",
+            "Series List <series@example.org>",
+        ],
+    );
+    let (scratch, mut session) = unsent(&repo, &[]);
+    let tags = || said_in(repo.path(), &["tag", "-l"]);
+
+    // With no key to sign with, b4 writes nothing; the panel says so, and how to have b4
+    // not sign.
+    session.press(b"p");
+    session.press(b"\t");
+    session.press(b"\t");
+    assert!(
+        session.shows_all(&["b4 wrote nothing:", "S has b4 not sign"]),
+        "b4 could not sign:\n{}",
+        screen(&session)
+    );
+    assert!(
+        session.shows_all(&[SETTLED]),
+        "b4 is not asked of:\n{}",
+        screen(&session)
+    );
+
+    // S has b4 write them out without a signature; the panel lists them, and Enter shows
+    // one as b4 wrote it.
+    session.press(b"S");
+    assert!(
+        session.shows_all(&[
+            "1 message as they would go out",
+            "0001-frobnicator-check-the-return-value.eml",
+            "to: Series List <series@example.org>",
+        ]),
+        "the messages are listed:\n{}",
+        screen(&session)
+    );
+    session.press(b"\r");
+    assert!(
+        session.shows_all(&[
+            "From: Probe <probe@example.org>",
+            "Subject: ",
+            "frobnicator: check the return value",
+        ]),
+        "the message is on the screen as b4 wrote it:\n{}",
+        screen(&session)
+    );
+    session.press(b"\r");
+    assert!(
+        session.comes_to(&["1 message as they would go out"], &["From: Probe"]),
+        "the list again:\n{}",
+        screen(&session)
+    );
+
+    // s asks whether anything goes out, with you alone under the mark; c copies that command.
+    session.press(b"s");
+    assert!(
+        session.shows_all(&[
+            "what would go out for b4/probe, and to whom:",
+            "to you alone  b4 send --reflect --no-sign",
+            "to everyone   b4 send --no-sign",
+        ]),
+        "the box asks whether, and to whom:\n{}",
+        screen(&session)
+    );
+    session.press(b"c");
+    assert!(
+        session.shows(&copied("b4 send --reflect --no-sign")),
+        "the command under the mark is copied through the terminal"
+    );
+
+    // Tab moves the mark to everyone: that is the command copied then.
+    session.press(b"\t");
+    session.press(b"c");
+    assert!(
+        session.shows(&copied("b4 send --no-sign")),
+        "the command under the mark is copied through the terminal"
+    );
+
+    // One yes is not enough: anything else sends nothing, and b4 is not asked.
+    session.press(b"y");
+    assert!(
+        session.shows_all(&["y once more sends it"]),
+        "the box asks once more:\n{}",
+        screen(&session)
+    );
+    session.press(b"n");
+    assert!(
+        session.comes_to(&["1 message as they would go out"], &["and to whom:"]),
+        "the box is gone:\n{}",
+        screen(&session)
+    );
+    assert!(tags().is_empty(), "nothing was sent");
+
+    // A second yes has b4 send before the person, where b4 asks once more itself. A break
+    // typed there is b4's: the workbench goes on, and nothing was sent.
+    session.press(b"s");
+    session.press(b"y");
+    session.press(b"y");
+    assert!(
+        session.shows("Ctrl-C to abort"),
+        "b4 asks once more on the terminal:\n{}",
+        screen(&session)
+    );
+    session.press(b"\x03");
+    assert!(
+        session.shows_all(&["`b4 send --reflect --no-sign` in "]),
+        "the panel is back, and says how b4 ended:\n{}",
+        screen(&session)
+    );
+    assert!(tags().is_empty(), "nothing was sent");
+    assert!(
+        nothing_left(&scratch),
+        "what was written out goes with the work that wrote it"
+    );
+
+    session.press(b"q");
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert_eq!(ended.code, 0, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+}
 #[test]
 fn a_state_file_that_cannot_be_opened_is_said_before_the_terminal_is_taken() {
     let repo = repository::repo(repository::COVER_UNSENT, false);

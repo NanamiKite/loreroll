@@ -10,6 +10,7 @@ name = "loreroll"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.23"
 loreroll-core = { path = "../loreroll-core" }
 ratatui = "0.30"
 rustix = { version = "1", features = ["event"] }

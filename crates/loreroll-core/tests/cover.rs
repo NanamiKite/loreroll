@@ -197,11 +197,19 @@ fn a_marked_letter_is_written_back_as_marked_and_with_everything_else_as_it_was(
     let editor = step.env.get("GIT_CONFIG_VALUE_0").expect("an editor");
     assert!(editor.starts_with("cp "), "{editor}");
     let before = said_of_cover(&held, &series);
+    assert!(
+        !draft.taken(&git, &series).expect("the branch is read"),
+        "the letter is not the draft yet"
+    );
     let said = action::execute(step, git.environment()).expect("b4 runs");
     assert_eq!(said.status, Some(0), "{}", said.stderr());
     assert!(said.stderr().contains("Cover letter updated."), "{said:?}");
 
     let series = the_series(&held);
+    assert!(
+        draft.taken(&git, &series).expect("the branch is read"),
+        "the letter on the branch is the draft now"
+    );
     assert_eq!(
         cover::recipients(&series),
         vec![Recipient {

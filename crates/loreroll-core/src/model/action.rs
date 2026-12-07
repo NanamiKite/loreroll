@@ -61,10 +61,13 @@ impl ActionStep {
     /// its environment: nothing is written to any configuration, and a program that asks git
     /// what is configured, as b4 does, sees it before what the repository or the person says.
     pub fn with_git_config(mut self, name: &str, value: &str) -> Self {
+        // A count already there that git would refuse — no number, or one that leaves no room
+        // for the entry to come — is no entry to come after: the first takes its place.
         let next = self
             .env
             .get("GIT_CONFIG_COUNT")
             .and_then(|count| count.parse::<usize>().ok())
+            .filter(|count| *count < i32::MAX as usize)
             .unwrap_or(0);
         self.env
             .insert(String::from("GIT_CONFIG_COUNT"), (next + 1).to_string());
@@ -205,6 +208,26 @@ mod tests {
                 (String::from("GIT_CONFIG_VALUE_1"), String::from("Ada")),
             ]
         );
+    }
+
+    #[test]
+    fn a_count_a_step_carries_that_git_would_refuse_is_no_entry_to_come_after() {
+        for count in ["many", "2147483647", "18446744073709551615"] {
+            let asked = step(Risk::LocalMutate)
+                .in_env("GIT_CONFIG_COUNT", count)
+                .with_git_config("core.editor", "vim");
+
+            assert_eq!(
+                asked.env.get("GIT_CONFIG_COUNT"),
+                Some(&String::from("1")),
+                "{count}"
+            );
+            assert_eq!(
+                asked.env.get("GIT_CONFIG_KEY_0"),
+                Some(&String::from("core.editor")),
+                "{count}"
+            );
+        }
     }
 
     #[test]

@@ -188,8 +188,13 @@ fn surroundings(
     given: &BTreeMap<OsString, OsString>,
     step: &ActionStep,
 ) -> BTreeMap<OsString, OsString> {
-    let theirs = entries(counted);
     let added = entries(step.env.get("GIT_CONFIG_COUNT").map(OsStr::new));
+    // With the step's entries past it, a count at the most an int holds is one git refuses
+    // the same way: nothing there to keep.
+    let theirs = match entries(counted) {
+        theirs if theirs.saturating_add(added) <= MOST_ENTRIES => theirs,
+        _ => 0,
+    };
     given
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
@@ -217,6 +222,9 @@ fn surroundings(
         .collect()
 }
 
+/// The most entries of git configuration a count may name: what an int holds.
+const MOST_ENTRIES: usize = i32::MAX as usize;
+
 /// How many entries of git configuration a `GIT_CONFIG_COUNT` of `count` names. What git
 /// would refuse — not a number, or more than an int holds — names none: there is nothing
 /// there to keep.
@@ -224,7 +232,7 @@ fn entries(count: Option<&OsStr>) -> usize {
     count
         .and_then(|count| count.to_str())
         .and_then(|count| count.parse::<usize>().ok())
-        .filter(|count| *count <= i32::MAX as usize)
+        .filter(|count| *count <= MOST_ENTRIES)
         .unwrap_or(0)
 }
 
@@ -387,16 +395,21 @@ mod tests {
         assert_eq!(git_says("user.email"), "ada@example.org\n");
         assert_eq!(git_says("user.name"), "Ada Lovelace\n");
 
-        // A count git refuses leaves nothing to keep: the step's entries stand as they are.
-        let added = surroundings(Some(OsStr::new("many")), &BTreeMap::new(), &asked);
-        assert_eq!(
-            added.get(OsStr::new("GIT_CONFIG_COUNT")),
-            Some(&OsString::from("1"))
-        );
-        assert_eq!(
-            added.get(OsStr::new("GIT_CONFIG_KEY_0")),
-            Some(&OsString::from("core.editor"))
-        );
+        // A count git would refuse leaves nothing to keep — no number, or one that with the
+        // step's entry runs past what a count may hold: the step's entries stand as they are.
+        for count in ["many", "2147483647"] {
+            let added = surroundings(Some(OsStr::new(count)), &BTreeMap::new(), &asked);
+            assert_eq!(
+                added.get(OsStr::new("GIT_CONFIG_COUNT")),
+                Some(&OsString::from("1")),
+                "{count}"
+            );
+            assert_eq!(
+                added.get(OsStr::new("GIT_CONFIG_KEY_0")),
+                Some(&OsString::from("core.editor")),
+                "{count}"
+            );
+        }
     }
 
     #[test]

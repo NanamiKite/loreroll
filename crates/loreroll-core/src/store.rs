@@ -81,25 +81,18 @@ impl Store {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(|error| refused(&path, &error.to_string()))?;
-        let made = match version {
+        match version {
             0 => connection
                 .execute_batch(TABLES)
-                .and_then(|()| connection.pragma_update(None, "user_version", LAYOUT)),
+                .and_then(|()| connection.pragma_update(None, "user_version", LAYOUT))
+                .map_err(|error| refused(&path, &error.to_string()))?,
             // The layout before said of a kept parse only which mail it was made of, not
             // whether the file is that parse. Nothing kept then is said to be one this build
             // reads, so the mail of each thread is decoded once again.
-            1 => migrate(&mut connection),
-            LAYOUT => Ok(()),
-            newer => {
-                return Err(refused(
-                    &path,
-                    &format!(
-                        "it is laid out as {newer}, and this loreroll knows no later than {LAYOUT}"
-                    ),
-                ));
-            }
-        };
-        made.map_err(|error| refused(&path, &error.to_string()))?;
+            1 => migrate(&mut connection, &path)?,
+            LAYOUT => {}
+            newer => return Err(unknown(&path, newer)),
+        }
         Ok(Self {
             path,
             connection: Mutex::new(connection),
@@ -390,14 +383,34 @@ impl Store {
 /// cut off halfway would leave a file of neither layout, to be opened by none. The turn is
 /// taken first, and the layout read again within it: another process may have laid the file
 /// out while this one waited for the turn.
-fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
-    let work = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let version: i64 = work.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != LAYOUT {
-        work.execute_batch("ALTER TABLE thread ADD COLUMN parse_sha256 TEXT")?;
-        work.pragma_update(None, "user_version", LAYOUT)?;
+fn migrate(connection: &mut Connection, path: &Path) -> Result<(), Error> {
+    let sqlite = |error: rusqlite::Error| refused(path, &error.to_string());
+    let work = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sqlite)?;
+    let version: i64 = work
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(sqlite)?;
+    match version {
+        // Laid out by another process while this one waited for the turn.
+        LAYOUT => work.commit().map_err(sqlite),
+        1 => work
+            .execute_batch("ALTER TABLE thread ADD COLUMN parse_sha256 TEXT")
+            .and_then(|()| work.pragma_update(None, "user_version", LAYOUT))
+            .and_then(|()| work.commit())
+            .map_err(sqlite),
+        // Laid out by a loreroll newer than this one in the meantime: left to it, as such a
+        // file found at the start is.
+        newer => Err(unknown(path, newer)),
     }
-    work.commit()
+}
+
+/// The refusal of a file laid out by a loreroll newer than this one. It is left as it is.
+fn unknown(path: &Path, layout: i64) -> Error {
+    refused(
+        path,
+        &format!("it is laid out as {layout}, and this loreroll knows no later than {LAYOUT}"),
+    )
 }
 
 /// What the cache knows of a thread it keeps.
@@ -616,18 +629,29 @@ mod tests {
         let work = other
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .expect("the turn is taken");
-        let waiting = std::thread::spawn(move || Store::open(dir.path()));
-        std::thread::sleep(Duration::from_millis(300));
+        let (going, gone) = std::sync::mpsc::channel::<()>();
+        let waiting = std::thread::spawn(move || {
+            going
+                .send(())
+                .expect("the one holding the turn is listening");
+            let started = std::time::Instant::now();
+            (Store::open(dir.path()), started.elapsed())
+        });
+        gone.recv().expect("the other is about to open the file");
+        let hold = Duration::from_millis(300);
+        std::thread::sleep(hold);
         work.execute_batch("ALTER TABLE thread ADD COLUMN parse_sha256 TEXT")
             .expect("the other lays it out");
         work.pragma_update(None, "user_version", LAYOUT)
             .expect("the other says so");
         work.commit().expect("the other is done");
 
-        let store = waiting
-            .join()
-            .expect("the one waiting ends")
-            .expect("the file opens");
+        let (store, waited) = waiting.join().expect("the one waiting ends");
+        assert!(
+            waited >= hold / 2,
+            "opened after {waited:?}: the one waiting was at the turn while the other held it"
+        );
+        let store = store.expect("the file opens");
         assert!(
             store
                 .ticked("a-series", 2)
@@ -637,6 +661,36 @@ mod tests {
         store
             .parsed(KEY, &Parsed::of("abc", "def"))
             .expect("what is kept says of its own bytes");
+    }
+
+    #[test]
+    fn a_file_laid_out_by_a_newer_loreroll_in_the_meantime_is_refused_and_left_as_it_is() {
+        let (dir, store) = opened();
+        drop(store);
+        let path = dir.path().join(FILE);
+        let newer = Connection::open(&path).expect("the file opens");
+        newer
+            .pragma_update(None, "user_version", LAYOUT + 1)
+            .expect("a newer loreroll lays it out its way");
+
+        let mut connection = Connection::open(&path).expect("the file opens");
+        let refused = migrate(&mut connection, &path)
+            .expect_err("the file is of no layout this build lays out");
+
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!("it is laid out as {}", LAYOUT + 1)),
+            "{refused}"
+        );
+        let laid_out: i64 = newer
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("the layout is read");
+        assert_eq!(
+            laid_out,
+            LAYOUT + 1,
+            "the file is as the newer loreroll left it"
+        );
     }
 
     #[test]

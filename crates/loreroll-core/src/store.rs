@@ -14,7 +14,10 @@ use crate::{ENGINE_REVISION, SCHEMA_VERSION};
 
 /// Name of the file in the state directory.
 pub const FILE: &str = "loreroll.db";
-/// The layout of the file, as `PRAGMA user_version` keeps it.
+/// The layout of the file, as `PRAGMA user_version` keeps it. The layout before said of a
+/// kept parse only which mail it was made of, not whether the file is that parse: nothing
+/// kept then is said to be one this build reads, so the mail of each thread is decoded once
+/// again.
 const LAYOUT: i64 = 2;
 /// How long a caller waits for another process that is writing to the file.
 const WAIT: Duration = Duration::from_secs(5);
@@ -81,17 +84,18 @@ impl Store {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(|error| refused(&path, &error.to_string()))?;
-        match version {
-            0 => connection
-                .execute_batch(TABLES)
-                .and_then(|()| connection.pragma_update(None, "user_version", LAYOUT))
-                .map_err(|error| refused(&path, &error.to_string()))?,
-            // The layout before said of a kept parse only which mail it was made of, not
-            // whether the file is that parse. Nothing kept then is said to be one this build
-            // reads, so the mail of each thread is decoded once again.
-            1 => migrate(&mut connection, &path)?,
-            LAYOUT => {}
-            newer => return Err(unknown(&path, newer)),
+        if version > LAYOUT {
+            return Err(unknown(&path, version));
+        }
+        // The tables are made only where there are none, and the version was once written
+        // right after them: a file with a `thread` from before `parse_sha256` was known came
+        // to say it is laid out, and has it not. The column is looked for, then, whatever the
+        // version says.
+        let laid_out = version == LAYOUT
+            && has_column(&connection, "parse_sha256")
+                .map_err(|error| refused(&path, &error.to_string()))?;
+        if !laid_out {
+            lay_out(&mut connection, &path)?;
         }
         Ok(Self {
             path,
@@ -379,11 +383,14 @@ impl Store {
     }
 }
 
-/// Lays a file of the layout before out as [`LAYOUT`] does, in one transaction: a process
-/// cut off halfway would leave a file of neither layout, to be opened by none. The turn is
-/// taken first, and the layout read again within it: another process may have laid the file
-/// out while this one waited for the turn.
-fn migrate(connection: &mut Connection, path: &Path) -> Result<(), Error> {
+/// Lays the file out as [`LAYOUT`] does, from whatever there is of it, in one transaction: a
+/// process cut off halfway would leave a file of neither layout, to be opened by none. The
+/// turn is taken first, and the version read again within it: another process may have laid
+/// the file out while this one waited for the turn. What is there is looked at, not told of by
+/// the version alone: the tables are made only where there are none, and the column only
+/// where `table_info` says it is missing, for a second adding fails. The version is written
+/// last, of a file that is laid out.
+fn lay_out(connection: &mut Connection, path: &Path) -> Result<(), Error> {
     let sqlite = |error: rusqlite::Error| refused(path, &error.to_string());
     let work = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -391,18 +398,27 @@ fn migrate(connection: &mut Connection, path: &Path) -> Result<(), Error> {
     let version: i64 = work
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(sqlite)?;
-    match version {
-        // Laid out by another process while this one waited for the turn.
-        LAYOUT => work.commit().map_err(sqlite),
-        1 => work
-            .execute_batch("ALTER TABLE thread ADD COLUMN parse_sha256 TEXT")
-            .and_then(|()| work.pragma_update(None, "user_version", LAYOUT))
-            .and_then(|()| work.commit())
-            .map_err(sqlite),
-        // Laid out by a loreroll newer than this one in the meantime: left to it, as such a
-        // file found at the start is.
-        newer => Err(unknown(path, newer)),
+    // Laid out by a loreroll newer than this one in the meantime: left to it, as such a file
+    // found at the start is.
+    if version > LAYOUT {
+        return Err(unknown(path, version));
     }
+    work.execute_batch(TABLES).map_err(sqlite)?;
+    if !has_column(&work, "parse_sha256").map_err(sqlite)? {
+        work.execute_batch("ALTER TABLE thread ADD COLUMN parse_sha256 TEXT")
+            .map_err(sqlite)?;
+    }
+    work.pragma_update(None, "user_version", LAYOUT)
+        .map_err(sqlite)?;
+    work.commit().map_err(sqlite)
+}
+
+/// Whether `thread` has the column `column`: a table that is not there has none.
+fn has_column(connection: &Connection, column: &str) -> rusqlite::Result<bool> {
+    let mut query = connection.prepare("PRAGMA table_info(thread)")?;
+    let names = query.query_map([], |row| row.get::<_, String>(1))?;
+    let names = names.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(names.iter().any(|name| name.as_str() == column))
 }
 
 /// The refusal of a file laid out by a loreroll newer than this one. It is left as it is.
@@ -502,6 +518,41 @@ mod tests {
 
     const KEY: &str = "0123456789abcdef0123456789abcdef";
 
+    /// The tables as the layout before made them: the same, with `thread` saying of a kept
+    /// parse only which mail it was made of.
+    fn tables_before() -> String {
+        let before = TABLES.replace(
+            "    parsed_schema_version INTEGER,\n    parse_sha256 TEXT\n",
+            "    parsed_schema_version INTEGER\n",
+        );
+        assert_ne!(
+            before, TABLES,
+            "the tables say of the parse's own bytes now"
+        );
+        before
+    }
+
+    /// What the file says of its layout, and whether `thread` has the column saying of a
+    /// parse's own bytes: asked of the file itself, not of what opens it.
+    fn said_of(path: &Path) -> (i64, bool) {
+        let file = Connection::open(path).expect("the file opens");
+        let layout = file
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("the layout is read");
+        let columns = file
+            .prepare("PRAGMA table_info(thread)")
+            .expect("the table is asked of")
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("the columns are read")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("the columns are read");
+        (
+            layout,
+            columns
+                .iter()
+                .any(|column| column.as_str() == "parse_sha256"),
+        )
+    }
     #[test]
     fn ticks_are_kept_for_one_version_of_a_series_and_past_reopening() {
         let (dir, store) = opened();
@@ -564,14 +615,7 @@ mod tests {
         let path = dir.path().join(FILE);
         // As the layout before made it: the same tables, saying of a kept parse only which
         // mail it was made of.
-        let before = TABLES.replace(
-            "    parsed_schema_version INTEGER,\n    parse_sha256 TEXT\n",
-            "    parsed_schema_version INTEGER\n",
-        );
-        assert_ne!(
-            before, TABLES,
-            "the tables say of the parse's own bytes now"
-        );
+        let before = tables_before();
         let old = Connection::open(&path).expect("the file opens");
         old.execute_batch(&before).expect("the tables are made");
         old.execute(
@@ -612,13 +656,119 @@ mod tests {
     }
 
     #[test]
+    fn a_file_of_the_layout_before_that_has_the_column_already_is_laid_out_all_the_same() {
+        let dir = tempfile::tempdir().expect("a state directory");
+        let path = dir.path().join(FILE);
+        let old = Connection::open(&path).expect("the file opens");
+        old.execute_batch(&tables_before())
+            .expect("the tables are made");
+        // Cut off after the column was added and before the layout was said to be this one:
+        // the column is not added a second time.
+        old.execute_batch("ALTER TABLE thread ADD COLUMN parse_sha256 TEXT")
+            .expect("the column is there already");
+        old.execute(
+            "INSERT INTO checked (series, version, msgid) VALUES ('a-series', 2, 'r1@example.org')",
+            [],
+        )
+        .expect("a tick is kept");
+        old.pragma_update(None, "user_version", LAYOUT - 1)
+            .expect("the file says it is of the layout before");
+        assert_eq!(said_of(&path), (LAYOUT - 1, true));
+
+        let store = Store::open(dir.path()).expect("the file opens");
+
+        assert_eq!(said_of(&path), (LAYOUT, true));
+        assert_eq!(
+            store.ticked("a-series", 2).expect("the ticks are read"),
+            BTreeSet::from([MsgId::new("r1@example.org")])
+        );
+    }
+
+    #[test]
+    fn a_file_that_says_nothing_of_its_layout_is_laid_out_whole_with_the_column_it_lacked() {
+        let dir = tempfile::tempdir().expect("a state directory");
+        let path = dir.path().join(FILE);
+        let old = Connection::open(&path).expect("the file opens");
+        old.execute_batch(&tables_before())
+            .expect("the tables are made, as the layout before made them");
+        // Cut off before anything was said of the layout, and from before the pauses were
+        // kept: the thread is from before the column was known.
+        old.execute_batch("DROP TABLE pause")
+            .expect("no pause was kept then");
+        old.execute(
+            "INSERT INTO thread (key, base_url, inbox, root_msgid, fetched_at, blob_sha256)
+             VALUES (?1, 'https://lore.kernel.org', 'all', 'p1@example.org', 7, 'abc')",
+            params![KEY],
+        )
+        .expect("a thread is kept as it was");
+        old.execute(
+            "INSERT INTO checked (series, version, msgid) VALUES ('a-series', 2, 'r1@example.org')",
+            [],
+        )
+        .expect("a tick is kept");
+        assert_eq!(said_of(&path), (0, false));
+
+        let store = Store::open(dir.path()).expect("the file opens");
+
+        // The column is added, and only then is the file said to be of the layout that has it.
+        assert_eq!(said_of(&path), (LAYOUT, true));
+        assert_eq!(
+            store.ticked("a-series", 2).expect("the ticks are read"),
+            BTreeSet::from([MsgId::new("r1@example.org")])
+        );
+        assert_eq!(
+            store
+                .thread(KEY)
+                .expect("the thread is still there")
+                .blob_sha256,
+            "abc"
+        );
+        store
+            .parsed(KEY, &Parsed::of("abc", "def"))
+            .expect("what is kept says of its own bytes");
+        let pauses: i64 = store
+            .said(|connection| {
+                connection.query_row("SELECT COUNT(*) FROM pause", [], |row| row.get(0))
+            })
+            .expect("the pauses are read");
+        assert_eq!(pauses, 0, "the table of the pauses is there again");
+    }
+
+    #[test]
+    fn a_file_that_says_it_is_laid_out_and_has_not_the_column_is_laid_out() {
+        let dir = tempfile::tempdir().expect("a state directory");
+        let path = dir.path().join(FILE);
+        let old = Connection::open(&path).expect("the file opens");
+        old.execute_batch(&tables_before())
+            .expect("the tables are made, as the layout before made them");
+        // The layout came to be written right after the tables were made, and a thread from
+        // before the column was known stayed as it was: said to be laid out, and has it not.
+        old.pragma_update(None, "user_version", LAYOUT)
+            .expect("the file says it is laid out");
+        old.execute(
+            "INSERT INTO checked (series, version, msgid) VALUES ('a-series', 2, 'r1@example.org')",
+            [],
+        )
+        .expect("a tick is kept");
+        assert_eq!(said_of(&path), (LAYOUT, false));
+
+        let store = Store::open(dir.path()).expect("the file opens");
+
+        assert_eq!(said_of(&path), (LAYOUT, true));
+        assert_eq!(
+            store.ticked("a-series", 2).expect("the ticks are read"),
+            BTreeSet::from([MsgId::new("r1@example.org")])
+        );
+        store
+            .parsed(KEY, &Parsed::of("abc", "def"))
+            .expect("what is kept says of its own bytes");
+    }
+
+    #[test]
     fn a_file_laid_out_by_another_process_while_this_one_waited_opens_all_the_same() {
         let dir = tempfile::tempdir().expect("a state directory");
         let path = dir.path().join(FILE);
-        let before = TABLES.replace(
-            "    parsed_schema_version INTEGER,\n    parse_sha256 TEXT\n",
-            "    parsed_schema_version INTEGER\n",
-        );
+        let before = tables_before();
         let old = Connection::open(&path).expect("the file opens");
         old.execute_batch(&before).expect("the tables are made");
         old.pragma_update(None, "user_version", LAYOUT - 1)
@@ -674,7 +824,7 @@ mod tests {
             .expect("a newer loreroll lays it out its way");
 
         let mut connection = Connection::open(&path).expect("the file opens");
-        let refused = migrate(&mut connection, &path)
+        let refused = lay_out(&mut connection, &path)
             .expect_err("the file is of no layout this build lays out");
 
         assert!(

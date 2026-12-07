@@ -271,7 +271,7 @@ Send? [y/N]
 
 Any other answer ends the command with `loreroll: nothing was sent` and the exit code 1. Without a terminal to ask nothing is sent either: the exit code is 1, and the sentence on stderr begins `sending needs the terminal, to ask first: nothing was sent.` `--reflect` with `--live` is refused, and so is either with `--json`, which never sends: the exit code is 2, and the sentence comes with the help. A break typed at either question, the command's own or the one `b4` asks, ends the command with the exit code `130`, and what was written out went with it: nothing is left under `TMPDIR`.
 
-Said `y`, the series is looked at once more before `b4` is asked to send, for what goes out is what was written out. When the branch moved on since, or its work tree has changes not committed, nothing is sent: the exit code is 1, and the sentence on stderr is `loreroll: nothing was sent: the series changed since b4 wrote the messages out`, or names the work tree.
+Said `y`, the series is looked at once more before `b4` is asked to send, for what goes out is what was written out. When the branch moved on since the messages were written out, or its work tree has changes not committed, nothing is sent: the exit code is 1, and the sentence on stderr is `loreroll: nothing was sent: the series changed since b4 wrote the messages out`, or names the work tree. A series that moved while `b4` was writing them out is refused before anything is asked, the same way and with the same exit code, saying `the series changed while b4 wrote the messages out`.
 
 The rest is refused as for `check`: no series on the branch named or in the repository, a branch checked out in no work tree, a work tree with changes not committed.
 
@@ -401,7 +401,7 @@ In the workbench a comment that cannot stand where it was sent is counted as out
 | `the line it was on is gone` | the line it was on is no longer a line of the patch | at the end of its file; at the top of its patch when it was on a line of the commit message or of the notes |
 | `several lines read like the one it was on` | several lines read the same, and nothing tells them apart | at the end of its file |
 | `its file is no longer changed` | the patch no longer changes the file | at the top of its patch |
-| `its patch is gone from the series` | no patch of the series now has the patch-id of the one it was on, nor its title, nor the files it changes | with the series as a whole |
+| `its patch is gone from the series` | no patch of the series now can be told for the one it was on: not by its patch-id, nor by a title or files that name it and no other | with the series as a whole |
 
 ## JSON output
 

@@ -271,6 +271,23 @@ impl Standing {
     }
 }
 
+/// Where the series stood while b4 wrote its messages out: `before` b4 was asked, and what
+/// it comes to `after` b4 is done, which is to be the one standing. b4 takes a while, and a
+/// series that moved meanwhile was written out as no one series stands.
+pub fn stood_while_writing(
+    before: Standing,
+    after: Result<Standing, Refusal>,
+) -> Result<Standing, Refusal> {
+    match after {
+        Ok(after) if after == before => Ok(after),
+        Ok(_) => Err(Refusal::Other(String::from(
+            "the series changed while b4 wrote the messages out: they are looked over as no \
+             one series stands, and nothing was sent",
+        ))),
+        Err(refused) => Err(refused),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -341,5 +358,27 @@ X-Mailer: b4 0.14.3
             serde_json::to_string(&Whom::Myself).expect("it is written"),
             r#""myself""#
         );
+    }
+
+    #[test]
+    fn a_series_that_moved_while_b4_wrote_its_messages_out_stands_nowhere() {
+        let standing = |tip: &str| Standing {
+            branch: String::from("b4/probe"),
+            tip: Some(tip.to_string()),
+            worktree: PathBuf::from("/repo"),
+        };
+
+        assert!(matches!(
+            stood_while_writing(standing("a"), Ok(standing("a"))),
+            Ok(stood) if stood == standing("a")
+        ));
+        assert!(matches!(
+            stood_while_writing(standing("a"), Ok(standing("b"))),
+            Err(Refusal::Other(why)) if why.starts_with("the series changed while b4 wrote the messages out")
+        ));
+        assert!(matches!(
+            stood_while_writing(standing("a"), Err(Refusal::Dirty)),
+            Err(Refusal::Dirty)
+        ));
     }
 }

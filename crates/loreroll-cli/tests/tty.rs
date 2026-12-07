@@ -227,6 +227,27 @@ impl Session {
         self.keys.flush().expect("the key goes out");
     }
 
+    /// Waits until the program ends or the screen says `stuck`, for as long as `patience`:
+    /// whether it is `stuck` that came. A signal is held off while b4 has the terminal, so a
+    /// session left at b4's own question would never end: a test says so before it fails.
+    fn ends_or_shows(&mut self, patience: Duration, stuck: &str) -> bool {
+        let deadline = Instant::now() + patience;
+        let said = |shown: &str| shown.contains(stuck);
+        while Instant::now() < deadline {
+            let ended = self
+                .child
+                .try_wait()
+                .expect("the interface is asked whether it ended")
+                .is_some();
+            let shown = said(&self.shown.lock().unwrap_or_else(PoisonError::into_inner));
+            if ended || shown {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        said(&self.shown.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// Waits for the interface to end, and for the last thing it had to say. The reader goes
     /// on collecting after the program has ended, so the end of it is waited for, not
     /// assumed to have arrived.
@@ -1765,7 +1786,12 @@ fn nothing_is_sent_for_a_series_that_moved_on_while_the_question_stood() {
             String::from_utf8_lossy(&said.stderr)
         );
     };
-    let refused = |session: Session, why: &str| {
+    let refused = |mut session: Session, why: &str| {
+        // Should the command let b4 come to its own question, that is answered with a break:
+        // the assertions below fail then, and nothing is sent.
+        if session.ends_or_shows(Duration::from_secs(20), "Ctrl-C to abort") {
+            session.press(b"\x03");
+        }
         let ended = session.end(&format!("nothing was sent: {why}"));
         assert_eq!(ended.code, 1, "{}", ended.shown);
         assert!(

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::Error;
 use crate::model::{LoreLocator, MsgId};
@@ -69,7 +69,7 @@ impl Store {
     pub fn open(dir: &Path) -> Result<Self, Error> {
         std::fs::create_dir_all(dir).map_err(|error| refused(dir, &error.to_string()))?;
         let path = dir.join(FILE);
-        let connection =
+        let mut connection =
             Connection::open(&path).map_err(|error| refused(&path, &error.to_string()))?;
         // In this mode a reader does not wait for a writer, which is what lets the interface
         // read the ticks while a sync writes the index. Where the file system cannot keep the
@@ -88,9 +88,7 @@ impl Store {
             // The layout before said of a kept parse only which mail it was made of, not
             // whether the file is that parse. Nothing kept then is said to be one this build
             // reads, so the mail of each thread is decoded once again.
-            1 => connection
-                .execute_batch("ALTER TABLE thread ADD COLUMN parse_sha256 TEXT")
-                .and_then(|()| connection.pragma_update(None, "user_version", LAYOUT)),
+            1 => migrate(&mut connection),
             LAYOUT => Ok(()),
             newer => {
                 return Err(refused(
@@ -388,6 +386,20 @@ impl Store {
     }
 }
 
+/// Lays a file of the layout before out as [`LAYOUT`] does, in one transaction: a process
+/// cut off halfway would leave a file of neither layout, to be opened by none. The turn is
+/// taken first, and the layout read again within it: another process may have laid the file
+/// out while this one waited for the turn.
+fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
+    let work = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = work.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != LAYOUT {
+        work.execute_batch("ALTER TABLE thread ADD COLUMN parse_sha256 TEXT")?;
+        work.pragma_update(None, "user_version", LAYOUT)?;
+    }
+    work.commit()
+}
+
 /// What the cache knows of a thread it keeps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Meta {
@@ -584,6 +596,47 @@ mod tests {
             store.thread(KEY).expect("the thread is still there").parsed,
             Some(Parsed::of("abc", "def"))
         );
+    }
+
+    #[test]
+    fn a_file_laid_out_by_another_process_while_this_one_waited_opens_all_the_same() {
+        let dir = tempfile::tempdir().expect("a state directory");
+        let path = dir.path().join(FILE);
+        let before = TABLES.replace(
+            "    parsed_schema_version INTEGER,\n    parse_sha256 TEXT\n",
+            "    parsed_schema_version INTEGER\n",
+        );
+        let old = Connection::open(&path).expect("the file opens");
+        old.execute_batch(&before).expect("the tables are made");
+        old.pragma_update(None, "user_version", LAYOUT - 1)
+            .expect("the file is of the layout before");
+
+        // Another process has the turn and is laying the file out, and is not done with it.
+        let mut other = Connection::open(&path).expect("the file opens");
+        let work = other
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("the turn is taken");
+        let waiting = std::thread::spawn(move || Store::open(dir.path()));
+        std::thread::sleep(Duration::from_millis(300));
+        work.execute_batch("ALTER TABLE thread ADD COLUMN parse_sha256 TEXT")
+            .expect("the other lays it out");
+        work.pragma_update(None, "user_version", LAYOUT)
+            .expect("the other says so");
+        work.commit().expect("the other is done");
+
+        let store = waiting
+            .join()
+            .expect("the one waiting ends")
+            .expect("the file opens");
+        assert!(
+            store
+                .ticked("a-series", 2)
+                .expect("the ticks are read")
+                .is_empty()
+        );
+        store
+            .parsed(KEY, &Parsed::of("abc", "def"))
+            .expect("what is kept says of its own bytes");
     }
 
     #[test]

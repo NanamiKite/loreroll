@@ -9,11 +9,12 @@ use loreroll_core::local::Series;
 use loreroll_core::model::ActionStep;
 use loreroll_core::send::{Outgoing, Sign, Standing, Whom};
 use ratatui::Frame;
-use ratatui::style::Stylize;
-use ratatui::text::Line;
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use super::{centered, render};
+use super::{Binding, Input, centered, render};
 use crate::report;
 
 /// What is looked at of a series before it is sent.
@@ -87,6 +88,8 @@ pub(super) struct Flight {
     /// Of the series on this branch.
     pub branch: String,
     version: u32,
+    /// How many patches the series has: said where it is asked whether anything goes out.
+    patches: usize,
     tab: Tab,
     /// What the checker said of the patches, or why it could not: `None` until b4 answered.
     checks: Option<Result<Checks, String>>,
@@ -124,6 +127,7 @@ impl Flight {
         let mut flight = Self {
             branch: series.branch.clone(),
             version: 0,
+            patches: 0,
             tab: Tab::Checks,
             checks: None,
             recipients: Vec::new(),
@@ -148,6 +152,7 @@ impl Flight {
     /// was marked stays so by who was marked: one the letter names anew is kept.
     pub fn adopt(&mut self, series: &Series) {
         self.version = series.cover.tracking.series.revision;
+        self.patches = series.patches.len();
         let before = std::mem::take(&mut self.recipients);
         self.recipients = cover::recipients(series);
         let marked = self.kept.clone();
@@ -273,6 +278,12 @@ impl Flight {
         self.tab
     }
 
+    /// How far the box is scrolled: for the tests, which cannot see into the box.
+    #[cfg(test)]
+    pub fn scrolled(&self) -> u16 {
+        self.top
+    }
+
     /// Whether the messages b4 wrote out are there to be looked over.
     pub fn is_written_out(&self) -> bool {
         self.written
@@ -292,18 +303,21 @@ impl Flight {
         self.top = 0;
         self.remark = None;
     }
-    /// b4 is being asked to write the messages out.
+    /// b4 is being asked to write the messages out. What it wrote before is gone, and no
+    /// message of it is open.
     pub fn asking_to_write(&mut self) {
         self.written = None;
         self.writing = true;
+        self.opened = None;
     }
 
     /// The series changed since b4 wrote the messages out: what was written stood for the one
-    /// before, and is asked for again where the tab is entered.
+    /// before, and is asked for again where the tab is entered. No message of it is open.
     pub fn stale(&mut self) {
         self.written = None;
         self.written_for = None;
         self.writing = false;
+        self.opened = None;
     }
 
     /// b4's answer about what would go out: where the series stood while b4 was asked, with
@@ -387,60 +401,181 @@ impl Flight {
 
     /// Whether the row numbered `at` among the markable ones stands under the mark.
     fn under(&self, at: usize) -> bool {
-        match &self.confirm {
-            Some(confirm) => at == usize::from(confirm.whom == Whom::Everyone),
-            None => at == self.mark,
+        self.confirm.is_none() && at == self.mark
+    }
+
+    /// Whether a message is shown as b4 wrote it, over the tab.
+    pub fn is_opened(&self) -> bool {
+        self.opened.is_some()
+    }
+
+    /// The messages b4 wrote out, when it wrote any.
+    fn messages(&self) -> &[Whole] {
+        self.written
+            .as_ref()
+            .and_then(|written| written.as_ref().ok())
+            .map_or(&[], |written| written.messages.as_slice())
+    }
+
+    /// How the title of the box says whether b4 signs.
+    fn signing(&self) -> &'static str {
+        match self.sign {
+            Sign::AsConfigured => "sign",
+            Sign::Not => "--no-sign",
         }
     }
 
-    /// What the box shows, row by row.
-    fn rows(&self) -> Vec<Row> {
-        if let Some(at) = self.opened {
-            return self
-                .message(at)
-                .map(|whole| whole.text.lines().map(said).collect())
-                .unwrap_or_default();
+    /// What the box shows for `input`, in a width of `room` cells: what stays over what
+    /// scrolls, what scrolls, and what stays under it — the keys last, never scrolled away
+    /// with what they answer to.
+    fn parts(&self, input: Input, keys: &[Binding], room: usize) -> Parts {
+        let sign = self.signing();
+        if let Input::Confirm { again, whom } = input
+            && let Some(confirm) = &self.confirm
+        {
+            return self.confirming(confirm, again, whom, keys, room);
         }
-        let mut rows = match &self.confirm {
-            Some(confirm) => confirm_rows(self, confirm),
-            None => match self.tab {
-                Tab::Checks => self.check_rows(),
-                Tab::Cover => self.cover_rows(),
-                Tab::Send => self.send_rows(),
-            },
-        };
-        if let Some(remark) = &self.remark {
-            rows.push(said(String::new()));
-            rows.extend(remark.lines().map(said));
-        }
-        rows.push(said(String::new()));
-        rows.push(said(self.keys()));
-        // The box that asks whether anything goes out says all it answers to itself.
-        if self.confirm.is_none() {
-            rows.push(said(KEYS_HERE));
-        }
-        rows
-    }
-
-    /// What the keys do where the tab stands, as the box says under what it shows.
-    fn keys(&self) -> &'static str {
-        if let Some(confirm) = &self.confirm {
-            return if confirm.again {
-                "y once more sends it · anything else sends nothing"
-            } else {
-                "Tab moves · y says yes · c copies the command under the mark · anything else sends nothing"
+        if input == Input::Message
+            && let Some(whole) = self.opened.and_then(|at| self.message(at))
+        {
+            let mut head = lines_of(&whole.of.subject, Style::new().bold(), room);
+            head.extend(lines_of(
+                &format!("{} as b4 wrote it", whole.of.name),
+                Style::new().add_modifier(Modifier::DIM),
+                room,
+            ));
+            head.extend(addressed(&whole.of, room));
+            return Parts {
+                title: title(
+                    room + 2,
+                    vec![
+                        format!(" before sending {} · {sign} ", self.branch),
+                        format!(" {} · {sign} ", self.branch),
+                    ],
+                ),
+                head,
+                body: whole.text.lines().map(said).collect(),
+                asked: Vec::new(),
+                keys: actions(keys, room),
             };
         }
-        match self.tab {
-            Tab::Checks => "Enter opens the finding under the mark in the editor, at its line",
-            Tab::Cover => {
-                "Space keeps or drops the one under the mark · Enter writes the letter as marked\n\
-                 c has b4 collect whom the patches name · e opens the letter in the editor"
+        let mut body = match self.tab {
+            Tab::Checks => self.check_rows(),
+            Tab::Cover => self.cover_rows(),
+            Tab::Send => self.send_rows(),
+        };
+        if let Some(remark) = &self.remark {
+            body.push(said(String::new()));
+            body.extend(remark.lines().map(said));
+        }
+        let tab = format!("{} ({}/3)", self.tab.named(), self.tab.counted());
+        Parts {
+            title: title(
+                room + 2,
+                vec![
+                    format!(" before sending {} · {sign} · {tab} ", self.branch),
+                    format!(" {} · {sign} · {tab} ", self.branch),
+                    format!(" {} · {sign} ", self.branch),
+                ],
+            ),
+            head: Vec::new(),
+            body,
+            asked: Vec::new(),
+            keys: actions(keys, room),
+        }
+    }
+
+    /// What the box that asks whether anything goes out shows: over what scrolls, whom every
+    /// message goes to; what scrolls, the messages; and under it, what stays — what would go
+    /// out and for which branch, where the mark stands over what it would run, and what a
+    /// yes does.
+    fn confirming(
+        &self,
+        confirm: &Confirm,
+        again: bool,
+        whom: Whom,
+        keys: &[Binding],
+        room: usize,
+    ) -> Parts {
+        let messages = self.messages();
+        let (to, cc) = recipients(messages);
+        let mut counted = Vec::new();
+        if self.patches > 0 {
+            counted.push(report::plural(self.patches, "patch", "patches"));
+        }
+        if !messages.is_empty() {
+            counted.push(report::plural(messages.len(), "message", "messages"));
+        }
+        // Over what scrolls: how much would go out, then whom it goes to — both said here,
+        // where they are broken to the width and never cut, and not in the title.
+        let mut head = Vec::new();
+        if !counted.is_empty() {
+            head.extend(lines_of(&counted.join(", "), Style::new(), room));
+        }
+        let mut addressed = Vec::new();
+        for (what, whom) in [("to", to), ("cc", cc)] {
+            if !whom.is_empty() {
+                addressed.extend(lines_of(
+                    &format!("{what}: {}", whom.join(", ")),
+                    Style::new(),
+                    room,
+                ));
             }
-            Tab::Send if self.opened.is_some() => "Enter leaves the message",
-            Tab::Send => {
-                "Enter shows the message under the mark as b4 wrote it · s sends · S signs as configured, or not at all"
-            }
+        }
+        if addressed.is_empty() {
+            addressed.extend(lines_of("whom it goes to is not named", Style::new(), room));
+        }
+        head.extend(addressed);
+        let body = message_rows(messages)
+            .into_iter()
+            .map(|row| said(row.text()))
+            .collect();
+        let mut asked = lines_of(
+            &format!("what would go out for {}, and to whom:", self.branch),
+            Style::new(),
+            room,
+        );
+        asked.extend(target(
+            whom == Whom::Myself,
+            "to you alone",
+            &confirm.to_myself.shown(),
+            Color::Cyan,
+            room,
+        ));
+        asked.extend(target(
+            whom == Whom::Everyone,
+            "to everyone",
+            &confirm.to_everyone.shown(),
+            Color::Yellow,
+            room,
+        ));
+        let danger = if again {
+            format!(
+                "y once more sends it {}. b4 asks once more on the terminal before anything leaves.",
+                goes_to(whom)
+            )
+        } else {
+            format!(
+                "y says yes to sending it {}; said once more, it sends. b4 asks once more on the terminal before anything leaves.",
+                goes_to(whom)
+            )
+        };
+        // What sends to everyone is the one to read as a warning.
+        let style = if whom == Whom::Everyone {
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new()
+        };
+        asked.extend(lines_of(&danger, style, room));
+        Parts {
+            title: title(
+                room + 2,
+                vec![format!(" sending {} · {} ", self.branch, self.signing())],
+            ),
+            head,
+            body,
+            asked,
+            keys: actions(keys, room),
         }
     }
 
@@ -562,42 +697,23 @@ fn complaint(what: &str, why: &str) -> Vec<Row> {
     rows
 }
 
-/// What asks whether, and to whom: the commands as they would run, the person alone under
-/// the mark.
-fn confirm_rows(flight: &Flight, confirm: &Confirm) -> Vec<Row> {
-    let mut rows = vec![
-        said(format!(
-            "what would go out for {}, and to whom:",
-            flight.branch
-        )),
-        said(String::new()),
-    ];
-    for (at, whom, step) in [
-        (0, Whom::Myself, &confirm.to_myself),
-        (1, Whom::Everyone, &confirm.to_everyone),
-    ] {
-        rows.push(Row::Marked(
-            at,
-            format!("to {:<9}  {}", goes_to(whom), step.shown()),
-        ));
-    }
-    rows.push(said(String::new()));
-    rows.push(said(
-        "b4 asks once more on the terminal before anything leaves.",
-    ));
-    rows
-}
-
 /// Whom a send goes to, in a word.
 fn goes_to(whom: Whom) -> &'static str {
     match whom {
-        Whom::Myself => "you alone",
-        Whom::Everyone => "everyone",
+        Whom::Myself => "to you alone",
+        Whom::Everyone => "to everyone",
     }
 }
 
-/// What the keys do in the panel, whatever tab is shown, as the box says under them.
-const KEYS_HERE: &str = "Tab changes the tab · j k move the mark · J K scroll · r asks b4 again · q Esc close the panel";
+/// What the box over the page is laid out as: what stays over what scrolls, what scrolls,
+/// and what stays under it — what it asks, and the keys last.
+struct Parts {
+    title: String,
+    head: Vec<Line<'static>>,
+    body: Vec<Row>,
+    asked: Vec<Line<'static>>,
+    keys: Vec<Line<'static>>,
+}
 
 /// One row of what the box shows: the mark stands on those that carry their place.
 enum Row {
@@ -605,19 +721,135 @@ enum Row {
     Marked(usize, String),
 }
 
+impl Row {
+    fn text(self) -> String {
+        match self {
+            Row::Said(text) | Row::Marked(_, text) => text,
+        }
+    }
+}
+
 fn said(text: impl Into<String>) -> Row {
     Row::Said(text.into())
 }
 
-/// Draws the box over the page: the tab as it stands, with the row under the mark pointed at
-/// and kept in view.
-pub fn draw(frame: &mut Frame, flight: &Flight) {
+/// The messages as rows, each with whom it goes to.
+fn message_rows(messages: &[Whole]) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (at, whole) in messages.iter().enumerate() {
+        rows.push(Row::Marked(
+            at,
+            format!("{}  {}", whole.of.name, whole.of.subject),
+        ));
+        rows.push(said(format!("    to: {}", whole.of.to.join(", "))));
+        if !whole.of.cc.is_empty() {
+            rows.push(said(format!("    cc: {}", whole.of.cc.join(", "))));
+        }
+    }
+    rows
+}
+
+/// Whom the messages go to, each named once: `to`, then `cc`.
+fn recipients(messages: &[Whole]) -> (Vec<String>, Vec<String>) {
+    let mut to = Vec::new();
+    let mut cc = Vec::new();
+    for message in messages {
+        for address in &message.of.to {
+            if !to.contains(address) {
+                to.push(address.clone());
+            }
+        }
+        for address in &message.of.cc {
+            if !cc.contains(address) {
+                cc.push(address.clone());
+            }
+        }
+    }
+    (to, cc)
+}
+
+/// A text as lines of `room` cells at most, in one style.
+fn lines_of(text: &str, style: Style, room: usize) -> Vec<Line<'static>> {
+    text.lines()
+        .flat_map(|line| {
+            render::wrap(&render::printable(line), room)
+                .into_iter()
+                .map(|piece| Line::from(vec![Span::styled(piece, style)]))
+        })
+        .collect()
+}
+
+/// Whom a message goes to, as lines: `to`, and `cc` when it names any.
+fn addressed(outgoing: &Outgoing, room: usize) -> Vec<Line<'static>> {
+    let mut lines = lines_of(
+        &format!("to: {}", outgoing.to.join(", ")),
+        Style::new(),
+        room,
+    );
+    if !outgoing.cc.is_empty() {
+        lines.extend(lines_of(
+            &format!("cc: {}", outgoing.cc.join(", ")),
+            Style::new(),
+            room,
+        ));
+    }
+    lines
+}
+
+/// The keys the box answers to, as one text under what it shows.
+fn actions(keys: &[Binding], room: usize) -> Vec<Line<'static>> {
+    let said: String = keys
+        .iter()
+        .map(|binding| format!("{} {}", binding.keys, binding.does))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    lines_of(&said, Style::new().add_modifier(Modifier::DIM), room)
+}
+
+/// A place the series could go, as lines of the box: reversed, in its color, when the mark
+/// stands on it; in its color still when it does not.
+fn target(
+    under: bool,
+    label: &str,
+    command: &str,
+    color: Color,
+    room: usize,
+) -> Vec<Line<'static>> {
+    let style = if under {
+        Style::new()
+            .bg(color)
+            .fg(Color::Black)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(color)
+    };
+    let pointed = if under { "› " } else { "  " };
+    render::wrap(&format!("{pointed}{label:<12}  {command}"), room)
+        .into_iter()
+        .map(|piece| Line::from(vec![Span::styled(pad(&piece, room), style)]))
+        .collect()
+}
+
+/// A text padded with spaces to `room` cells, that a bar of it runs the whole width.
+fn pad(text: &str, room: usize) -> String {
+    let width = render::spanned_width(&[Span::raw(text)]);
+    let mut padded = String::from(text);
+    for _ in width..room {
+        padded.push(' ');
+    }
+    padded
+}
+
+/// Draws the box over the page for `input`: its title; what stays over what scrolls; what
+/// scrolls, with the row under the mark pointed at and kept in view; and what stays under
+/// it, the keys last.
+pub fn draw(frame: &mut Frame, flight: &Flight, keys: &[Binding], input: Input) {
     let width = 110.min(frame.area().width);
-    let rows = flight.rows();
     let room = usize::from(width.saturating_sub(4));
-    let mut lines: Vec<Line> = Vec::with_capacity(rows.len());
+    let parts = flight.parts(input, keys, room);
+    let mut lines: Vec<Line> = Vec::with_capacity(parts.body.len());
     let mut marks: Vec<(usize, usize)> = Vec::new();
-    for row in &rows {
+    for row in &parts.body {
         let (text, at) = match row {
             Row::Said(text) => (text, None),
             Row::Marked(at, text) => (text, Some(*at)),
@@ -638,12 +870,17 @@ pub fn draw(frame: &mut Frame, flight: &Flight) {
             lines.push(Line::from(vec![point, piece.into()]));
         }
     }
-    let whole = u16::try_from(lines.len()).unwrap_or(u16::MAX);
     // The box leaves a line above and below it.
-    let height = whole
-        .saturating_add(2)
-        .min(frame.area().height.saturating_sub(2));
-    let shown = usize::from(height.saturating_sub(2));
+    let inner = usize::from(frame.area().height.saturating_sub(2).saturating_sub(2));
+    // What stays — what the box asks first, then whom it goes to, then the keys — is never
+    // scrolled away: what scrolls gives way, down to nothing. The keys take a third of the
+    // box at most: what they say at length is said shortly in the line under the page too.
+    let asked = parts.asked.len().min(inner);
+    let head = parts.head.len().min(inner - asked);
+    let keys = parts.keys.len().min(inner / 3).min(inner - asked - head);
+    let shown = lines.len().min(inner - asked - head - keys);
+    // A line between what scrolls and what stays under it, where the box has a row to spare.
+    let gap = usize::from(asked + head + shown + keys < inner);
     // Scrolled no further than its last line, and never off the row under the mark.
     let last = lines.len().saturating_sub(shown);
     let mut top = usize::from(flight.top).min(last);
@@ -655,23 +892,37 @@ pub fn draw(frame: &mut Frame, flight: &Flight) {
     {
         top = line.saturating_sub(1).min(last);
     }
+    let height = u16::try_from(asked + head + shown + gap + keys + 2).unwrap_or(u16::MAX);
     let area = centered(frame.area(), width, height);
-    let title = match &flight.confirm {
-        Some(_) => format!(" sending {} ", flight.branch),
-        None => format!(
-            " before sending {} · {} ({}/3) ",
-            flight.branch,
-            flight.tab.named(),
-            flight.tab.counted()
-        ),
-    };
     frame.render_widget(Clear, area);
+    let block = Block::bordered().title(parts.title);
+    let inside = block.inner(area);
+    frame.render_widget(block, area);
+    let [over, middle, _gap, under, beneath] = Layout::vertical([
+        Constraint::Length(u16::try_from(head).unwrap_or(u16::MAX)),
+        Constraint::Length(u16::try_from(shown).unwrap_or(u16::MAX)),
+        Constraint::Length(u16::try_from(gap).unwrap_or(u16::MAX)),
+        Constraint::Length(u16::try_from(asked).unwrap_or(u16::MAX)),
+        Constraint::Length(u16::try_from(keys).unwrap_or(u16::MAX)),
+    ])
+    .areas(inside);
+    frame.render_widget(Paragraph::new(parts.head), over);
     frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((u16::try_from(top).unwrap_or(u16::MAX), 0))
-            .block(Block::bordered().title(title)),
-        area,
+        Paragraph::new(lines).scroll((u16::try_from(top).unwrap_or(u16::MAX), 0)),
+        middle,
     );
+    frame.render_widget(Paragraph::new(parts.asked), under);
+    frame.render_widget(Paragraph::new(parts.keys), beneath);
+}
+
+/// The title of a box `width` cells wide from border to border: the first of `said` it
+/// holds whole, each saying less than the one before it; none, and the last of them, cut,
+/// ending in an ellipsis.
+fn title(width: usize, mut said: Vec<String>) -> String {
+    let least = said.pop().unwrap_or_default();
+    said.into_iter()
+        .find(|text| render::spanned_width(&[Span::raw(text.as_str())]) <= width)
+        .unwrap_or_else(|| render::cut(&least, width).into_owned())
 }
 
 #[cfg(test)]
@@ -739,16 +990,76 @@ Success: 1, Warning: 1, Error: 1
         (repo, stood)
     }
 
-    /// What the box shows, row by row as one text.
+    /// The mode the box is in, as the page sees it.
+    fn input_of(flight: &Flight) -> Input {
+        if let Some(confirm) = &flight.confirm {
+            Input::Confirm {
+                again: confirm.again,
+                whom: confirm.whom,
+            }
+        } else if flight.is_opened() {
+            Input::Message
+        } else {
+            Input::Panel { tab: flight.tab() }
+        }
+    }
+
+    /// The keys of the mode the box is in, as the page says them.
+    fn keys_of(flight: &Flight) -> Vec<Binding> {
+        match input_of(flight) {
+            Input::Confirm { again, .. } => super::super::confirm_keys(again),
+            Input::Message => super::super::message_keys(),
+            Input::Panel { tab } => super::super::panel_keys(tab),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What the box is laid out as for the mode it is in, in a box wide enough to break no line.
+    fn parts_of(flight: &Flight) -> Parts {
+        flight.parts(input_of(flight), &keys_of(flight), 200)
+    }
+
+    /// What stays under what the box that asks shows, a line each, trailing spaces cut.
+    fn asked_of(flight: &Flight) -> Vec<String> {
+        parts_of(flight)
+            .asked
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect()
+    }
+
+    /// What the box shows, as one text: what stays over what scrolls, what scrolls, and what stays under it.
     fn text_of(flight: &Flight) -> String {
-        flight
-            .rows()
-            .into_iter()
-            .map(|row| match row {
-                Row::Said(text) | Row::Marked(_, text) => text,
-            })
+        let parts = parts_of(flight);
+        parts
+            .head
+            .iter()
+            .map(|line| line.to_string())
+            .chain(parts.body.into_iter().map(Row::text))
+            .chain(parts.asked.iter().map(|line| line.to_string()))
+            .chain(parts.keys.iter().map(|line| line.to_string()))
+            .map(|line| line.trim_end().to_owned())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// What was drawn on a terminal of `cols` by `rows`, line by line, trailing spaces cut.
+    fn drawn(flight: &Flight, keys: &[Binding], input: Input, cols: u16, rows: u16) -> Vec<String> {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, rows))
+            .expect("a terminal of the test's");
+        terminal
+            .draw(|frame| draw(frame, flight, keys, input))
+            .expect("a drawing on it");
+        let buffer = terminal.backend().buffer();
+        (0..rows)
+            .map(|row| {
+                (0..cols)
+                    .map(|col| buffer[(col, row)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
     }
 
     #[test]
@@ -758,7 +1069,7 @@ Success: 1, Warning: 1, Error: 1
         assert!(text_of(&flight).starts_with("asking b4 what the checker said"));
         flight.checked(Ok(Checks::read(SAID)));
 
-        let rows = flight.rows();
+        let rows = flight.parts(input_of(&flight), &[], 106).body;
         let marked: Vec<(usize, &str)> = rows
             .iter()
             .filter_map(|row| match row {
@@ -909,7 +1220,16 @@ Success: 1, Warning: 1, Error: 1
             "{text}"
         );
         flight.open_message();
-        assert!(text_of(&flight).starts_with("From: Probe <probe@example.org>\n\nnothing"));
+        assert!(
+            text_of(&flight).starts_with(concat!(
+                "[PATCH v2 0/1] probe: a series\n",
+                "0000-cover-letter.patch.eml as b4 wrote it\n",
+                "to: List <list@example.org>\n",
+                "From: Probe <probe@example.org>\n\nnothing"
+            )),
+            "the subject and whom it goes to stay over the message: {}",
+            text_of(&flight)
+        );
         flight.open_message();
         assert!(
             text_of(&flight).contains("[PATCH v2 0/1] probe: a series"),
@@ -950,30 +1270,58 @@ Success: 1, Warning: 1, Error: 1
         flight.adopt(&held);
         assert_eq!(flight.kept(), [true]);
     }
-    #[test]
-    fn sending_is_asked_with_the_person_alone_under_the_mark_until_it_is_moved() {
-        let step = |words: &[&str]| ActionStep {
+    /// A step that sends as `words` say.
+    fn sending(words: &[&str]) -> ActionStep {
+        ActionStep {
             argv: words.iter().map(|word| word.to_string()).collect(),
             stdin: None,
             cwd: std::env::temp_dir(),
             env: std::collections::BTreeMap::new(),
             risk: loreroll_core::model::Risk::Send,
             summary: String::from("sends"),
-        };
-        let to_myself = step(&["b4", "send", "--reflect"]);
-        let to_everyone = step(&["b4", "send"]);
+        }
+    }
+
+    #[test]
+    fn sending_is_asked_with_the_person_alone_under_the_mark_until_it_is_moved() {
+        let to_myself = sending(&["b4", "send", "--reflect"]);
+        let to_everyone = sending(&["b4", "send"]);
         let mut flight = flight();
         assert!(flight.said_yes().is_none(), "nothing is asked yet");
 
         flight.ask_to_send(to_myself.clone(), to_everyone.clone());
-        let text = text_of(&flight);
+        let parts = parts_of(&flight);
+        assert_eq!(
+            parts
+                .head
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>(),
+            ["whom it goes to is not named"],
+            "nothing was written out"
+        );
+        let asked = asked_of(&flight);
+        assert_eq!(
+            asked,
+            [
+                "what would go out for b4/probe, and to whom:",
+                "› to you alone  b4 send --reflect",
+                "  to everyone   b4 send",
+                "y says yes to sending it to you alone; said once more, it sends. b4 asks once more on the terminal before anything leaves.",
+            ],
+            "{asked:#?}"
+        );
+        let keys = parts
+            .keys
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(
-            text.contains("to you alone  b4 send --reflect\n")
-                && text.contains("to everyone   b4 send\n")
-                && text.ends_with(
-                    "b4 asks once more on the terminal before anything leaves.\n\nTab moves · y says yes · c copies the command under the mark · anything else sends nothing"
-                ),
-            "{text}"
+            keys.contains("Esc n q send nothing")
+                && keys.contains("Tab moves the mark")
+                && keys.contains("? these keys"),
+            "what sends nothing, and the rest, are said under it: {keys}"
         );
         assert_eq!(
             flight.command_under_the_mark().as_deref(),
@@ -981,15 +1329,24 @@ Success: 1, Warning: 1, Error: 1
         );
         // Nothing is sent before yes was said twice.
         assert_eq!(flight.said_yes(), None, "the first yes is only noted");
-        assert!(
-            text_of(&flight).ends_with("y once more sends it · anything else sends nothing"),
-            "{}",
-            text_of(&flight)
+        let asked = asked_of(&flight);
+        assert_eq!(
+            asked[3],
+            "y once more sends it to you alone. b4 asks once more on the terminal before anything leaves."
         );
         assert_eq!(flight.said_yes(), Some((to_myself.clone(), Whom::Myself)));
 
         flight.ask_to_send(to_myself.clone(), to_everyone.clone());
         flight.move_the_mark();
+        let asked = asked_of(&flight);
+        assert_eq!(
+            asked[1..3],
+            [
+                "  to you alone  b4 send --reflect",
+                "› to everyone   b4 send",
+            ],
+            "the mark is on everyone"
+        );
         assert_eq!(flight.command_under_the_mark().as_deref(), Some("b4 send"));
         assert_eq!(flight.said_yes(), None);
         assert_eq!(flight.said_yes(), Some((to_everyone, Whom::Everyone)));
@@ -1020,6 +1377,242 @@ Success: 1, Warning: 1, Error: 1
         assert!(
             flight.step_tab(true),
             "asked for again once the series changed"
+        );
+    }
+
+    /// The lines as one text, the box's borders gone and runs of spaces one: what was
+    /// broken at a space reads as one again.
+    fn read(lines: &[String]) -> String {
+        lines
+            .iter()
+            .flat_map(|line| line.trim_matches('│').split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn the_box_that_asks_keeps_whom_it_goes_to_and_what_a_yes_does_in_view_on_a_small_terminal() {
+        let mut held = crate::tui::bench::series("b4/probe", &[1]);
+        let commit = |n: usize| loreroll_core::git::Commit {
+            id: format!("{n:040x}"),
+            parents: Vec::new(),
+            author: String::from("Probe <probe@example.org>"),
+            date: String::from("2026-12-07T10:00:00+00:00"),
+            seconds: 0,
+            subject: format!("probe: patch {n}"),
+        };
+        held.patches = (1..=11).map(commit).collect();
+        let (_repo, stood) = standing();
+        let mut flight = Flight::of(&held);
+        flight.wrote(Ok((
+            stood,
+            Written {
+                messages: (1..=11)
+                    .map(|at| Whole {
+                        of: Outgoing {
+                            name: format!("{at:04}-probe.patch.eml"),
+                            subject: format!(
+                                "[PATCH v2 {at}/11] probe: a change whose subject is long enough to run past a narrow line"
+                            ),
+                            to: vec![
+                                String::from("Alice Maintainer <alice@example.org>"),
+                                String::from("Bob Builder <bob@example.org>"),
+                            ],
+                            cc: vec![String::from("list <lists.example.org>")],
+                        },
+                        text: format!("From: Probe <probe@example.org>\n\npatch {at}"),
+                    })
+                    .collect(),
+            },
+        )));
+        let to_myself = sending(&[
+            "b4",
+            "send",
+            "--reflect",
+            "--to",
+            "alice@example.org",
+            "--cc",
+            "bob@example.org",
+            "--cc",
+            "list@lists.example.org",
+            "-o",
+            "/tmp/loreroll-preview-room",
+        ]);
+        let to_everyone = sending(&["b4", "send"]);
+        flight.ask_to_send(to_myself.clone(), to_everyone);
+        let asking = Input::Confirm {
+            again: false,
+            whom: Whom::Myself,
+        };
+        let keys = super::super::confirm_keys(false);
+
+        // Scrolled or not, on a small terminal or a large one.
+        for (cols, rows) in [(60, 18), (70, 20), (100, 24)] {
+            for scrolled in [0, 5] {
+                flight.top = scrolled;
+                let lines = drawn(&flight, &keys, asking, cols, rows);
+                let whole = read(&lines);
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains(" sending b4/probe · sign ")),
+                    "the branch, and whether b4 signs:\n{lines:#?}"
+                );
+                assert!(
+                    lines.iter().any(|line| line
+                        .contains("│› to you alone  b4 send --reflect --to alice@example.org")),
+                    "you alone under the mark, in its own row:\n{lines:#?}"
+                );
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains("│  to everyone   b4 send")),
+                    "everyone beside it:\n{lines:#?}"
+                );
+                let command = to_myself.shown();
+                let in_view = [
+                    "11 patches, 11 messages",
+                    "Alice Maintainer <alice@example.org>",
+                    "Bob Builder <bob@example.org>",
+                    "list <lists.example.org>",
+                    command.as_str(),
+                    "y says yes to sending it to you alone",
+                    "b4 asks once more on the terminal before anything leaves.",
+                    "Esc n q send nothing",
+                    "Tab moves the mark",
+                ];
+                for said in in_view {
+                    assert!(
+                        whole.contains(said),
+                        "{said} is in view on {cols}x{rows}:\n{lines:#?}"
+                    );
+                }
+            }
+        }
+        // On the smallest of them the keys come last, and what scrolls gives way first: no
+        // message is in view, and none of the above went with them.
+        flight.top = 5;
+        let lines = drawn(&flight, &keys, asking, 60, 18);
+        assert!(
+            !lines.join(" ").contains("probe.patch.eml"),
+            "what scrolls gave way:\n{lines:#?}"
+        );
+        // Where there is room, the keys are whole too.
+        flight.top = 5;
+        let lines = drawn(&flight, &keys, asking, 70, 20);
+        assert!(
+            lines.iter().any(|line| line.contains("? these keys")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_message_keeps_its_subject_and_whom_it_goes_to_in_view_while_its_text_scrolls() {
+        let (_repo, stood) = standing();
+        let mut flight = flight();
+        flight.wrote(Ok((
+            stood,
+            Written {
+                messages: vec![Whole {
+                    of: Outgoing {
+                        name: String::from("0001-probe.patch.eml"),
+                        subject: String::from(
+                            "[PATCH v2 1/1] probe: add a variable, with a subject long enough to run past a narrow line",
+                        ),
+                        to: vec![String::from("Alice Maintainer <alice@example.org>")],
+                        cc: vec![String::from("list <lists.example.org>")],
+                    },
+                    text: format!(
+                        "From: Probe <probe@example.org>\n\n{}",
+                        (0..40)
+                            .map(|n| format!("line {n} of the message\n"))
+                            .collect::<String>()
+                    ),
+                }],
+            },
+        )));
+        flight.step_tab(true);
+        flight.step_tab(true);
+        flight.open_message();
+        assert!(flight.is_opened());
+        let showing = Input::Message;
+        let keys = super::super::message_keys();
+        for (cols, rows) in [(60, 18), (70, 20), (100, 24)] {
+            flight.top = 0;
+            let whole = drawn(&flight, &keys, showing, cols, rows).join(" ");
+            assert!(
+                whole.contains("line 0 of the message"),
+                "from its first line:\n{whole}"
+            );
+            flight.top = 6;
+            let lines = drawn(&flight, &keys, showing, cols, rows);
+            let whole = read(&lines);
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(" before sending b4/probe · sign ")),
+                "{lines:#?}"
+            );
+            assert!(
+                whole.contains("0001-probe.patch.eml as b4 wrote it"),
+                "the message's name, under its subject:\n{lines:#?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("│[PATCH v2 1/1] probe: add a variable")),
+                "its subject:\n{lines:#?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("to: Alice Maintainer <alice@example.org>"))
+                    && lines
+                        .iter()
+                        .any(|line| line.contains("cc: list <lists.example.org>")),
+                "whom it goes to stays over it:\n{lines:#?}"
+            );
+            assert!(
+                whole.contains("Enter leaves")
+                    && whole.contains("q Esc close the panel")
+                    && whole.contains("? these keys"),
+                "the keys stay under it:\n{lines:#?}"
+            );
+            assert!(
+                !whole.contains("line 0 of the message") && whole.contains("line 4 of the message"),
+                "the text scrolled, and nothing else did:\n{lines:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_keys_of_a_tab_stay_under_it_while_what_it_shows_scrolls() {
+        let mut said = String::new();
+        for n in 0..30 {
+            said.push_str(&format!(
+                "{n:012x}: probe: patch {n}\n  check: a.c:{n}: WARNING: one more thing to read\n"
+            ));
+        }
+        said.push_str("Success: 30, Warning: 30, Error: 0\n");
+        let mut flight = flight();
+        flight.checked(Ok(Checks::read(&said)));
+        flight.step_mark(1000);
+        let lines = drawn(
+            &flight,
+            &super::super::panel_keys(Tab::Checks),
+            Input::Panel { tab: Tab::Checks },
+            100,
+            24,
+        );
+        let whole = lines.join(" ");
+        assert!(
+            whole.contains("Enter opens the finding under the mark")
+                && whole.contains("q Esc close the panel"),
+            "the keys are under what scrolled:\n{lines:#?}"
+        );
+        assert!(
+            !whole.contains("probe: patch 0 ") && whole.contains("probe: patch 29"),
+            "the findings scrolled, and the keys did not:\n{lines:#?}"
         );
     }
 }

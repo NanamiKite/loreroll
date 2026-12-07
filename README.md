@@ -279,7 +279,7 @@ The rest is refused as for `check`: no series on the branch named or in the repo
 
 The interface is one column. It opens on the newest series version, at its first patch. From the top: the comments that belong to no line, the patch title, its commit message and the notes below `---`, then every file, hunk and diff line. A comment about a line is a card right under that line. A comment about a whole file stands at the end of that file. A thread without a patch series shows its comments alone.
 
-The bar above the column names the series version, the subject and the patch, and counts the values collected for each trailer tag (`Reviewed-by`, `Signed-off-by`, and so on). The bar below counts the comments by confidence and says what the program is doing. The terminal is left as it was, however the session ends.
+The bar above the column names the series version, the subject and the patch, and counts the values collected for each trailer tag (`Reviewed-by`, `Signed-off-by`, and so on). The bar below counts the comments by confidence and says what the program is doing; with nothing to say of that, it says `? for keys`. The terminal is left as it was, however the session ends.
 
 ### The workbench
 
@@ -287,21 +287,21 @@ With no command the interface is the workbench. It shows the series that `b4 pre
 
 Each series is shown as its branch holds it now: every patch as a column like `open` shows, with the review of the version it sent last placed on the patches. That review is the thread of the cover letter as it was sent, which the cover letter on the branch remembers the Message-ID of; it is read from lore.kernel.org/all, or from the instance `LORE_BASE_URL` names. `[` and `]` step through the versions the series sent, as the `sent/*` tags and the cover letter tell of them, and stop at the ends. A series that sent nothing says so in place of the column. A review that could not be read says why.
 
-The bar above starts with the branch, the version the series works towards (one more than the last one sent) and the title. It goes on with `patch N of M` when the series has more than one patch, `review of vN`, and the trailer counts as for a thread. The bar below counts the comments, those ticked and those outdated, then says what `b4` asks of the series (`b4 asks: recipients to collect; patch checks to run`) or what the program is doing.
+The bar above starts with the branch, the version the series works towards (one more than the last one sent) and the title. It goes on with `patch N of M` when the series has more than one patch, `review of vN`, and the trailer counts as for a thread. The bar below counts the comments, those ticked and those outdated, then says what `b4` asks of the series (`b4 asks: recipients to collect; patch checks to run`) or what the program is doing; with nothing to say of that, it says `p before sending · ? for keys`.
 
 `x` ticks or unticks the comment under the mark. The ticks are a personal checklist of what was seen to. They are kept in the state file under the series, by its change-id or by its branch when it carries none, and under the version: a tick on v2 says nothing of v3. For that every card in the workbench starts with a `[ ]` box, `[x]` once the comment is ticked. A thread opened with `open` has no box.
 
-`T` asks `b4` which trailers the review of the version shown collected. A box over the page says what came of it: the trailers `b4` would add, and the command that adds them, `b4 -n --offline-mode --no-stdin trailers -u --use-local-mbox <mailbox> <Message-ID>`, as it runs, in the work tree the branch is checked out in. `<mailbox>` is the thread written out of the cache into a temporary directory under `TMPDIR`; it is deleted when the workbench ends or is interrupted. Ending the workbench while `b4` is adding the trailers waits for `b4`: when it then says no trailer was added, that is on stderr once the workbench has ended, and the exit code is 1. `y` lets `b4` add them, which rewrites the commits of the branch; they are offered once. `j` `k` scroll the box and `Esc` closes it, as `q` and `T` do. The page under the box answers no key until the box is gone. After `b4` added them, the series are read again. When `b4` refused, the box says why.
+`T` asks `b4` which trailers the review of the version shown collected. A box over the page says what came of it: the trailers `b4` would add, and the command that adds them, `b4 -n --offline-mode --no-stdin trailers -u --use-local-mbox <mailbox> <Message-ID>`, as it runs, in the work tree the branch is checked out in. `<mailbox>` is the thread written out of the cache into a temporary directory under `TMPDIR`; it is deleted when the workbench ends or is interrupted. Ending the workbench while `b4` is adding the trailers waits for `b4`: when it then says no trailer was added, that is on stderr once the workbench has ended, and the exit code is 1. `y` lets `b4` add them, which rewrites the commits of the branch; they are offered once. `j` `k` scroll the box, `?` shows its keys, and `Esc` closes it, as `q` and `T` do. The page under the box answers no key until the box is gone. After `b4` added them, the series are read again. When `b4` refused, the box says why.
 
-`p` opens a panel over the page for the series shown: what is to be done before it is sent. Three tabs are walked round with `Tab` and `Shift+Tab`: the checker's findings, the cover letter, and what would go out. `b4` is asked one thing at a time; while it is at work the panel says so, and a key that would ask it something else says that `b4` is being asked something else. `j` `k` move the mark, `J` `K` scroll, `r` has `b4` say the tab again, and `q`, `Esc` or `p` close the panel. The page under it stays, and answers nothing until the panel is gone.
+`p` opens a panel over the page for the series shown: what is to be done before it is sent. A series not sent yet has no review to place, and says so on its page, with what `p` does there. Three tabs are walked round with `Tab` and `Shift+Tab`: the checker's findings, the cover letter, and what would go out. `b4` is asked one thing at a time; while it is at work the panel says so, and a key that would ask it something else says that `b4` is being asked something else. `j` `k` move the mark, `J` `K` scroll, `r` has `b4` say the tab again, and `q`, `Esc` or `p` close the panel. The page under it stays, and answers nothing until the panel is gone. The panel's title says the branch, whether `b4` signs, and the tab — on a narrow terminal, without the tab's number —; what the tab shows scrolls under it, and the keys of the tab stand at the bottom, apart from what scrolls, in a third of the box at most.
 
 The checker's findings are listed as `check` lists them, and the mark stands on the findings. `Enter` stops the series at the patch as the checker saw it, so that the line is where the finding says, and opens the editor on the file at that line; the editor is chosen as for `edit-cover --edit`. When the editor ends, what it changed in the files the patch holds is folded into the patch, the patches after it are put back on top, and `b4` is asked to check again. The work tree must hold no change to a tracked file that is not committed: otherwise the panel says so, naming what would end up in the patch, and nothing is opened. A file no commit tracks is left as it is, whoever put it there — a backup the editor leaves among them — and what is done to the branch meanwhile names it. Where the fix and a later patch meet the same lines, git stops: the panel says in which work tree, and that `git rebase --continue` or `git rebase --abort` is the way on or back.
 
 The tab of the cover letter says whom the letter names as it goes out, each with an `[x]` box: all are kept. `Space` keeps or drops the one under the mark. `Enter` has `b4` take the letter as marked, which rewrites it and every commit after it, and what the branch holds is then checked against what was marked, not what `b4` said. `c` has `b4` collect into the letter whom the patches name, and what `b4` said stays under the list. `e` opens the letter in the editor by way of `b4`. When every recipient is kept, `Enter` says the letter is as it goes out. A recipient the letter names twice is one in each place: the box under the mark keeps or drops that one.
 
-The tab of what would go out has `b4` write the messages out, as `send` does, into a temporary directory under `TMPDIR` that is taken away as soon as they are read in; they are listed with subject and `to:`. `Enter` shows a message as `b4` wrote it, and `Enter` again leaves it. When `b4` cannot sign, the panel says why and that `S` has `b4` not sign: `S` has `b4` write them out without a signature, and `S` again as configured. Ending the workbench while `b4` is still writing them out waits for `b4`, so that the directory goes with the work that made it. What was written out stands for the series as the repository held it then, in the work tree that had it checked out: taken in again changed, or with its work tree on another branch or on none, the tab says the messages are not written out for the series as it is now, and `r` has `b4` write them out again. The work tree is looked at before `b4` is asked and once it is done, for `b4` writes out whichever branch it has checked out: with another branch checked out, or none, the tab says `b4 wrote nothing` and why, nothing of what `b4` wrote is kept, and `r` has `b4` write them out again once the series stands in its work tree.
+The tab of what would go out has `b4` write the messages out, as `send` does, into a temporary directory under `TMPDIR` that is taken away as soon as they are read in; they are listed with subject and `to:`. `Enter` shows a message as `b4` wrote it, with its subject, its name and whom it goes to over it; `j` `k` and `J` `K` scroll its text, and `Enter` leaves it. While it is shown the keys of the tab answer to nothing. When `b4` cannot sign, the panel says why and that `S` has `b4` not sign: `S` has `b4` write them out without a signature, and `S` again as configured. Ending the workbench while `b4` is still writing them out waits for `b4`, so that the directory goes with the work that made it. What was written out stands for the series as the repository held it then, in the work tree that had it checked out: taken in again changed, or with its work tree on another branch or on none, the tab says the messages are not written out for the series as it is now, and `r` has `b4` write them out again. The work tree is looked at before `b4` is asked and once it is done, for `b4` writes out whichever branch it has checked out: with another branch checked out, or none, the tab says `b4 wrote nothing` and why, nothing of what `b4` wrote is kept, and `r` has `b4` write them out again once the series stands in its work tree.
 
-`s` asks, in a box over the panel, whether anything goes out. Two commands stand in it, `to you alone` over `b4 send --reflect` and `to everyone` over `b4 send`, each with `--no-sign` when `b4` was asked not to sign; the mark is on the first. `Tab` moves the mark, and `c` copies the command under the mark through the terminal. `y` asks once more, and a second `y` has `b4` send from the terminal, where `b4` asks once more itself; any other key sends nothing. Nothing is sent that was not written out and looked over first, nor for another series, nor from a work tree that has another branch checked out since, or none: changed since, in loreroll or in another terminal, the messages are written out again before anything is asked, on the second `y` as on `s`.
+`s` asks, in a box over the panel, whether anything goes out. Its title says the branch and whether `b4` signs; how many patches and messages would go out, and whom they go to, `to:` and `cc:`, stands under the title; the messages are listed between, and scroll. Two commands stand under them, `to you alone` over `b4 send --reflect` and `to everyone` over `b4 send`, each with `--no-sign` when `b4` was asked not to sign; the mark is on the first, and what a yes does is said under them. These stay in view on a small terminal too: the messages give way first. `Tab` moves the mark, and `c` copies the command under the mark through the terminal. `y` asks once more, and a second `y` has `b4` send from the terminal, where `b4` asks once more itself; `Esc`, `n` and `q` send nothing, and no other key does anything. What was typed before the box was drawn is dropped, and so is what comes in the first moments after it: a yes answers what is seen. `?` shows the keys of the box, and any key but `Ctrl+C`, `j` and `k` closes them without being answered itself, so that the box stands as it stood. Nothing is sent that was not written out and looked over first, nor for another series, nor from a work tree that has another branch checked out since, or none: changed since, in loreroll or in another terminal, the messages are written out again before anything is asked, on the second `y` as on `s`.
 
 A break (`Ctrl+C`) typed while the editor or `b4` has the terminal is theirs: the workbench goes on. Ending the workbench while `b4` is rewriting the letter waits for `b4`, as it does for the trailers. The editor and `b4` read what the person answers on the terminal, whatever loreroll's standard input is: a workbench started with it redirected, as `loreroll < /dev/null`, is answered on the terminal all the same.
 
@@ -335,7 +335,7 @@ The workbench answers to the same keys, but `[` `]` and `r` do what follows, and
 | `T` | the trailers the review collected: ask `b4` which, and add them |
 | `p` | before the series is sent: the checker's findings, whom the cover letter goes to, what would go out |
 
-Inside the interface, `?` shows the keys of the page without the alternative keys.
+Over each of them — the page, the panel, a message, the box that asks and the box of the trailers — `?` shows the keys of what is shown, without the alternative keys; longer than the terminal, they scroll with `j` and `k`. Any other key but `Ctrl+C` closes them and does nothing else: it is no yes, and closes nothing under them. The line under the page names the first keys of what is shown, from the same place they are answered by, and on a narrow terminal in place of what the page says at its left.
 
 The panel answers to these alone while it stands:
 
@@ -344,13 +344,24 @@ The panel answers to these alone while it stands:
 | `Tab` `Shift+Tab` | next tab, previous tab: the checker's findings, the cover letter, what would go out |
 | `j` `k` | the next finding, recipient or message; the previous one |
 | `J` `K` | scroll |
-| `Enter` | on a finding: open it in the editor at its line. On the cover letter: write it as marked. On what would go out: show the message as `b4` wrote it, or leave it |
+| `Enter` | on a finding: open it in the editor at its line. On the cover letter: write it as marked. On what would go out: show the message as `b4` wrote it |
 | `Space` | keep the recipient under the mark, or drop them |
 | `r` | ask `b4` again for what the tab shows |
 | `c` | on the cover letter: collect whom the patches name |
 | `e` | open the cover letter in the editor |
 | `s` | send: asked first, in a box over the panel |
 | `S` | sign as configured, or not at all |
+| `?` | the keys of the tab |
+| `q` `Esc` `p` | close the panel |
+
+A message shown as `b4` wrote it answers to these alone while it is shown:
+
+| Key | Does |
+|---|---|
+| `j` `k`, `↑` `↓` | scroll the message |
+| `J` `K`, `PgDn` `PgUp` | scroll the message |
+| `Enter` | leave it |
+| `?` | the keys of the message |
 | `q` `Esc` `p` | close the panel |
 
 The box that asks whether anything goes out answers to:
@@ -360,7 +371,9 @@ The box that asks whether anything goes out answers to:
 | `Tab` `Shift+Tab`, `←` `→`, `h` `l` | move the mark: to you alone, or to everyone |
 | `y` | yes; a second `y` sends what is under the mark |
 | `c` | copy the command under the mark through the terminal |
-| anything else | send nothing; the box is gone |
+| `j` `k` | scroll |
+| `?` | the keys of the box |
+| `Esc` `n` `q` | send nothing; the box is gone |
 
 ### Cards
 

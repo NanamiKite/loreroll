@@ -227,6 +227,12 @@ impl Session {
         self.keys.flush().expect("the key goes out");
     }
 
+    /// Waits out the moment a box that asks whether anything goes out is given to be read
+    /// before its keys count.
+    fn looked_over(&self) {
+        thread::sleep(Duration::from_millis(700));
+    }
+
     /// Waits until the program ends or the screen says `stuck`, for as long as `patience`:
     /// whether it is `stuck` that came. A signal is held off while b4 has the terminal, so a
     /// session left at b4's own question would never end: a test says so before it fails.
@@ -309,7 +315,20 @@ fn the_keys_answer_and_quitting_leaves_the_terminal_as_it_was() {
         session.shows("bottom"),
         "the help lists the keys on the screen"
     );
+    // j is one of the keys' own: it scrolls them. Any other key closes them, and quits
+    // nothing while it does.
     session.press(b"j");
+    assert!(
+        session.shows_all(&["j k scroll · any other key closes these keys"]),
+        "the keys are still shown, and say how they leave:\n{}",
+        screen(&session)
+    );
+    session.press(b"q");
+    assert!(
+        session.comes_to(&["? for keys"], &["any other key closes these keys"]),
+        "q closed the keys, and the page is back:\n{}",
+        screen(&session)
+    );
     session.press(b"q");
     let ended = session.end(LEAVES_THE_SCREEN);
     assert_eq!(ended.code, 0);
@@ -1262,8 +1281,14 @@ fn unsent_in(
     (scratch, session)
 }
 
-/// The status line once b4 answered and the panel waits for a key.
-const SETTLED: &str = "Tab · j k · Enter · r · ? keys · Esc closes";
+/// The status line once b4 answered and the panel waits for a key: on the checker's
+/// findings.
+const SETTLED_ON_FINDINGS: &str = "Enter · r · Tab · j k · ? keys · Esc closes";
+/// The same on the cover letter.
+const SETTLED_ON_THE_LETTER: &str = "Enter · r · Space · Tab · j k · ? keys · Esc closes";
+/// The same on what would go out.
+const SETTLED_ON_WHAT_WOULD_GO_OUT: &str =
+    "Enter · r · s sends · S · Tab · j k · ? keys · Esc closes";
 
 /// What the terminal is told to keep of `text`.
 fn copied(text: &str) -> String {
@@ -1363,7 +1388,7 @@ fn the_cover_letter_says_whom_it_goes_to_and_is_taken_as_marked() {
     // The panel's tab of the cover letter says whom the letter goes to, all kept.
     session.press(b"p");
     assert!(
-        session.shows_all(&[SETTLED]),
+        session.shows_all(&[SETTLED_ON_FINDINGS]),
         "b4 is not asked of:\n{}",
         screen(&session)
     );
@@ -1391,7 +1416,7 @@ fn the_cover_letter_says_whom_it_goes_to_and_is_taken_as_marked() {
         screen(&session)
     );
     assert!(
-        session.shows_all(&[SETTLED, "[x] Cc: List <list@example.org>"]),
+        session.shows_all(&[SETTLED_ON_THE_LETTER, "[x] Cc: List <list@example.org>"]),
         "the series is read again, with the letter as it goes out now:\n{}",
         screen(&session)
     );
@@ -1426,12 +1451,12 @@ fn the_cover_letter_says_whom_it_goes_to_and_is_taken_as_marked() {
     );
 }
 
-#[test]
-fn what_would_go_out_is_written_out_and_looked_over_before_anything_is_asked() {
-    if !repository::has(&["b4", "--version"]) {
-        eprintln!("b4 is not installed here: nothing to ask of it");
-        return;
-    }
+/// The workbench on the series that has somewhere to go, with what would go out written out
+/// without a signature and the panel on that tab: with no key to sign with, b4 wrote nothing
+/// until `S` had it not sign. What comes back is the repository, the scratch directory, and
+/// the session.
+#[allow(clippy::expect_used)]
+fn written_out() -> (TempDir, TempDir, Session) {
     let repo = repository::repo(&letter(&["To: Series List <series@example.org>"]), true);
     repository::checkout(repo.path(), "b4/probe");
     // The series has somewhere to go, so that b4 comes to its own question.
@@ -1444,26 +1469,18 @@ fn what_would_go_out_is_written_out_and_looked_over_before_anything_is_asked() {
         ],
     );
     let (scratch, mut session) = unsent(&repo, &[]);
-    let tags = || said_in(repo.path(), &["tag", "-l"]);
-
-    // With no key to sign with, b4 writes nothing; the panel says so, and how to have b4
-    // not sign.
     session.press(b"p");
     session.press(b"\t");
     session.press(b"\t");
     assert!(
-        session.shows_all(&["b4 wrote nothing:", "S has b4 not sign"]),
+        session.shows_all(&[
+            "b4 wrote nothing:",
+            "S has b4 not sign",
+            SETTLED_ON_WHAT_WOULD_GO_OUT,
+        ]),
         "b4 could not sign:\n{}",
         screen(&session)
     );
-    assert!(
-        session.shows_all(&[SETTLED]),
-        "b4 is not asked of:\n{}",
-        screen(&session)
-    );
-
-    // S has b4 write them out without a signature; the panel lists them, and Enter shows
-    // one as b4 wrote it.
     session.press(b"S");
     assert!(
         session.shows_all(&[
@@ -1474,6 +1491,20 @@ fn what_would_go_out_is_written_out_and_looked_over_before_anything_is_asked() {
         "the messages are listed:\n{}",
         screen(&session)
     );
+    (repo, scratch, session)
+}
+
+#[test]
+fn what_would_go_out_is_written_out_and_looked_over_before_anything_is_asked() {
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let (repo, scratch, mut session) = written_out();
+    let tags = || said_in(repo.path(), &["tag", "-l"]);
+
+    // Enter shows a message as b4 wrote it. Longer than the box, it scrolls with j and k;
+    // whom it goes to, over it, and the keys, under it, stay.
     session.press(b"\r");
     assert!(
         session.shows_all(&[
@@ -1482,6 +1513,25 @@ fn what_would_go_out_is_written_out_and_looked_over_before_anything_is_asked() {
             "frobnicator: check the return value",
         ]),
         "the message is on the screen as b4 wrote it:\n{}",
+        screen(&session)
+    );
+    for _ in 0..60 {
+        session.press(b"j");
+    }
+    assert!(
+        session.comes_to(
+            &["Enter leaves", "to: Series List <series@example.org>"],
+            &["From: Probe <probe@example.org>"],
+        ),
+        "the message scrolled past its first lines, and what stays over and under it did not:\n{}",
+        screen(&session)
+    );
+    for _ in 0..60 {
+        session.press(b"k");
+    }
+    assert!(
+        session.shows_all(&["From: Probe <probe@example.org>", "Enter leaves"]),
+        "back at its first lines:\n{}",
         screen(&session)
     );
     session.press(b"\r");
@@ -1502,6 +1552,7 @@ fn what_would_go_out_is_written_out_and_looked_over_before_anything_is_asked() {
         "the box asks whether, and to whom:\n{}",
         screen(&session)
     );
+    session.looked_over();
     session.press(b"c");
     assert!(
         session.shows(&copied("b4 send --reflect --no-sign")),
@@ -1516,13 +1567,14 @@ fn what_would_go_out_is_written_out_and_looked_over_before_anything_is_asked() {
         "the command under the mark is copied through the terminal"
     );
 
-    // One yes is not enough: anything else sends nothing, and b4 is not asked.
+    // One yes is not enough: n sends nothing, and b4 is not asked.
     session.press(b"y");
     assert!(
         session.shows_all(&["y once more sends it"]),
         "the box asks once more:\n{}",
         screen(&session)
     );
+    session.looked_over();
     session.press(b"n");
     assert!(
         session.comes_to(&["1 message as they would go out"], &["and to whom:"]),
@@ -1534,7 +1586,19 @@ fn what_would_go_out_is_written_out_and_looked_over_before_anything_is_asked() {
     // A second yes has b4 send before the person, where b4 asks once more itself. A break
     // typed there is b4's: the workbench goes on, and nothing was sent.
     session.press(b"s");
+    assert!(
+        session.shows_all(&["and to whom:"]),
+        "the box asks:\n{}",
+        screen(&session)
+    );
+    session.looked_over();
     session.press(b"y");
+    assert!(
+        session.shows_all(&["y once more sends it"]),
+        "the box asks once more:\n{}",
+        screen(&session)
+    );
+    session.looked_over();
     session.press(b"y");
     assert!(
         session.shows("Ctrl-C to abort"),
@@ -1552,6 +1616,212 @@ fn what_would_go_out_is_written_out_and_looked_over_before_anything_is_asked() {
         nothing_left(&scratch),
         "what was written out goes with the work that wrote it"
     );
+
+    session.press(b"q");
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert_eq!(ended.code, 0, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+}
+
+#[test]
+fn keys_typed_ahead_of_the_question_of_sending_are_dropped_and_not_answered() {
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let (repo, _scratch, mut session) = written_out();
+    let tags = || said_in(repo.path(), &["tag", "-l"]);
+    let asks_once = |session: &mut Session| {
+        assert!(
+            !session.ends_or_shows(Duration::from_millis(700), "Ctrl-C to abort"),
+            "b4 was asked to send:\n{}",
+            screen(session)
+        );
+        assert!(
+            session.comes_to(&["y says yes"], &["y once more sends it"]),
+            "the box asks once, and not once more:\n{}",
+            screen(session)
+        );
+    };
+
+    // s and the yeses after it, typed in one burst: the box is drawn first, and what was
+    // typed ahead of it is dropped. It asks once, and b4 is not asked to send.
+    for burst in [&b"sy"[..], b"syy", b"syyy"] {
+        session.press(burst);
+        assert!(
+            session.shows_all(&["y says yes", "and to whom:"]),
+            "the box asks:\n{}",
+            screen(&session)
+        );
+        asks_once(&mut session);
+        session.press(b"\x1b");
+        assert!(
+            session.comes_to(&["1 message as they would go out"], &["and to whom:"]),
+            "the box is gone:\n{}",
+            screen(&session)
+        );
+    }
+
+    // The same of yeses that come a moment after the box was drawn, as from a terminal
+    // that lags behind the keyboard.
+    session.press(b"s");
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(20));
+        session.press(b"y");
+    }
+    assert!(
+        session.shows_all(&["and to whom:"]),
+        "the box asks:\n{}",
+        screen(&session)
+    );
+    asks_once(&mut session);
+    session.press(b"\x1b");
+    assert!(
+        session.comes_to(&["1 message as they would go out"], &["and to whom:"]),
+        "the box is gone:\n{}",
+        screen(&session)
+    );
+    assert!(tags().is_empty(), "nothing was sent");
+
+    session.press(b"q");
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert_eq!(ended.code, 0, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+}
+
+#[test]
+fn the_keys_are_shown_over_the_question_of_sending_and_close_back_onto_it() {
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let (repo, _scratch, mut session) = written_out();
+    let tags = || said_in(repo.path(), &["tag", "-l"]);
+    // How the help writes a key and what it does, with more room than the box under it.
+    const KEYS_SHOWN: &str = "Esc n q  send nothing";
+
+    session.press(b"s");
+    assert!(
+        session.shows_all(&["and to whom:", "to you alone  b4 send --reflect --no-sign"]),
+        "the box asks:\n{}",
+        screen(&session)
+    );
+    session.looked_over();
+    session.press(b"?");
+    assert!(
+        session.shows_all(&[KEYS_SHOWN, "j k scroll · any other key closes these keys"]),
+        "the keys are shown over the box:\n{}",
+        screen(&session)
+    );
+    // What closes the keys is any key but their own, and closes them alone: a yes there is
+    // no yes to sending, and the box asks as before.
+    session.press(b"y");
+    assert!(
+        session.comes_to(&["y says yes", "and to whom:"], &[KEYS_SHOWN]),
+        "back on the box, which asks as before:\n{}",
+        screen(&session)
+    );
+    session.press(b"\x1b");
+    assert!(
+        session.comes_to(&["1 message as they would go out"], &["and to whom:"]),
+        "the box is gone:\n{}",
+        screen(&session)
+    );
+    assert!(tags().is_empty(), "nothing was sent");
+
+    session.press(b"q");
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert_eq!(ended.code, 0, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+}
+
+#[test]
+fn on_a_small_terminal_the_question_of_sending_keeps_its_targets_and_how_to_leave_in_view() {
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let (_repo, _scratch, mut session) = written_out();
+    for (rows, cols) in [(20, 70), (18, 60)] {
+        session
+            .master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("the window is resized");
+        session.press(b"s");
+        assert!(
+            session.shows_all(&[
+                " sending b4/probe · --no-sign ",
+                "1 patch, 1 message",
+                "to: Series List <series@example.org>",
+                "what would go out for b4/probe, and to whom:",
+                "to you alone  b4 send --reflect --no-sign",
+                "to everyone   b4 send --no-sign",
+                "y says yes to sending it to you alone",
+                "b4 asks once more on the terminal before",
+                "Esc n q send nothing",
+            ]),
+            "on {cols}x{rows}:\n{}",
+            screen(&session)
+        );
+        session.looked_over();
+        session.press(b"n");
+        assert!(
+            session.comes_to(&["1 message as they would go out"], &["and to whom:"]),
+            "the box is gone:\n{}",
+            screen(&session)
+        );
+    }
+
+    session.press(b"q");
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert_eq!(ended.code, 0, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+}
+
+#[test]
+fn a_key_said_right_after_the_window_changed_is_answered_every_time() {
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let (_repo, _scratch, mut session) = written_out();
+    // Tab takes the panel round: the checker's findings, the cover letter, what would go out.
+    // Each is said right after the window changed by a column, as one does who tilts the
+    // window and goes on reading the keys.
+    const TITLES: [&str; 3] = [
+        "the checker's findings (1/3)",
+        "the cover letter (2/3)",
+        "what would go out (3/3)",
+    ];
+    let mut tab = 2;
+    for round in 0..80 {
+        let cols = if round % 2 == 0 { 99 } else { 100 };
+        session
+            .master
+            .resize(PtySize {
+                rows: 24,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("the window is resized");
+        session.press(b"\t");
+        tab = (tab + 1) % TITLES.len();
+        assert!(
+            session.shows_all(&[TITLES[tab]]),
+            "round {round}, on a window {cols} wide: the Tab said right after the window changed is answered:\n{}",
+            screen(&session)
+        );
+    }
 
     session.press(b"q");
     session.press(b"q");
@@ -1659,7 +1929,19 @@ fn b4_is_answered_on_the_terminal_when_the_workbench_reads_its_standard_input_fr
     // answer there: on a standard input at its end it would have read nothing, and ended at
     // once.
     session.press(b"s");
+    assert!(
+        session.shows_all(&["and to whom:"]),
+        "the box asks:\n{}",
+        screen(&session)
+    );
+    session.looked_over();
     session.press(b"y");
+    assert!(
+        session.shows_all(&["y once more sends it"]),
+        "the box asks once more:\n{}",
+        screen(&session)
+    );
+    session.looked_over();
     session.press(b"y");
     assert!(
         session.shows("Ctrl-C to abort"),
@@ -2110,7 +2392,7 @@ fn what_b4_wrote_with_the_work_tree_switched_meanwhile_is_no_preview_in_the_work
         session.shows_all(&[
             "b4 wrote nothing:",
             "the work tree has `b4/another` checked out, and not `b4/probe`",
-            SETTLED,
+            SETTLED_ON_WHAT_WOULD_GO_OUT,
         ]),
         "the panel says why b4 wrote nothing:\n{}",
         screen(&session)
@@ -2140,7 +2422,7 @@ fn what_b4_wrote_with_the_work_tree_switched_meanwhile_is_no_preview_in_the_work
         session.shows_all(&[
             "b4 wrote nothing:",
             "the work tree has `b4/another` checked out, and not `b4/probe`",
-            SETTLED,
+            SETTLED_ON_WHAT_WOULD_GO_OUT,
         ]),
         "the panel says why b4 wrote nothing:\n{}",
         screen(&session)
@@ -2173,7 +2455,13 @@ fn what_b4_wrote_with_the_work_tree_switched_meanwhile_is_no_preview_in_the_work
         "the box asks whether, and to whom:\n{}",
         screen(&session)
     );
+    session.looked_over();
     session.press(b"n");
+    assert!(
+        session.comes_to(&["1 message as they would go out"], &["and to whom:"]),
+        "n sends nothing, and the box is gone:\n{}",
+        screen(&session)
+    );
     assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
     assert!(
         nothing_left(&scratch),

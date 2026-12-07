@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use loreroll_core::Error;
@@ -68,62 +68,19 @@ const POLL: Duration = Duration::from_millis(50);
 /// The same once nothing is waited for.
 const IDLE_POLL: Duration = Duration::from_millis(500);
 
+/// How long a box that asks whether anything goes out is given to be read before a key is
+/// answered: what was typed ahead of it may still be on its way, and a yes is to answer
+/// what is seen, and not what was typed before it was.
+const LOOK_FIRST: Duration = Duration::from_millis(400);
+
+/// How the status line says what becomes of the keys shown over the page: they scroll, and
+/// any other key closes them.
+const ANY_OTHER_KEY_CLOSES: &str = "any other key closes these keys";
+
 thread_local! {
     /// Whether this is the thread the terminal was taken on. Only that one gives it back.
     static ON_STAGE: Cell<bool> = const { Cell::new(false) };
 }
-
-/// The keys the column answers to.
-const KEYS: &[(&str, &str)] = &[
-    ("j k", "line down, up"),
-    ("PgDn PgUp", "page down, up"),
-    ("g G", "top, bottom"),
-    ("n N", "next comment, previous comment"),
-    ("c C", "fold the comment under the mark, or all of them"),
-    ("t", "comments that belong to no line: show, hide"),
-    ("Tab", "next patch"),
-    ("w", "wrap long lines, or cut them"),
-    ("?", "these keys"),
-    ("q", "quit"),
-];
-
-/// What a thread opened on its own answers to beyond those, when the archive holds it.
-const OPEN_KEYS: &[(&str, &str)] = &[(
-    "r",
-    "ask the archive about the thread again, when it came from there",
-)];
-
-/// What the workbench answers to beyond those.
-const BENCH_KEYS: &[(&str, &str)] = &[
-    ("x", "tick the comment under the mark, or untick it"),
-    ("[ ]", "previous, next version sent"),
-    ("h l", "previous, next series"),
-    ("r", "ask b4 and the archive about every series again"),
-    (
-        "p",
-        "before the series is sent: the checker's findings, whom the cover letter goes to, what would go out",
-    ),
-    (
-        "T",
-        "trailers the review collected: ask b4 which, and add them",
-    ),
-];
-
-/// What the panel over the page answers to: to these alone while it stands.
-const FLIGHT_KEYS: &[(&str, &str)] = &[
-    ("Tab", "findings, the cover letter, what would go out"),
-    ("j k", "the next finding, recipient or message"),
-    ("J K", "scroll"),
-    ("Enter", "fix the finding, write the letter, show a message"),
-    ("Space", "keep the recipient under the mark, or drop them"),
-    ("r", "ask b4 again for what the tab shows"),
-    ("c", "collect whom the patches name; copy the command"),
-    ("e", "open the cover letter in the editor"),
-    ("s", "send: asked first, to you alone under the mark"),
-    ("S", "sign as configured, or not at all"),
-    ("y", "yes; a second yes sends what is asked about"),
-    ("q Esc", "close the panel; asked whether to send: nothing"),
-];
 
 /// What is said when b4 is asked of while it is asked something else.
 const BUSY: &str = "b4 is being asked something else: wait for its answer";
@@ -284,9 +241,21 @@ fn shown(
     rx: &Receiver<Message>,
     app: &mut App,
 ) -> Result<Outcome, Failure> {
+    // Whether the keys typed ahead are to be dropped once the page is drawn, and until when
+    // such keys are left alone after that.
+    let mut asking = false;
+    let mut look_first_until = None;
     loop {
         let waiting = app.is_waiting();
         let drawn = terminal.draw(|frame| draw(frame, app));
+        // Keys typed ahead into a box that asks whether anything goes out are dropped once
+        // that box is drawn — those queued, and those still on their way for a moment —: a
+        // yes is to answer what is seen, and not what was typed before it was.
+        if asking {
+            keys.drop_typed_ahead();
+            look_first_until = Some(Instant::now() + LOOK_FIRST);
+            asking = false;
+        }
         let came = keys.came(if waiting { POLL } else { IDLE_POLL });
         // What could not be drawn on a terminal that went is no failure to tell of.
         if !matches!(came, Came::Gone) {
@@ -296,10 +265,14 @@ fn shown(
         // says so.
         let ended = match came {
             Came::Gone => Some(Outcome::Signal(SIGHUP)),
-            Came::Said => match answered(app, keys)? {
+            Came::Said => match answered(app, keys, look_first_until)? {
                 Turn::Ended(outcome) => Some(outcome),
                 Turn::Runs(before) => {
                     before_the_person(terminal, keys, app, before)?;
+                    None
+                }
+                Turn::Drawn { asking: asks } => {
+                    asking = asks;
                     None
                 }
                 Turn::GoesOn => None,
@@ -315,25 +288,43 @@ fn shown(
     }
 }
 
-/// Answers what crossterm reads of the terminal until nothing is left: one read holds many
-/// keys, a paste. What comes back is what the keys came to: nothing the loop has to see to,
-/// the session ending — on a key, or on the terminal going —, or a step to run before the
-/// person first.
-fn answered(app: &mut App, keys: &Keys) -> Result<Turn, Failure> {
+/// Answers what crossterm reads of the terminal until a key brings another mode, or nothing
+/// is left: one read holds many keys, a paste. Until `look_first_until` no key is answered,
+/// what was typed ahead of the page being dropped. What comes back is what the keys came
+/// to: nothing the loop has to see to, the session ending — on a key, or on the terminal
+/// going —, or a step to run before the person first.
+fn answered(
+    app: &mut App,
+    keys: &Keys,
+    look_first_until: Option<Instant>,
+) -> Result<Turn, Failure> {
     // The terminal is looked at once more before crossterm is asked each time: it may go
     // between the waiting and the asking, and crossterm would go round on it without end.
     // What is left of that is the moment between the looking and crossterm's reading.
     while !keys.gone() && event::poll(Duration::ZERO)? {
         let event = event::read()?;
-        // What is not a key, a resize or a mouse movement, changes nothing here, and the
-        // worker's news is still looked for after it.
+        // A key read while the box is given to be read first is dropped with what was typed
+        // ahead of it: it may have been on its way then.
+        if look_first_until.is_some_and(|until| Instant::now() < until) {
+            continue;
+        }
         if let Event::Key(key) = event
             && key.kind != KeyEventKind::Release
         {
+            let was = app.input();
             match on_key(app, key) {
                 Action::None => {}
                 Action::Quit => return Ok(Turn::Ended(Outcome::Quit)),
                 Action::Before(before) => return Ok(Turn::Runs(before)),
+            }
+            // A key that brought another mode ends the answering: the page is drawn for
+            // that mode before any key more is answered, so that no key is answered by a
+            // mode the reader has not seen.
+            let now = app.input();
+            if now != was {
+                return Ok(Turn::Drawn {
+                    asking: now.asks_anew(was),
+                });
             }
         }
     }
@@ -352,6 +343,12 @@ enum Turn {
     Ended(Outcome),
     /// A step is to run where the person sees it before the page is drawn again.
     Runs(Before),
+    /// A key brought another mode, and the page is to be drawn for it first. `asking`: that
+    /// mode asks whether anything goes out — the box was entered, or came to its second yes
+    /// —, and what was typed ahead into it is dropped once it is drawn.
+    Drawn {
+        asking: bool,
+    },
 }
 
 /// Runs the step where the person sees it — an editor, or b4 asking before anything leaves —
@@ -430,7 +427,9 @@ impl Keys {
         Ok(Self { tty, resized })
     }
 
-    /// Waits for the terminal for at most `wait`.
+    /// Waits for the terminal for at most `wait`. Keys crossterm read of it already, and no
+    /// mode answered yet — those left over when another mode was drawn first — are said at
+    /// once.
     fn came(&self, wait: Duration) -> Came {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
@@ -445,30 +444,92 @@ impl Keys {
             Some(tty) => PollFd::new(tty, gone | PollFlags::IN),
             None => PollFd::new(&stdin, gone | PollFlags::IN),
         }];
-        let Ok(until) = Timespec::try_from(wait) else {
-            return Came::Nothing;
-        };
-        if let Err(error) = poll(&mut terminal, Some(&until)) {
-            // Interrupted, the terminal is asked again on the next turn. Anything else
-            // would come back at once for as long as asked: the turn is waited out instead.
-            if error.kind() != io::ErrorKind::Interrupted {
-                thread::sleep(wait);
+        // Asks the terminal for at most `wait`: what came of it, or nothing when the wait
+        // could not be sat out.
+        let mut asked = |wait: Duration| -> Option<PollFlags> {
+            let Ok(until) = Timespec::try_from(wait) else {
+                return None;
+            };
+            if let Err(error) = poll(&mut terminal, Some(&until)) {
+                // Interrupted, the terminal is asked again on the next turn. Anything else
+                // would come back at once for as long as asked: the turn is waited out instead.
+                if error.kind() != io::ErrorKind::Interrupted {
+                    thread::sleep(wait);
+                }
+                return None;
             }
-            return Came::Nothing;
+            Some(terminal[0].revents())
+        };
+        // Whether the terminal was had wake its waiters again already in this turn.
+        let mut told_anew = false;
+        for wait in [Duration::ZERO, wait] {
+            let Some(came) = asked(wait) else {
+                continue;
+            };
+            if came.intersects(gone) {
+                return Came::Gone;
+            }
+            if Self::queued() {
+                return Came::Said;
+            }
+            if !came.contains(PollFlags::IN) {
+                continue;
+            }
+            // Readable, and crossterm told nothing of it. crossterm waits on epoll, which of
+            // a terminal is told of keys by the wake its line discipline gives as it takes
+            // them — before it has made them readable. An epoll asked in the moment between
+            // the two looks once more, finds nothing, and is told nothing more: the key is
+            // there, and epoll sees no key until another comes, while the terminal goes on
+            // saying it has one. That moment is this program's own, asking epoll as often
+            // as it draws, so the terminal is had wake its waiters again: its termios set as
+            // it is does that, and nothing else.
+            if told_anew {
+                // Asked once more and still nothing: asking the two without end would go
+                // round without end, and the turn is waited out instead.
+                thread::sleep(wait);
+                return Came::Nothing;
+            }
+            self.tell_anew();
+            told_anew = true;
+            if Self::queued() {
+                return Came::Said;
+            }
         }
-        let came = terminal[0].revents();
-        if came.intersects(gone) {
-            Came::Gone
-        } else if came.contains(PollFlags::IN) {
-            Came::Said
-        } else {
-            Came::Nothing
+        Came::Nothing
+    }
+
+    /// Whether crossterm holds keys of the terminal that no mode answered yet.
+    fn queued() -> bool {
+        event::poll(Duration::ZERO).unwrap_or(false)
+    }
+
+    /// Has the terminal wake whoever waits on it, as a key coming does: its termios set as
+    /// it is. Set now, and not flushed — a flush would take the very keys it is about.
+    fn tell_anew(&self) {
+        let terminal = match &self.tty {
+            Some(tty) => rustix::fd::AsFd::as_fd(tty),
+            None => rustix::stdio::stdin(),
+        };
+        if let Ok(as_it_is) = rustix::termios::tcgetattr(terminal) {
+            let _ = rustix::termios::tcsetattr(
+                terminal,
+                rustix::termios::OptionalActions::Now,
+                &as_it_is,
+            );
         }
     }
 
     /// Whether the terminal went away.
     fn gone(&self) -> bool {
         matches!(self.came(Duration::ZERO), Came::Gone)
+    }
+
+    /// Drops the keys read of the terminal and not answered yet: those typed ahead of what
+    /// the page shows now. What could not be read of a terminal that went is not read.
+    fn drop_typed_ahead(&self) {
+        while !self.gone() && event::poll(Duration::ZERO).unwrap_or(false) && event::read().is_ok()
+        {
+        }
     }
 }
 
@@ -1048,7 +1109,10 @@ struct App {
     remark: Option<String>,
     /// Whether nothing was shown yet: a failure before then is the end.
     first: bool,
+    /// Whether the keys of what is shown stand over it.
     help: bool,
+    /// How far the keys shown are scrolled, in lines.
+    keys_top: u16,
     /// The box over the page that says what b4 found of the trailers of a series.
     offer: Option<Offer>,
     /// The panel over the page: what is done about the series before it is sent.
@@ -1099,6 +1163,7 @@ impl App {
             remark: None,
             first: true,
             help: false,
+            keys_top: 0,
             offer: None,
             flight: None,
             after: None,
@@ -1123,19 +1188,47 @@ impl App {
         )
     }
 
-    /// The keys the page answers to, as the help lists them.
-    fn keys(&self) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-        // The panel over the page answers to its own keys alone.
-        let (keys, more): (_, &[(&str, &str)]) = if self.flight.is_some() {
-            (FLIGHT_KEYS, &[])
-        } else {
-            match self.mode {
-                Mode::Bench(_) => (KEYS, BENCH_KEYS),
-                Mode::Open { .. } if self.is_archived() => (KEYS, OPEN_KEYS),
-                Mode::Open { .. } => (KEYS, &[]),
+    /// What answers the keys now: the help over everything, else what is under it.
+    fn input(&self) -> Input {
+        if self.help { Input::Help } else { self.under() }
+    }
+
+    /// What is under the keys, the help or not. From it come the keys answered, what the
+    /// help says of them and what the status line says.
+    fn under(&self) -> Input {
+        if self.offer.is_some() {
+            return Input::Trailers;
+        }
+        if let Some(flight) = &self.flight {
+            if let Some(confirm) = &flight.confirm {
+                return Input::Confirm {
+                    again: confirm.again,
+                    whom: confirm.whom,
+                };
             }
-        };
-        keys.iter().chain(more.iter())
+            if flight.is_opened() {
+                return Input::Message;
+            }
+            return Input::Panel { tab: flight.tab() };
+        }
+        Input::Page
+    }
+
+    /// The keys of what is under the help — the keys it answers, that the help and the
+    /// status line say — in the order they are said.
+    fn bindings(&self) -> Vec<Binding> {
+        match self.under() {
+            Input::Help => help_keys(),
+            Input::Page => page_keys(self.is_bench(), self.is_archived()),
+            Input::Panel { tab } => panel_keys(tab),
+            Input::Message => message_keys(),
+            Input::Confirm { again, .. } => confirm_keys(again),
+            Input::Trailers => trailer_keys(
+                self.offer
+                    .as_ref()
+                    .is_some_and(|offer| offer.apply.is_some()),
+            ),
+        }
     }
 
     /// Whether a worker is still to report, and so a key is looked for often.
@@ -2003,6 +2096,41 @@ enum After {
     Sent { whom: Whom },
 }
 
+/// What answers the keys now. The keys answered, what the help says of them and what the
+/// status line says all come from one place for each of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Input {
+    /// The page, with nothing over it.
+    Page,
+    /// The panel before sending, on one of its tabs.
+    Panel { tab: Tab },
+    /// A message as b4 wrote it, over the panel.
+    Message,
+    /// The box that asks whether anything goes out: for `whom`, and `again` once yes was
+    /// said already.
+    Confirm { again: bool, whom: Whom },
+    /// The box of the trailers the review collected.
+    Trailers,
+    /// The keys of what is under them, shown over anything: they scroll, and any other key
+    /// closes them.
+    Help,
+}
+
+impl Input {
+    /// Whether the box asking whether anything goes out came to ask afresh on the way from
+    /// `was`. Entering it is, and so is coming to its second yes. Moving its mark is not, and
+    /// the keys of it closing back onto it are not: it asked before they came.
+    fn asks_anew(self, was: Self) -> bool {
+        let second_yes = |input: Self| matches!(input, Self::Confirm { again: true, .. });
+        match (was, self) {
+            (Self::Help, _) => false,
+            (Self::Confirm { .. }, Self::Confirm { .. }) => !second_yes(was) && second_yes(self),
+            (_, Self::Confirm { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
 /// What a key does to the page.
 fn on_key(app: &mut App, key: KeyEvent) -> Action {
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -2012,224 +2140,604 @@ fn on_key(app: &mut App, key: KeyEvent) -> Action {
     if !pressed {
         return Action::None;
     }
-    if app.offer.is_some() {
-        return offered(app, key.code);
-    }
-    if app.flight.is_some() {
-        return flighted(app, key.code);
-    }
-    if key.code == KeyCode::Char('q') || key.code == KeyCode::Esc {
-        return Action::Quit;
-    }
-    if app.help || key.code == KeyCode::Char('?') {
-        app.help = !app.help;
-        return Action::None;
-    }
-    app.remark = None;
-    if app.is_bench() {
-        match key.code {
-            KeyCode::Char('x') => app.tick(),
-            KeyCode::Char('h') => app.step_series(false),
-            KeyCode::Char('l') => app.step_series(true),
-            KeyCode::Char('[') => app.step_version(false),
-            KeyCode::Char(']') => app.step_version(true),
-            KeyCode::Char('H') => app.step_series(false),
-            KeyCode::Char('L') => app.step_series(true),
-            KeyCode::Char('r') if app.can_refresh() => app.refresh(),
-            KeyCode::Char('T') => app.ask_trailers(),
-            KeyCode::Char('p') => app.fly(),
-            _ => {}
-        }
-    } else if key.code == KeyCode::Char('r') && app.can_refresh() {
-        app.refresh();
-    }
-    let bench = app.is_bench();
-    let Phase::Showing { thread, view } = &mut app.phase else {
-        return Action::None;
-    };
-    match key.code {
-        KeyCode::Char('j') | KeyCode::Down => view.move_by(1),
-        KeyCode::Char('k') | KeyCode::Up => view.move_by(-1),
-        KeyCode::Char('J') | KeyCode::Char(' ') | KeyCode::PageDown => view.page(true),
-        KeyCode::Char('K') | KeyCode::PageUp => view.page(false),
-        KeyCode::Char('g') | KeyCode::Home => view.jump(false),
-        KeyCode::Char('G') | KeyCode::End => view.jump(true),
-        KeyCode::Char('n') => view.next_comment(),
-        KeyCode::Char('N') => view.previous_comment(),
-        KeyCode::Tab => view.show_patch(thread, true),
-        KeyCode::BackTab => view.show_patch(thread, false),
-        KeyCode::Char(']') if !bench => view.show_series(thread, true),
-        KeyCode::Char('[') if !bench => view.show_series(thread, false),
-        KeyCode::Char('c') => view.toggle_card(thread),
-        KeyCode::Char('C') => {
-            let open = view
-                .rows()
-                .iter()
-                .filter_map(|row| row.comment())
-                .any(|comment| !view.is_folded(comment));
-            view.fold_cards(thread, open);
-        }
-        KeyCode::Char('t') => view.toggle_top_comments(thread),
-        KeyCode::Char('w') => view.toggle_wrap(thread),
-        _ => {}
-    }
-    Action::None
-}
-
-/// What a key does while the box of trailers is over the page: the page under it answers
-/// nothing until the box is gone.
-fn offered(app: &mut App, key: KeyCode) -> Action {
+    // The keys shown scroll, and any other key closes them, by that key alone: what was
+    // under them is back as it stood, asked whether to send or not.
     if app.help {
-        app.help = false;
-        return Action::None;
+        return match help_keys()
+            .into_iter()
+            .find(|binding| binding.answers(key.code))
+        {
+            Some(binding) => (binding.act)(app, key.code),
+            None => {
+                app.help = false;
+                Action::None
+            }
+        };
     }
-    match key {
-        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('T') => {
-            app.offer = None;
-            app.clear_room();
-        }
-        KeyCode::Char('?') => app.help = true,
-        KeyCode::Char('y') => app.add_trailers(),
-        KeyCode::Char('j') | KeyCode::Down => app.scroll_offer(1),
-        KeyCode::Char('k') | KeyCode::Up => app.scroll_offer(-1),
-        _ => {}
+    // A key is looked into after the last remark, which says no more; asking for the keys
+    // is not such a key.
+    if app.under() == Input::Page && key.code != KeyCode::Char('?') {
+        app.remark = None;
     }
-    Action::None
+    app.bindings()
+        .into_iter()
+        .find(|binding| binding.answers(key.code))
+        .map_or(Action::None, |binding| (binding.act)(app, key.code))
 }
 
-/// What a key does while the panel stands over the page: the page under it answers nothing
-/// until the panel is gone.
-fn flighted(app: &mut App, key: KeyCode) -> Action {
-    if app.help {
-        app.help = false;
-        return Action::None;
-    }
-    if app
-        .flight
-        .as_ref()
-        .is_some_and(|flight| flight.confirm.is_some())
-    {
-        return confirming(app, key);
-    }
-    if key == KeyCode::Char('?') {
-        app.help = true;
-        return Action::None;
-    }
-    if matches!(key, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('p')) {
-        app.flight = None;
-        return Action::None;
-    }
-    let Some(flight) = app.flight.as_mut() else {
-        return Action::None;
-    };
-    let mut written_out = false;
-    match key {
-        KeyCode::Tab | KeyCode::BackTab => written_out = flight.step_tab(key == KeyCode::Tab),
-        KeyCode::Char('j') | KeyCode::Down => flight.step_mark(1),
-        KeyCode::Char('k') | KeyCode::Up => flight.step_mark(-1),
-        KeyCode::Char('J') | KeyCode::PageDown => flight.scroll(1),
-        KeyCode::Char('K') | KeyCode::PageUp => flight.scroll(-1),
-        _ => {}
-    }
-    if written_out {
-        app.write_out();
-        return Action::None;
-    }
-    let tab = app
-        .flight
-        .as_ref()
-        .map_or(Tab::Checks, |flight| flight.tab());
-    match (tab, key) {
-        (Tab::Checks, KeyCode::Char('r')) => {
-            if app.out.is_empty() {
-                app.check();
-            } else {
-                app.says(String::from(BUSY));
-            }
-        }
-        (Tab::Cover, KeyCode::Char('r')) => app.read_again(),
-        (Tab::Send, KeyCode::Char('r')) => app.write_out(),
-        (Tab::Checks, KeyCode::Enter) => return app.fix_finding(),
-        (Tab::Cover, KeyCode::Enter) => app.with_the_letter(Letter::Write),
-        (Tab::Cover, KeyCode::Char(' ')) => {
-            if let Some(flight) = &mut app.flight {
-                flight.toggle_kept();
-            }
-        }
-        (Tab::Cover, KeyCode::Char('c')) => app.with_the_letter(Letter::Collect),
-        (Tab::Cover, KeyCode::Char('e')) => return app.edit_letter(),
-        (Tab::Send, KeyCode::Enter) => {
-            if let Some(flight) = &mut app.flight {
-                flight.open_message();
-            }
-        }
-        (Tab::Send, KeyCode::Char('s')) => app.ask_to_send(),
-        (Tab::Send, KeyCode::Char('S')) => app.not_signing(),
-        _ => {}
-    }
-    Action::None
+/// What keys do in a mode: how the help names them, what they do there, and how the status
+/// line names them.
+struct Binding {
+    /// The keys, as the help names them.
+    keys: &'static str,
+    /// Other keys that do the same, which the help leaves out.
+    also: &'static str,
+    /// What they do, as the help and the boxes say after the keys.
+    does: &'static str,
+    /// How the status line names them; `None` when it has no room for them.
+    hint: Option<&'static str>,
+    act: fn(&mut App, KeyCode) -> Action,
 }
 
-/// What a key does while the box asks whether anything goes out: a second yes sends what is
-/// under the mark, and only there where the person answers b4; anything else sends nothing.
-fn confirming(app: &mut App, key: KeyCode) -> Action {
-    let Some(flight) = app.flight.as_mut() else {
-        return Action::None;
-    };
-    match key {
-        KeyCode::Char('y') => {
-            let Some((step, whom)) = flight.said_yes() else {
-                return Action::None;
-            };
-            let Some((dir, _)) = app.held() else {
-                return Action::None;
-            };
-            // What was looked over goes out for the series it was written out for, as the
-            // repository holds it now and from the work tree it had then, and for no other.
-            if let Err(why) = app.stands(&dir) {
-                if let Some(flight) = &mut app.flight {
-                    flight.confirm = None;
+impl Binding {
+    fn new(keys: &'static str, does: &'static str, act: fn(&mut App, KeyCode) -> Action) -> Self {
+        Self {
+            keys,
+            also: "",
+            does,
+            hint: Some(keys),
+            act,
+        }
+    }
+
+    /// With other keys that do the same, which the help leaves out.
+    fn also(self, also: &'static str) -> Self {
+        Self { also, ..self }
+    }
+
+    /// Said of in the status line as `hint`, and not as the keys themselves.
+    fn said_as(self, hint: &'static str) -> Self {
+        Self {
+            hint: Some(hint),
+            ..self
+        }
+    }
+
+    /// Left out of the status line, which has room for the first keys of a mode alone.
+    fn unsaid(self) -> Self {
+        Self { hint: None, ..self }
+    }
+
+    /// Whether `key` is one of them.
+    fn answers(&self, key: KeyCode) -> bool {
+        named(self.keys, key) || named(self.also, key)
+    }
+}
+
+/// Whether `key` is one of the keys `named`, as the help names them: a character, or
+/// `Tab`, `Esc`, `Enter`, `Space`, `PgDn`, `PgUp`, `Home`, `End` or an arrow. An arrow
+/// stands with the letter that goes the same way, `j` with down and `k` with up, and
+/// `Shift+Tab` with `Tab`.
+fn named(named: &str, key: KeyCode) -> bool {
+    named.split_whitespace().any(|name| match name {
+        "Tab" => matches!(key, KeyCode::Tab | KeyCode::BackTab),
+        "Esc" => key == KeyCode::Esc,
+        "Enter" => key == KeyCode::Enter,
+        "Space" => key == KeyCode::Char(' '),
+        "PgDn" => matches!(
+            key,
+            KeyCode::PageDown | KeyCode::Char('J') | KeyCode::Char(' ')
+        ),
+        "PgUp" => matches!(key, KeyCode::PageUp | KeyCode::Char('K')),
+        "Home" => matches!(key, KeyCode::Home | KeyCode::Char('g')),
+        "End" => matches!(key, KeyCode::End | KeyCode::Char('G')),
+        "Up" => key == KeyCode::Up,
+        "Down" => key == KeyCode::Down,
+        "Left" => key == KeyCode::Left,
+        "Right" => key == KeyCode::Right,
+        _ => match name.chars().collect::<Vec<_>>()[..] {
+            [letter] => {
+                matches!(key, KeyCode::Char(pressed) if pressed == letter)
+                    || matches!(
+                        (letter, key),
+                        ('j', KeyCode::Down)
+                            | ('k', KeyCode::Up)
+                            | ('J', KeyCode::PageDown)
+                            | ('K', KeyCode::PageUp)
+                            | ('g', KeyCode::Home)
+                            | ('G', KeyCode::End)
+                            | ('h', KeyCode::Left)
+                            | ('l', KeyCode::Right)
+                    )
+            }
+            _ => false,
+        },
+    })
+}
+
+/// Whether `key` is the one of a pair that goes on — `j` among `j k`, `Tab` before
+/// `Shift+Tab`, `l` among `h l` —, and so which way the pair steps.
+fn onward(key: KeyCode) -> bool {
+    !matches!(
+        key,
+        KeyCode::Char('k')
+            | KeyCode::Char('K')
+            | KeyCode::Char('N')
+            | KeyCode::Char('h')
+            | KeyCode::Char('g')
+            | KeyCode::Char('[')
+            | KeyCode::Up
+            | KeyCode::PageUp
+            | KeyCode::BackTab
+            | KeyCode::Left
+            | KeyCode::Home
+    )
+}
+
+/// How far a key steps: one on, or one back.
+fn step(key: KeyCode) -> i32 {
+    if onward(key) { 1 } else { -1 }
+}
+
+/// The keys of the page under everything: the workbench's when `bench`, else a thread on its
+/// own — asked about again when `archived` says the archive holds it.
+fn page_keys(bench: bool, archived: bool) -> Vec<Binding> {
+    let mut keys = vec![
+        Binding::new("j k", "line down, up", |app, key| {
+            viewing(app, |view, _| view.move_by(i64::from(step(key))));
+            Action::None
+        })
+        .unsaid(),
+        Binding::new("PgDn PgUp", "page down, up", |app, key| {
+            viewing(app, |view, _| view.page(onward(key)));
+            Action::None
+        })
+        .unsaid(),
+        Binding::new("g G", "top, bottom", |app, key| {
+            viewing(app, |view, _| view.jump(onward(key)));
+            Action::None
+        })
+        .unsaid(),
+        Binding::new("n N", "next comment, previous comment", |app, key| {
+            viewing(app, |view, _| {
+                if onward(key) {
+                    view.next_comment();
+                } else {
+                    view.previous_comment();
                 }
-                app.write_out_again(why);
-                return Action::None;
-            }
-            return match Git::at(&dir) {
-                Ok(git) => {
-                    app.after = Some(After::Sent { whom });
-                    if let Some(flight) = &mut app.flight {
-                        flight.confirm = None;
+            });
+            Action::None
+        })
+        .unsaid(),
+        Binding::new(
+            "c C",
+            "fold the comment under the mark, or all of them",
+            |app, key| {
+                viewing(app, |view, thread| {
+                    if key == KeyCode::Char('C') {
+                        let open = view
+                            .rows()
+                            .iter()
+                            .filter_map(|row| row.comment())
+                            .any(|comment| !view.is_folded(comment));
+                        view.fold_cards(thread, open);
+                    } else {
+                        view.toggle_card(thread);
                     }
-                    Action::Before(Before {
-                        step,
-                        env: git.environment().clone(),
-                        sends: true,
-                    })
-                }
-                // Nothing runs without it: the box stays, and says why.
-                Err(error) => {
-                    if let Some(flight) = &mut app.flight {
-                        flight.remark = Some(error.to_string());
+                });
+                Action::None
+            },
+        )
+        .unsaid(),
+        Binding::new(
+            "t",
+            "comments that belong to no line: show, hide",
+            |app, _| {
+                viewing(app, |view, thread| view.toggle_top_comments(thread));
+                Action::None
+            },
+        )
+        .unsaid(),
+        Binding::new("Tab", "next patch", |app, key| {
+            viewing(app, |view, thread| view.show_patch(thread, onward(key)));
+            Action::None
+        })
+        .unsaid(),
+        Binding::new("w", "wrap long lines, or cut them", |app, _| {
+            viewing(app, |view, thread| view.toggle_wrap(thread));
+            Action::None
+        })
+        .unsaid(),
+    ];
+    if bench {
+        keys.extend([
+            Binding::new(
+                "x",
+                "tick the comment under the mark, or untick it",
+                |app, _| {
+                    app.tick();
+                    Action::None
+                },
+            )
+            .unsaid(),
+            Binding::new("[ ]", "previous, next version sent", |app, key| {
+                app.step_version(onward(key));
+                Action::None
+            })
+            .unsaid(),
+            Binding::new("h l", "previous, next series", |app, key| {
+                app.step_series(matches!(key, KeyCode::Char('l') | KeyCode::Char('L') | KeyCode::Right));
+                Action::None
+            })
+            .also("H L")
+            .unsaid(),
+            Binding::new(
+                "r",
+                "ask b4 and the archive about every series again",
+                |app, _| {
+                    if app.can_refresh() {
+                        app.refresh();
                     }
                     Action::None
-                }
-            };
+                },
+            )
+            .unsaid(),
+            Binding::new(
+                "T",
+                "trailers the review collected: ask b4 which, and add them",
+                |app, _| {
+                    app.ask_trailers();
+                    Action::None
+                },
+            )
+            .unsaid(),
+            Binding::new(
+                "p",
+                "before the series is sent: the checker's findings, whom the cover letter goes to, what would go out",
+                |app, _| {
+                    app.fly();
+                    Action::None
+                },
+            )
+            .said_as("p before sending"),
+        ]);
+    } else {
+        keys.push(
+            Binding::new(
+                "[ ]",
+                "the series before in the thread, the one after",
+                |app, key| {
+                    viewing(app, |view, thread| view.show_series(thread, onward(key)));
+                    Action::None
+                },
+            )
+            .unsaid(),
+        );
+        if archived {
+            keys.push(
+                Binding::new("r", "ask the archive about the thread again", |app, _| {
+                    if app.can_refresh() {
+                        app.refresh();
+                    }
+                    Action::None
+                })
+                .unsaid(),
+            );
         }
-        KeyCode::Tab
-        | KeyCode::BackTab
-        | KeyCode::Left
-        | KeyCode::Right
-        | KeyCode::Char('h')
-        | KeyCode::Char('l') => flight.move_the_mark(),
-        KeyCode::Char('c') => {
-            if let Some(command) = flight.command_under_the_mark() {
-                copy(&command);
-                flight.remark = Some(format!(
-                    "{command}\nis copied, where the terminal keeps what is copied."
-                ));
-            }
-        }
-        _ => flight.confirm = None,
     }
+    keys.extend([
+        Binding::new("?", "these keys", help).said_as("? for keys"),
+        Binding::new("q Esc", "quit", |_, _| Action::Quit).unsaid(),
+    ]);
+    keys
+}
+
+/// The keys of the panel before sending, on `tab`.
+fn panel_keys(tab: Tab) -> Vec<Binding> {
+    let mut keys = match tab {
+        Tab::Checks => vec![
+            Binding::new(
+                "Enter",
+                "opens the finding under the mark in the editor, at its line",
+                fix_the_finding,
+            ),
+            Binding::new("r", "asks b4 again what the checker said", asked_again),
+        ],
+        Tab::Cover => vec![
+            Binding::new("Enter", "writes the letter as marked", |app, _| {
+                app.with_the_letter(Letter::Write);
+                Action::None
+            }),
+            Binding::new(
+                "r",
+                "reads the series again, and the letter with it",
+                |app, _| {
+                    app.read_again();
+                    Action::None
+                },
+            ),
+            Binding::new(
+                "Space",
+                "keeps the recipient under the mark in the letter, or drops them",
+                |app, _| {
+                    with_flight(app, Flight::toggle_kept);
+                    Action::None
+                },
+            ),
+            Binding::new(
+                "c",
+                "has b4 collect whom the patches name into the letter",
+                |app, _| {
+                    app.with_the_letter(Letter::Collect);
+                    Action::None
+                },
+            )
+            .unsaid(),
+            Binding::new("e", "opens the letter in the editor", |app, _| {
+                app.edit_letter()
+            })
+            .unsaid(),
+        ],
+        Tab::Send => vec![
+            Binding::new(
+                "Enter",
+                "shows the message under the mark as b4 wrote it",
+                |app, _| {
+                    with_flight(app, Flight::open_message);
+                    Action::None
+                },
+            ),
+            Binding::new("r", "asks b4 again", |app, _| {
+                app.write_out();
+                Action::None
+            }),
+            Binding::new(
+                "s",
+                "sends: asked first, to you alone under the mark",
+                |app, _| {
+                    app.ask_to_send();
+                    Action::None
+                },
+            )
+            .said_as("s sends"),
+            Binding::new("S", "has b4 sign as configured, or not at all", |app, _| {
+                app.not_signing();
+                Action::None
+            }),
+        ],
+    };
+    keys.extend([
+        Binding::new(
+            "Tab",
+            "findings, the cover letter, what would go out",
+            |app, key| {
+                let mut written_out = false;
+                with_flight(app, |flight| written_out = flight.step_tab(onward(key)));
+                if written_out {
+                    app.write_out();
+                }
+                Action::None
+            },
+        ),
+        Binding::new(
+            "j k",
+            "the next finding, recipient or message",
+            |app, key| {
+                with_flight(app, |flight| flight.step_mark(step(key)));
+                Action::None
+            },
+        ),
+        Binding::new("J K", "scroll", scrolling).unsaid(),
+        Binding::new("?", "these keys", help).said_as("? keys"),
+        Binding::new("q Esc", "close the panel", |app, _| {
+            app.flight = None;
+            Action::None
+        })
+        .also("p")
+        .said_as("Esc closes"),
+    ]);
+    keys
+}
+
+/// The keys of a message shown as b4 wrote it, over the panel.
+fn message_keys() -> Vec<Binding> {
+    vec![
+        Binding::new("Enter", "leaves the message", |app, _| {
+            with_flight(app, Flight::open_message);
+            Action::None
+        })
+        .said_as("Enter leaves"),
+        Binding::new("j k", "scroll the message", scrolling).said_as("j k scroll"),
+        Binding::new("J K", "scroll the message", scrolling).unsaid(),
+        Binding::new("?", "these keys", help).said_as("? keys"),
+        Binding::new("q Esc", "close the panel", |app, _| {
+            app.flight = None;
+            Action::None
+        })
+        .also("p")
+        .said_as("Esc closes"),
+    ]
+}
+
+/// The keys of the box that asks whether anything goes out: once yes was said already, the
+/// next yes sends what is under the mark. Named keys alone send nothing; no key is left
+/// that would do what was not said.
+fn confirm_keys(again: bool) -> Vec<Binding> {
+    vec![
+        Binding::new(
+            "y",
+            if again {
+                "sends what is under the mark"
+            } else {
+                "says yes; said once more, it sends what is under the mark"
+            },
+            said_yes,
+        )
+        .said_as(if again {
+            "y once more sends it"
+        } else {
+            "y says yes"
+        }),
+        Binding::new("Esc n q", "send nothing", send_nothing).said_as("Esc n q send nothing"),
+        Binding::new(
+            "Tab",
+            "moves the mark: to you alone, or to everyone",
+            |app, _| {
+                with_flight(app, Flight::move_the_mark);
+                Action::None
+            },
+        )
+        .also("Left Right h l")
+        .said_as("Tab moves"),
+        Binding::new(
+            "c",
+            "copies the command under the mark through the terminal",
+            copied,
+        )
+        .unsaid(),
+        Binding::new("j k", "scroll", scrolling).unsaid(),
+        Binding::new("?", "these keys", help).said_as("? keys"),
+    ]
+}
+
+/// The keys of the box of the trailers the review collected: `y` among them when there are
+/// some to add.
+fn trailer_keys(to_add: bool) -> Vec<Binding> {
+    let mut keys = Vec::new();
+    if to_add {
+        keys.push(
+            Binding::new("y", "adds the trailers to the patches", |app, _| {
+                app.add_trailers();
+                Action::None
+            })
+            .said_as("y adds them"),
+        );
+    }
+    keys.extend([
+        Binding::new("j k", "scroll", |app, key| {
+            app.scroll_offer(i16::try_from(step(key)).unwrap_or(i16::MAX));
+            Action::None
+        })
+        .said_as("j k scroll"),
+        Binding::new("?", "these keys", help).said_as("? keys"),
+        Binding::new("Esc q T", "closes the box", |app, _| {
+            app.offer = None;
+            app.clear_room();
+            Action::None
+        })
+        .said_as("Esc closes"),
+    ]);
+    keys
+}
+
+/// What a key does to the column, when a patch is shown.
+fn viewing(app: &mut App, act: impl FnOnce(&mut View, &AnchoredThread)) {
+    if let Phase::Showing { thread, view } = &mut app.phase {
+        act(view, thread);
+    }
+}
+
+/// Does `act` to the panel before sending, when it stands.
+fn with_flight(app: &mut App, act: impl FnOnce(&mut Flight)) {
+    if let Some(flight) = &mut app.flight {
+        act(flight);
+    }
+}
+
+/// The keys of what is under them are shown, from their first line.
+fn help(app: &mut App, _: KeyCode) -> Action {
+    app.help = true;
+    app.keys_top = 0;
+    Action::None
+}
+
+/// The keys of the keys shown over anything: they scroll. Any other key closes them, as
+/// [`on_key`] does, and does nothing else.
+fn help_keys() -> Vec<Binding> {
+    vec![
+        Binding::new("j k", "scroll", |app, key| {
+            app.keys_top = app
+                .keys_top
+                .saturating_add_signed(i16::try_from(step(key)).unwrap_or(i16::MAX));
+            Action::None
+        })
+        .said_as("j k scroll"),
+    ]
+}
+
+/// Scrolls what stands over the page: the panel, a message, or the box that asks.
+fn scrolling(app: &mut App, key: KeyCode) -> Action {
+    with_flight(app, |flight| {
+        flight.scroll(i16::try_from(step(key)).unwrap_or(i16::MAX))
+    });
+    Action::None
+}
+
+fn fix_the_finding(app: &mut App, _: KeyCode) -> Action {
+    app.fix_finding()
+}
+
+/// Asks b4 again what the checker said, when it is not asked something else.
+fn asked_again(app: &mut App, _: KeyCode) -> Action {
+    if app.out.is_empty() {
+        app.check();
+    } else {
+        app.says(String::from(BUSY));
+    }
+    Action::None
+}
+
+/// The box that asks whether anything goes out is closed, and nothing goes out.
+fn send_nothing(app: &mut App, _: KeyCode) -> Action {
+    with_flight(app, |flight| flight.confirm = None);
+    Action::None
+}
+
+/// The yes of the box that asks whether anything goes out. The first is noted; the second
+/// runs what is under the mark before the person, where b4 asks once more itself.
+fn said_yes(app: &mut App, _: KeyCode) -> Action {
+    let Some((step, whom)) = app.flight.as_mut().and_then(Flight::said_yes) else {
+        return Action::None;
+    };
+    let Some((dir, _)) = app.held() else {
+        return Action::None;
+    };
+    // What was looked over goes out for the series it was written out for, as the
+    // repository holds it now and from the work tree it had then, and for no other.
+    if let Err(why) = app.stands(&dir) {
+        with_flight(app, |flight| flight.confirm = None);
+        app.write_out_again(why);
+        return Action::None;
+    }
+    match Git::at(&dir) {
+        Ok(git) => {
+            app.after = Some(After::Sent { whom });
+            with_flight(app, |flight| flight.confirm = None);
+            Action::Before(Before {
+                step,
+                env: git.environment().clone(),
+                sends: true,
+            })
+        }
+        // Nothing runs without it: the box stays, and says why.
+        Err(error) => {
+            with_flight(app, |flight| flight.remark = Some(error.to_string()));
+            Action::None
+        }
+    }
+}
+
+/// The command under the mark is copied through the terminal, and the box says so.
+fn copied(app: &mut App, _: KeyCode) -> Action {
+    let Some(command) = app.flight.as_ref().and_then(Flight::command_under_the_mark) else {
+        return Action::None;
+    };
+    copy(&command);
+    with_flight(app, |flight| {
+        flight.remark = Some(format!(
+            "{command}\nis copied, where the terminal keeps what is copied."
+        ))
+    });
     Action::None
 }
 /// The lines of the page the reader is looking at, cut to the body's height.
@@ -2259,21 +2767,17 @@ fn column<'t>(
     lines
 }
 
-/// What the program is doing, at the right of the status line.
+/// What the program is doing, at the right of the status line: b4 at work; over the page,
+/// the keys of what stands over it; on the page, what was last said of it, and the keys.
 fn state(app: &App) -> Vec<Span<'static>> {
     if let Some(busy) = app.busy() {
         return vec![busy.into()];
     }
-    if app.flight.is_some() {
-        return vec!["Tab · j k · Enter · r · ? keys · Esc closes".dim()];
+    if app.help {
+        return vec![format!("{} · {ANY_OTHER_KEY_CLOSES}", hints(&help_keys())).dim()];
     }
-    if let Some(offer) = &app.offer {
-        let adding = if offer.apply.is_some() {
-            "y adds them to the patches · "
-        } else {
-            ""
-        };
-        return vec![format!("{adding}j k scroll · Esc closes").dim()];
+    if app.under() != Input::Page {
+        return vec![hints(&app.bindings()).dim()];
     }
     if let Some(remark) = &app.remark {
         return vec![remark.clone().yellow()];
@@ -2299,7 +2803,15 @@ fn state(app: &App) -> Vec<Span<'static>> {
             return vec!["top comments hidden, t shows them".dim()];
         }
     }
-    vec!["? for keys".dim()]
+    vec![hints(&app.bindings()).dim()]
+}
+
+/// How the status line names the keys of a mode: those its bindings say of themselves.
+fn hints(keys: &[Binding]) -> String {
+    keys.iter()
+        .filter_map(|binding| binding.hint)
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn draw(frame: &mut Frame, app: &mut App) {
@@ -2314,17 +2826,33 @@ fn draw(frame: &mut Frame, app: &mut App) {
         Mode::Bench(bench) => bench.current(),
         Mode::Open { .. } => None,
     };
+    // A series with nothing to place has what is done before it is sent all the same: the
+    // page says so, in the words the help keeps for that key.
+    let before_sending = app
+        .bindings()
+        .into_iter()
+        .find(|binding| binding.keys == "p")
+        .map(|p| format!("{}  {}", p.keys, p.does));
     match &mut app.phase {
         Phase::Loading { note } => {
             frame.render_widget(top_of(shown, bar.width), bar);
             frame.render_widget(Paragraph::new(note.as_str()).centered(), body);
-            frame.render_widget(Paragraph::new(format!(" loreroll · {note}")), status);
+            frame.render_widget(Paragraph::new(brand(note)), status);
         }
         Phase::Idle { note } => {
             frame.render_widget(top_of(shown, bar.width), bar);
-            frame.render_widget(Paragraph::new(note.as_str()).centered(), body);
+            let page = before_sending.map_or_else(|| note.clone(), |p| format!("{note}\n\n{p}"));
             frame.render_widget(
-                render::bar(status.width, vec![" loreroll · ".dim()], state),
+                Paragraph::new(render::block(&page, usize::from(body.width))).centered(),
+                body,
+            );
+            frame.render_widget(
+                render::bar(
+                    status.width,
+                    vec![brand(note).dim()],
+                    state,
+                    render::Gives::Left,
+                ),
                 status,
             );
         }
@@ -2345,20 +2873,51 @@ fn draw(frame: &mut Frame, app: &mut App) {
         draw_offer(frame, offer);
     }
     if let Some(panel) = &app.flight {
-        flight::draw(frame, panel);
+        flight::draw(frame, panel, &app.bindings(), app.under());
     }
     if app.help {
-        let keys: Vec<Line> = app
-            .keys()
-            .map(|(keys, does)| Line::from(vec![format!("{keys:>12}  ").bold(), (*does).into()]))
-            .collect();
-        let area = centered(frame.area(), 72, keys.len() as u16 + 2);
+        let width = 72.min(frame.area().width);
+        let lines = listed(&app.bindings(), usize::from(width.saturating_sub(2)));
+        // As tall as the keys are, and no taller than the terminal: what is below that is
+        // scrolled to.
+        let height = u16::try_from(lines.len() + 2)
+            .unwrap_or(u16::MAX)
+            .min(frame.area().height);
+        let last = lines
+            .len()
+            .saturating_sub(usize::from(height.saturating_sub(2)));
+        app.keys_top = app.keys_top.min(u16::try_from(last).unwrap_or(u16::MAX));
+        let area = centered(frame.area(), width, height);
         frame.render_widget(Clear, area);
         frame.render_widget(
-            Paragraph::new(keys).block(Block::bordered().title(" keys ")),
+            Paragraph::new(lines)
+                .scroll((app.keys_top, 0))
+                .block(Block::bordered().title(" keys ")),
             area,
         );
     }
+}
+
+/// The keys of what is shown, as the box of the keys lists them: each with what it does at
+/// its right, and what does not fit on that line under it.
+fn listed(keys: &[Binding], room: usize) -> Vec<Line<'static>> {
+    // Where what a key does is said, in cells from the left.
+    const AT: usize = 14;
+    let mut lines = Vec::new();
+    for binding in keys {
+        for (n, piece) in render::wrap(binding.does, room.saturating_sub(AT))
+            .into_iter()
+            .enumerate()
+        {
+            let head = if n == 0 {
+                format!("{:>12}  ", binding.keys).bold()
+            } else {
+                " ".repeat(AT).into()
+            };
+            lines.push(Line::from(vec![head, piece.into()]));
+        }
+    }
+    lines
 }
 
 /// The line above a page that shows no column: of the series shown its branch, the version it
@@ -2372,6 +2931,18 @@ fn top_of(series: Option<&Series>, width: u16) -> Line<'_> {
             width,
         ),
         None => Line::from(" "),
+    }
+}
+
+/// What names the program at the left of the line under a page without a column: itself,
+/// and what it is doing there when that says anything — its first line, the page holding
+/// the rest.
+fn brand(note: &str) -> String {
+    let note = note.lines().next().unwrap_or_default().trim();
+    if note.is_empty() {
+        String::from(" loreroll")
+    } else {
+        format!(" loreroll · {note}")
     }
 }
 
@@ -2471,8 +3042,39 @@ mod tests {
     use loreroll_core::send::Outgoing;
     use loreroll_core::store::Store;
 
+    /// The two ends of what the worker says to the workbench.
+    type Said = (Sender<Message>, Receiver<Message>);
+
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn the_box_asks_anew_on_being_entered_and_on_its_second_yes_alone() {
+        let first = Input::Confirm {
+            again: false,
+            whom: Whom::Myself,
+        };
+        let moved = Input::Confirm {
+            again: false,
+            whom: Whom::Everyone,
+        };
+        let second = Input::Confirm {
+            again: true,
+            whom: Whom::Myself,
+        };
+        assert!(first.asks_anew(Input::Page));
+        assert!(first.asks_anew(Input::Panel { tab: Tab::Send }));
+        assert!(second.asks_anew(first));
+        assert!(
+            !moved.asks_anew(first),
+            "the mark moving is no new question"
+        );
+        assert!(
+            !first.asks_anew(Input::Help),
+            "the keys closing back onto the box ask nothing anew"
+        );
+        assert!(!Input::Page.asks_anew(first));
     }
 
     fn pressed(code: KeyCode) -> KeyEvent {
@@ -2612,8 +3214,13 @@ mod tests {
         );
         on_key(&mut app, key(KeyCode::Char('?'), KeyModifiers::SHIFT));
         assert!(app.help);
-        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('j'))), Action::None);
-        assert!(!app.help, "the next key only closes the help");
+        // j is one of their own keys, and scrolls them. Any other key closes them, and
+        // does nothing else: `q` quits nothing while it does.
+        on_key(&mut app, pressed(KeyCode::Char('j')));
+        assert!(app.help, "j scrolls the keys shown");
+        assert_eq!(app.keys_top, 1);
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('q'))), Action::None);
+        assert!(!app.help, "a key that is not theirs only closes the help");
     }
 
     #[test]
@@ -2673,12 +3280,21 @@ mod tests {
             "there is nothing behind the thread to ask"
         );
         assert_eq!(given.try_recv(), Err(TryRecvError::Empty));
-        assert_eq!(app.keys().count(), KEYS.len(), "and the help says so");
+        assert!(
+            !app.bindings().iter().any(|binding| binding.keys == "r"),
+            "and the help says so"
+        );
 
         let (app, _) = showing();
-        assert_eq!(app.keys().count(), KEYS.len() + OPEN_KEYS.len());
+        assert!(
+            app.bindings().iter().any(|binding| binding.keys == "r"),
+            "a thread the archive holds is asked about again"
+        );
         let (app, _) = workbench(vec![series("b4/probe", &[1])], None);
-        assert_eq!(app.keys().count(), KEYS.len() + BENCH_KEYS.len());
+        assert!(
+            app.bindings().iter().any(|binding| binding.keys == "x"),
+            "and the workbench ticks"
+        );
     }
 
     #[test]
@@ -3226,10 +3842,7 @@ mod tests {
             "{}",
             offer.text()
         );
-        assert_eq!(
-            said(&app),
-            "y adds them to the patches · j k scroll · Esc closes"
-        );
+        assert_eq!(said(&app), "y adds them · j k scroll · ? keys · Esc closes");
 
         // The box takes the keys the page under it would answer to.
         on_key(&mut app, pressed(KeyCode::Char('j')));
@@ -3303,7 +3916,7 @@ mod tests {
         );
         assert_eq!(said(&app), "asking b4 and the archive about the series…");
         app.done();
-        assert_eq!(said(&app), "j k scroll · Esc closes");
+        assert_eq!(said(&app), "j k scroll · ? keys · Esc closes");
 
         // Why b4 refused is said in the box, and nothing is offered.
         app.offer = None;
@@ -3488,11 +4101,11 @@ mod tests {
             ("b4/probe", Tab::Checks)
         );
         assert!(
-            app.keys().any(|(keys, _)| *keys == "Tab"),
+            app.bindings().iter().any(|binding| binding.keys == "Tab"),
             "the help tells of the panel's keys"
         );
         assert!(
-            !app.keys().any(|(keys, _)| *keys == "x"),
+            !app.bindings().iter().any(|binding| binding.keys == "x"),
             "and of nothing under it"
         );
 
@@ -4149,5 +4762,306 @@ mod tests {
             remark(&app).as_deref(),
             Some("the cover letter is as the editor left it.")
         );
+    }
+
+    /// The workbench with what would go out written out — three messages — and the panel on
+    /// that tab, b4 idle. What comes back is the repository, the workbench, where its jobs
+    /// go, and the two ends of what the worker says to it.
+    fn written_out() -> (tempfile::TempDir, App, Receiver<Job>, Said) {
+        let repo = repository();
+        let root = repo.path().to_path_buf();
+        let series = checked_out(&root);
+        let held = series.clone();
+        let (mut app, given) = at(root.clone(), series);
+        let (tx, rx) = mpsc::channel();
+        on_key(&mut app, pressed(KeyCode::Char('p')));
+        on_key(&mut app, pressed(KeyCode::Tab));
+        on_key(&mut app, pressed(KeyCode::Tab));
+        assert!(matches!(given.try_recv(), Ok(Job::Check { dir, .. }) if dir == root));
+        assert!(matches!(given.try_recv(), Ok(Job::WriteOut { dir, .. }) if dir == root));
+        tx.send(checked(Ok(Checks::default())))
+            .expect("the answer arrives");
+        tx.send(Message::Wrote(Box::new(Wrote {
+            branch: String::from("b4/probe"),
+            answer: Ok((
+                standing_of(&root, &held),
+                Written {
+                    messages: (1..=3)
+                        .map(|at| Whole {
+                            of: Outgoing {
+                                name: format!("{at:04}-probe.eml"),
+                                subject: format!("probe: patch {at}"),
+                                to: vec![String::from("List <list@example.org>")],
+                                cc: Vec::new(),
+                            },
+                            text: format!(
+                                "From: Probe <probe@example.org>\n\n{}",
+                                (0..40).map(|n| format!("line {n}\n")).collect::<String>()
+                            ),
+                        })
+                        .collect(),
+                },
+            )),
+        })))
+        .expect("the answer arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        (repo, app, given, (tx, rx))
+    }
+
+    #[test]
+    fn the_keys_are_shown_over_the_question_of_sending_and_closed_back_onto_it_with_nothing_sent() {
+        let (_repo, mut app, given, _said) = written_out();
+        on_key(&mut app, pressed(KeyCode::Char('s')));
+        let asked = Input::Confirm {
+            again: false,
+            whom: Whom::Myself,
+        };
+        assert_eq!(app.under(), asked);
+        assert_eq!(
+            said(&app),
+            "y says yes · Esc n q send nothing · Tab moves · ? keys"
+        );
+
+        // ? shows the keys over the question, which stands as it was.
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('?'))), Action::None);
+        assert_eq!(app.input(), Input::Help);
+        assert_eq!(app.under(), asked);
+        // What closes them is any key but their own, and closes them alone: a yes there is
+        // no yes to sending, and an escape closes the keys and not the question.
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('y'))), Action::None);
+        assert!(!app.help);
+        assert_eq!(app.under(), asked, "said yes to nothing");
+        on_key(&mut app, pressed(KeyCode::Char('?')));
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Esc)), Action::None);
+        assert_eq!(app.under(), asked, "the question still stands");
+        // An escape with the keys gone sends nothing: it closes the question.
+        on_key(&mut app, pressed(KeyCode::Esc));
+        assert_eq!(app.under(), Input::Panel { tab: Tab::Send });
+        assert!(
+            matches!(given.try_recv(), Err(TryRecvError::Empty)),
+            "b4 was asked nothing"
+        );
+    }
+
+    #[test]
+    fn a_message_shown_as_b4_wrote_it_scrolls_with_j_and_k_and_answers_nothing_else() {
+        let (_repo, mut app, given, _said) = written_out();
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Enter)), Action::None);
+        assert_eq!(app.under(), Input::Message);
+        assert_eq!(
+            said(&app),
+            "Enter leaves · j k scroll · ? keys · Esc closes"
+        );
+        let top = |app: &App| app.flight.as_ref().map_or(u16::MAX, Flight::scrolled);
+        assert_eq!(top(&app), 0);
+        for key in [KeyCode::Char('j'), KeyCode::Down] {
+            on_key(&mut app, pressed(key));
+        }
+        assert_eq!(top(&app), 2, "j scrolls, as the status line says");
+        for key in [KeyCode::Char('k'), KeyCode::Up] {
+            on_key(&mut app, pressed(key));
+        }
+        assert_eq!(top(&app), 0);
+        on_key(&mut app, pressed(KeyCode::Char('J')));
+        assert_eq!(top(&app), 1, "J scrolls here as on the tabs");
+
+        // The keys of the tab under it answer to nothing while the message is shown.
+        for key in ['s', 'S', 'r', 'x', 'l', ' '] {
+            on_key(&mut app, pressed(KeyCode::Char(key)));
+        }
+        assert_eq!(app.under(), Input::Message);
+        assert!(
+            app.flight
+                .as_ref()
+                .is_some_and(|panel| panel.confirm.is_none()),
+            "nothing is asked"
+        );
+        assert!(
+            matches!(given.try_recv(), Err(TryRecvError::Empty)),
+            "b4 was asked nothing"
+        );
+
+        // Enter leaves the message for the list, which answers to its own keys again.
+        on_key(&mut app, pressed(KeyCode::Enter));
+        assert_eq!(app.under(), Input::Panel { tab: Tab::Send });
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('s'))), Action::None);
+        assert!(
+            app.flight
+                .as_ref()
+                .is_some_and(|panel| panel.confirm.is_some()),
+            "s asks again"
+        );
+    }
+
+    #[test]
+    fn every_mode_answers_its_own_keys_alone_and_says_them_in_its_status_line() {
+        // Every key a keyboard says that is a key here.
+        let mut every: Vec<KeyCode> = ('a'..='z')
+            .chain('A'..='Z')
+            .chain('0'..='9')
+            .chain("[]-=/',.;\\`+_<>:\"@#$%&*()!~|{}^".chars())
+            .map(KeyCode::Char)
+            .collect();
+        every.extend([
+            KeyCode::Char(' '),
+            KeyCode::Char('?'),
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Esc,
+            KeyCode::Enter,
+            KeyCode::PageDown,
+            KeyCode::PageUp,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Up,
+            KeyCode::Down,
+        ]);
+        let check = |app: &App, what: &str| {
+            let bindings = app.bindings();
+            let mut answered = vec![0; bindings.len()];
+            for key in &every {
+                let of: Vec<usize> = bindings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, binding)| binding.answers(*key))
+                    .map(|(at, _)| at)
+                    .collect();
+                assert!(of.len() <= 1, "{what}: {key:?} answers {:?}", of);
+                if let [at] = of[..] {
+                    answered[at] += 1;
+                }
+            }
+            assert!(
+                answered.iter().all(|keys| *keys > 0),
+                "{what}: a binding whose keys answer nothing: {answered:?}"
+            );
+            if app.help {
+                assert_eq!(
+                    said(app),
+                    "j k scroll · any other key closes these keys",
+                    "{what}"
+                );
+            } else {
+                assert_eq!(
+                    app.input(),
+                    app.under(),
+                    "{what}: the keys are not shown over it"
+                );
+                assert_eq!(
+                    said(app),
+                    hints(&bindings),
+                    "{what}: its status line says what its keys are"
+                );
+            }
+        };
+
+        let (app, _given) = showing();
+        check(&app, "a thread on its own");
+        let (app, _given) = workbench(vec![series("b4/probe", &[1])], None);
+        check(&app, "the workbench");
+        let (_repo, mut app, _given, _said) = written_out();
+        check(&app, "what would go out");
+        on_key(&mut app, pressed(KeyCode::BackTab));
+        check(&app, "the cover letter");
+        on_key(&mut app, pressed(KeyCode::BackTab));
+        check(&app, "the checker's findings");
+        on_key(&mut app, pressed(KeyCode::Tab));
+        on_key(&mut app, pressed(KeyCode::Tab));
+        on_key(&mut app, pressed(KeyCode::Enter));
+        check(&app, "a message as b4 wrote it");
+        on_key(&mut app, pressed(KeyCode::Enter));
+        on_key(&mut app, pressed(KeyCode::Char('s')));
+        check(&app, "asked whether to send");
+        on_key(&mut app, pressed(KeyCode::Char('y')));
+        check(&app, "asked once more whether to send");
+        on_key(&mut app, pressed(KeyCode::Tab));
+        check(&app, "asked whether to send to everyone");
+        on_key(&mut app, pressed(KeyCode::Char('?')));
+        check(&app, "the keys shown");
+        on_key(&mut app, pressed(KeyCode::Esc));
+        on_key(&mut app, pressed(KeyCode::Esc));
+        app.offer = Some(Offer {
+            branch: String::from("b4/probe"),
+            version: 1,
+            said: String::from("nothing to add"),
+            apply: None,
+            top: 0,
+        });
+        check(&app, "the trailers");
+        app.offer.as_mut().expect("the box of the trailers").apply = Some(adding());
+        check(&app, "the trailers to add");
+    }
+
+    /// What was drawn on a terminal of `cols` by `rows`, line by line, trailing spaces cut.
+    fn drawn(app: &mut App, cols: u16, rows: u16) -> Vec<String> {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, rows))
+            .expect("a terminal of the test's");
+        terminal
+            .draw(|frame| draw(frame, app))
+            .expect("a drawing on it");
+        let buffer = terminal.backend().buffer();
+        (0..rows)
+            .map(|row| {
+                (0..cols)
+                    .map(|col| buffer[(col, row)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_keys_shown_take_the_terminal_as_it_is_and_scroll_where_they_do_not_fit() {
+        let (mut app, _given) = workbench(vec![series("b4/probe", &[1])], None);
+        on_key(&mut app, pressed(KeyCode::Char('?')));
+        assert!(app.help);
+
+        // Too many for a small terminal: the box is the terminal's whole height, and the
+        // last of the keys is below what it holds.
+        let small = drawn(&mut app, 60, 18);
+        assert!(small[0].starts_with("┌ keys"), "{small:#?}");
+        assert!(small[17].starts_with("└"), "{small:#?}");
+        assert!(
+            !small.join(" ").contains("quit"),
+            "the keys are more than the terminal holds:\n{small:#?}"
+        );
+        assert_eq!(said(&app), "j k scroll · any other key closes these keys");
+
+        // j scrolls them, and closes nothing; k scrolls them back.
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('j'))), Action::None);
+        assert!(app.help, "j is one of their own keys");
+        assert_eq!(app.keys_top, 1);
+        for _ in 0..100 {
+            on_key(&mut app, key(KeyCode::Down, KeyModifiers::NONE));
+        }
+        let end = drawn(&mut app, 60, 18);
+        assert!(
+            end[16].contains("q Esc  quit"),
+            "scrolled to their last line, inside the box:\n{end:#?}"
+        );
+        assert!(end[17].starts_with("└"), "{end:#?}");
+        let top = app.keys_top;
+        assert!(top > 1, "scrolled no further than their last line");
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('k'))), Action::None);
+        assert_eq!(app.keys_top, top - 1);
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('?'))), Action::None);
+        assert!(
+            !app.help,
+            "any other key closes them, and that one does nothing else"
+        );
+
+        // Where the terminal holds them whole, the box is as tall as they are and no taller.
+        on_key(&mut app, pressed(KeyCode::Char('?')));
+        assert_eq!(app.keys_top, 0, "shown from their first line");
+        let large = drawn(&mut app, 100, 30);
+        let bottom = large
+            .iter()
+            .position(|line| line.trim_start().starts_with("└"))
+            .expect("the box's bottom");
+        assert!(bottom < 29, "shorter than the terminal:\n{large:#?}");
+        assert!(large[bottom - 1].contains("q Esc  quit"), "{large:#?}");
     }
 }

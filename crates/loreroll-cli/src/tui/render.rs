@@ -111,6 +111,22 @@ pub fn cut<'a>(text: &'a str, width: usize) -> Cow<'a, str> {
     Cow::Owned(kept)
 }
 
+/// A text as lines of `width` cells at most, each as wide as the widest of them: shown in
+/// the middle of a page, it stands as one block, and not as lines each in the middle of
+/// their own.
+pub fn block(text: &str, width: usize) -> Vec<Line<'static>> {
+    let lines = wrap(text, width);
+    let widest = lines.iter().map(|line| width_of(line)).max().unwrap_or(0);
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut padded = line;
+            padded.push_str(&" ".repeat(widest - width_of(&padded)));
+            Line::from(padded)
+        })
+        .collect()
+}
+
 /// Width in cells of a line of spans.
 pub fn spanned_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(|span| width_of(&span.content)).sum()
@@ -583,7 +599,7 @@ pub fn overview<'t>(
         right.push(dim(" "));
         right.push(count.to_string().bold());
     }
-    bar(width, left, right)
+    bar(width, left, right, Gives::Right)
 }
 
 /// The line above a page that shows no column: of the series shown, its branch, the version
@@ -593,6 +609,7 @@ pub fn heading<'t>(branch: &'t str, revision: u32, subject: &str, width: u16) ->
         width,
         masthead(Some(branch), revision, subject, width),
         Vec::new(),
+        Gives::Right,
     )
 }
 
@@ -655,24 +672,92 @@ pub fn status<'t>(
             dim(" low "),
         ]
     };
-    bar(width, left, state)
+    bar(width, left, state, Gives::Left)
 }
 
-/// One line of a bar: `left` from the left edge, `right` from the right.
-pub fn bar<'t>(width: u16, mut left: Vec<Span<'t>>, right: Vec<Span<'t>>) -> Line<'t> {
+/// Which side of a bar gives way where its two sides meet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gives {
+    /// The left one, cut a cell short of the right, which stays whole: the line under the
+    /// page keeps what it says of the keys, and of why nothing was done.
+    Left,
+    /// The right one, as far as the left leaves room.
+    Right,
+}
+
+/// One line of a bar: `left` from the left edge, `right` from the right. Where the two
+/// meet, `gives` says which is cut, ending in an ellipsis.
+pub fn bar<'t>(
+    width: u16,
+    mut left: Vec<Span<'t>>,
+    right: Vec<Span<'t>>,
+    gives: Gives,
+) -> Line<'t> {
     let width = usize::from(width);
     let room = width.saturating_sub(spanned_width(&left));
     let taken = spanned_width(&right);
     if taken < room {
         left.push(" ".repeat(room - taken).into());
         left.extend(right);
-    } else {
-        // The two sides meet: only as much of the right one as is left of the line fits.
-        let style = right.first().map_or_else(Style::new, |span| span.style);
-        let text: String = right.iter().map(|span| span.content.as_ref()).collect();
-        left.push(Span::styled(cut(&text, room).into_owned(), style));
+        return Line::from(left);
     }
-    Line::from(left)
+    if right.is_empty() {
+        return Line::from(fit(left, width));
+    }
+    match gives {
+        // The two sides meet: only as much of the right one as is left of the line fits.
+        Gives::Right => {
+            let style = right.first().map_or_else(Style::new, |span| span.style);
+            let text: String = right.iter().map(|span| span.content.as_ref()).collect();
+            left.push(Span::styled(cut(&text, room).into_owned(), style));
+            Line::from(left)
+        }
+        // The two sides meet: the left one is cut a cell short of the right one, and not
+        // past a separator into what it left room for. One with no room for its first three
+        // words is left out altogether — `lor…` says nothing. A right one the line does not
+        // hold loses what it says last, a hint at a time, and is cut only where one hint is
+        // longer than the line.
+        Gives::Left => {
+            if taken >= width {
+                if let [hint] = right.as_slice() {
+                    let mut hints: Vec<&str> = hint.content.split(" · ").collect();
+                    while hints.len() > 1 && width_of(&hints.join(" · ")) > width {
+                        hints.pop();
+                    }
+                    if width_of(&hints.join(" · ")) <= width {
+                        return Line::from(vec![Span::styled(hints.join(" · "), hint.style)]);
+                    }
+                }
+                return Line::from(fit(right, width));
+            }
+            let room = width - taken - 1;
+            let said: String = left.iter().map(|span| span.content.as_ref()).collect();
+            let least = said
+                .split_whitespace()
+                .take(3)
+                .map(width_of)
+                .sum::<usize>()
+                .saturating_add(3);
+            let mut line = if room < least {
+                Vec::new()
+            } else {
+                fit(left, room)
+            };
+            if let Some(last) = line.last_mut()
+                && last.content.ends_with(" · ")
+            {
+                last.content = Cow::Owned(
+                    last.content
+                        .strip_suffix(" · ")
+                        .unwrap_or(&last.content)
+                        .to_owned(),
+                );
+            }
+            line.push(" ".repeat(width - taken - spanned_width(&line)).into());
+            line.extend(right);
+            Line::from(line)
+        }
+    }
 }
 
 /// Every patch of the newest series as plain text, cards open: what the column shows, for a
@@ -956,6 +1041,84 @@ mod tests {
             "{status}"
         );
         assert!(status.ends_with("? for keys"), "{status}");
+    }
+
+    #[test]
+    fn a_narrow_line_under_the_page_keeps_whole_what_it_says_of_the_keys() {
+        let thread = fixture::thread();
+        let said = "Esc n q send nothing";
+        let line = status(&thread, &Sheet::default(), vec![said.into()], 40).to_string();
+        assert_eq!(width_of(&line), 40, "{line}");
+        assert!(
+            line.starts_with(" loreroll · 5") && line.ends_with(&format!(" {said}")),
+            "the counts give way, and not what the keys are: {line}"
+        );
+
+        // Cut where one of its parts ends, the counts leave no separator hanging.
+        let line = status(&thread, &Sheet::default(), vec![said.into()], 55).to_string();
+        assert_eq!(
+            line,
+            " loreroll · 5 comments · 2 high    Esc n q send nothing"
+        );
+
+        // A right side as long as the line is cut itself, and is still read as far as that.
+        let line = bar(
+            12,
+            vec![" loreroll".into()],
+            vec!["y once more sends it".into()],
+            Gives::Left,
+        )
+        .to_string();
+        assert_eq!(line, "y once more…");
+    }
+
+    #[test]
+    fn a_left_side_with_no_room_for_more_than_its_name_is_left_out() {
+        let said = "y says yes · Esc n q send nothing";
+        let line = |width: u16| {
+            bar(
+                width,
+                vec![" loreroll · b4/probe".into()],
+                vec![said.into()],
+                Gives::Left,
+            )
+            .to_string()
+        };
+        // The program, its mark and one word: kept, with a cell between the two sides.
+        assert_eq!(line(54), format!(" loreroll · b4/probe {said}"));
+        // A cell less, and the left side would be the program's name cut: it is left out.
+        assert_eq!(line(53), format!("{said:>53}"));
+        // A right side too long for the line loses what it says last, whole; one hint longer
+        // than the line is cut.
+        let right = |width: u16| {
+            bar(
+                width,
+                vec![" loreroll".into()],
+                vec!["y once more sends it · Esc n q send nothing · Tab moves".into()],
+                Gives::Left,
+            )
+            .to_string()
+        };
+        assert_eq!(right(50), "y once more sends it · Esc n q send nothing");
+        assert_eq!(right(20), "y once more sends it");
+        assert_eq!(right(12), "y once more…");
+    }
+
+    #[test]
+    fn a_text_shown_in_the_middle_of_a_page_is_one_block() {
+        let shown: Vec<String> = block("one two three four\n\nfive six", 13)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "one two three",
+                "four         ",
+                "             ",
+                "five six     "
+            ]
+        );
     }
 
     #[test]

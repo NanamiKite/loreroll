@@ -1150,9 +1150,13 @@ impl App {
         let _ = self.worker.send(job);
     }
 
-    /// Takes the job the worker reported on as done.
+    /// Takes the job the worker reported on as done. The worker runs the jobs one after
+    /// another, and reports each as it ends: the one reported on is the one out longest, the
+    /// others waiting behind it.
     fn done(&mut self) {
-        self.out.pop();
+        if !self.out.is_empty() {
+            self.out.remove(0);
+        }
         if self.out.is_empty() {
             // Until the reader asks again, a thread the cache holds is asked about only
             // once its copy is stale.

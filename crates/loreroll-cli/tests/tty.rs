@@ -1466,8 +1466,10 @@ fn quitting_while_b4_is_still_writing_the_messages_out_waits_for_it_and_leaves_n
     let ended = session.end(LEAVES_THE_SCREEN);
     assert!(
         quitting.elapsed() >= Duration::from_secs(2),
-        "the workbench waited for b4: {} ms",
-        quitting.elapsed().as_millis()
+        "the workbench waited for b4: {} ms; it ended with {}:\n{}",
+        quitting.elapsed().as_millis(),
+        ended.code,
+        ended.shown
     );
     assert_eq!(ended.code, 0, "{}", ended.shown);
     assert!(ended.terminal_is_as_it_was);

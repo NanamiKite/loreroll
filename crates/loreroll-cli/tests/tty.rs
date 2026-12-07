@@ -1029,3 +1029,101 @@ fn a_state_file_that_cannot_be_opened_is_said_before_the_terminal_is_taken() {
     );
     assert!(ended.terminal_is_as_it_was);
 }
+
+/// The program with these arguments on a terminal nothing else uses, started in `dir` with
+/// nothing of the test's own environment but `env`.
+#[allow(clippy::expect_used)]
+fn asked_in(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Session {
+    let env: Vec<(String, String)> = env
+        .iter()
+        .map(|(name, value)| (String::from(*name), String::from(*value)))
+        .collect();
+    Session::started(args, None, Some((dir, &env)))
+}
+
+#[test]
+fn sending_is_asked_of_the_terminal_first_and_b4_asks_once_more() {
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let repo = repository::repo(repository::COVER_UNSENT, true);
+    repository::checkout(repo.path(), "b4/probe");
+    // The series has somewhere to go, so that b4 comes to its own question.
+    let configured = Command::new("git")
+        .args([
+            "config",
+            "b4.send-series-to",
+            "Series List <series@example.org>",
+        ])
+        .current_dir(repo.path())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .expect("git runs");
+    assert!(configured.success());
+    let home = tempfile::tempdir().expect("a home");
+    let surroundings = [
+        ("HOME", home.path().display().to_string()),
+        ("GIT_CONFIG_GLOBAL", String::from("/dev/null")),
+        ("GIT_CONFIG_NOSYSTEM", String::from("1")),
+    ];
+    let surroundings = surroundings
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect::<Vec<_>>();
+    let tags = || {
+        let output = Command::new("git")
+            .args(["tag", "-l"])
+            .current_dir(repo.path())
+            .output()
+            .expect("git runs");
+        assert!(output.status.success());
+        output.stdout
+    };
+    let asking = |session: &Session| {
+        session.shows("Send? [y/N] ") && session.shows("b4 send --reflect --no-sign")
+    };
+
+    // Answered no: nothing was sent, and b4 was not asked anything.
+    let mut session = asked_in(
+        repo.path(),
+        &["send", "--reflect", "--no-sign"],
+        &surroundings,
+    );
+    assert!(
+        asking(&session),
+        "the terminal is asked first, the command spelled:\n{}",
+        screen(&session)
+    );
+    session.press(b"n\n");
+    let ended = session.end("nothing was sent");
+    assert_eq!(ended.code, 1, "{}", ended.shown);
+    assert!(
+        !ended.shown.contains("Ctrl-C to abort"),
+        "b4 was asked nothing:\n{}",
+        ended.shown
+    );
+    assert!(ended.terminal_is_as_it_was);
+    assert!(tags().is_empty());
+
+    // Answered yes: b4 runs, and asks once more before anything leaves. Said no there too.
+    let mut session = asked_in(
+        repo.path(),
+        &["send", "--reflect", "--no-sign"],
+        &surroundings,
+    );
+    assert!(asking(&session), "{}", screen(&session));
+    session.press(b"y\n");
+    assert!(
+        session.shows("Ctrl-C to abort"),
+        "b4 asks once more before anything leaves:\n{}",
+        screen(&session)
+    );
+    session.press(b"\x03");
+    let ended = session.end("");
+
+    assert_ne!(ended.code, 0, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+    assert!(tags().is_empty(), "no version was sent");
+}

@@ -9,6 +9,7 @@ mod mbox;
 mod repository;
 
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -1008,4 +1009,345 @@ fn what_the_mail_holds_is_one_json_document_and_carries_no_terminal_commands() {
         printed.contains("a\\u{1b}b\\u{7f}c\\u{9b}d\\u{85}e"),
         "{printed:?}"
     );
+}
+
+/// Makes `script` a program that can be run.
+#[allow(clippy::expect_used)]
+fn executable(script: &Path) {
+    let mut right = std::fs::metadata(script)
+        .expect("the script is there")
+        .permissions();
+    right.set_mode(0o755);
+    std::fs::set_permissions(script, right).expect("the script can be run");
+}
+
+/// The tags of the repository at `dir`: what b4 makes when a version is sent.
+#[allow(clippy::expect_used)]
+fn tags(dir: &Path) -> String {
+    let output = Command::new("git")
+        .args(["tag", "-l"])
+        .current_dir(dir)
+        .output()
+        .expect("git runs");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    text(&output.stdout)
+}
+
+#[test]
+fn the_checker_is_asked_what_it_said_of_each_patch() {
+    if !has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let repo = repo(COVER_UNSENT, true);
+    checkout(repo.path(), "b4/probe");
+    // b4 is told to check each patch with a checker of the test's own, kept outside the
+    // repository: it says of any patch an error on line 1 of `a.c` and a warning on line 2.
+    let checker = tempfile::tempdir().expect("a place for the checker");
+    let script = checker.path().join("check");
+    std::fs::write(
+        &script,
+        "#!/bin/sh
+# Says of a patch what checkpatch would of it.
+cat > /dev/null
+echo 'a.c:1: ERROR: do not use C99 // comments'
+echo 'a.c:2: WARNING: missing a blank line after declarations'
+",
+    )
+    .expect("the checker is written");
+    executable(&script);
+    git(
+        repo.path(),
+        &[
+            "config",
+            "b4.prep-perpatch-check-cmd",
+            &script.display().to_string(),
+        ],
+    );
+    let home = tempfile::tempdir().expect("a home");
+    let kept = kept_away(home.path());
+    let env = within(&kept);
+
+    let shown = run_from(repo.path(), &["check"], &[], &env);
+    assert!(shown.status.success(), "{}", text(&shown.stderr));
+    let said = text(&shown.stdout);
+    assert!(
+        said.contains("b4/probe, v1: what the checker said of 1 patch\n  ✗ ")
+            && said.contains(
+                " frobnicator: check the return value\n\
+                 \x20     check: a.c:1: ERROR: do not use C99 // comments\n\
+                 \x20     check: a.c:2: WARNING: missing a blank line after declarations\n\
+                 \n  0 patches passed, 1 warning, 1 error\n",
+            ),
+        "{said}"
+    );
+
+    let document = json(&run_from(
+        repo.path(),
+        &["check", "--json", "b4/probe"],
+        &[],
+        &env,
+    ));
+    assert_eq!(
+        (
+            document["schema_version"].as_u64(),
+            document["branch"].as_str(),
+            document["version"].as_u64(),
+        ),
+        (Some(1), Some("b4/probe"), Some(1))
+    );
+    let patch = &document["checked"]["patches"][0];
+    assert_eq!(patch["subject"], "frobnicator: check the return value");
+    assert_eq!(
+        patch["findings"][0],
+        serde_json::json!({
+            "level": "error",
+            "checker": "check",
+            "file": "a.c",
+            "line": 1,
+            "message": "ERROR: do not use C99 // comments",
+        })
+    );
+    assert_eq!(
+        document["checked"]["counted"],
+        serde_json::json!({ "passed": 0, "warnings": 1, "errors": 1 })
+    );
+
+    let elsewhere = run_from(repo.path(), &["check", "b4/elsewhere"], &[], &env);
+    assert_eq!(elsewhere.status.code(), Some(1));
+    assert_eq!(
+        text(&elsewhere.stderr),
+        "loreroll: no series b4 prep manages is on a branch named `b4/elsewhere`\n"
+    );
+}
+
+#[test]
+fn the_cover_letter_is_read_and_b4_collects_into_it_and_opens_it_when_asked() {
+    if !has(&["b4", "--version"]) || !has(&["git", "filter-repo", "--version"]) {
+        eprintln!("b4 or git-filter-repo is not installed here: nothing to ask of it");
+        return;
+    }
+    let repo = repo(COVER_UNSENT, true);
+    checkout(repo.path(), "b4/probe");
+    git(
+        repo.path(),
+        &[
+            "config",
+            "b4.send-series-to",
+            "Series List <series@example.org>",
+        ],
+    );
+    let home = tempfile::tempdir().expect("a home");
+    let kept = kept_away(home.path());
+    let env = within(&kept);
+
+    // Read only: the letter names no one yet, and what may be done is offered.
+    let read = run_from(repo.path(), &["edit-cover"], &[], &env);
+    assert!(read.status.success(), "{}", text(&read.stderr));
+    let said = text(&read.stdout);
+    assert!(
+        said.starts_with("b4/probe, v1: the cover letter names no one yet.\n"),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "To have b4 collect into the letter whom the patches name: `loreroll \
+             edit-cover --collect b4/probe`.\n"
+        ) && said.ends_with(
+            "To open the letter in the editor: `loreroll edit-cover --edit b4/probe`.\n"
+        ),
+        "{said}"
+    );
+    let document = json(&run_from(repo.path(), &["edit-cover", "--json"], &[], &env));
+    assert_eq!(document["recipients"], serde_json::json!([]));
+    assert_eq!(document["done"], serde_json::json!([]));
+    assert_eq!(document["b4"], serde_json::Value::Null);
+    assert_eq!(
+        document["collect"]["steps"][0]["argv"],
+        serde_json::json!(["b4", "prep", "--auto-to-cc"])
+    );
+    assert_eq!(
+        document["edit"]["argv"],
+        serde_json::json!(["b4", "prep", "--edit-cover"])
+    );
+
+    // b4 collected into the letter whom the series is configured to go to.
+    let collected = run_from(repo.path(), &["edit-cover", "--collect"], &[], &env);
+    assert!(collected.status.success(), "{}", text(&collected.stderr));
+    let said = text(&collected.stdout);
+    assert!(
+        said.contains(
+            "b4/probe, v1: the cover letter names, as it goes out:\n\
+             \x20 To: Series List <series@example.org>\n"
+        ) && said.contains("+ To: Series List <series@example.org>"),
+        "{said}"
+    );
+    assert!(!said.contains("--collect"), "{said}");
+    assert!(
+        said.ends_with(
+            "To open the letter in the editor: `loreroll edit-cover --edit b4/probe`.\n"
+        ),
+        "{said}"
+    );
+
+    // The editor, stood in for by a program that names whom the letter copies.
+    let stand_in = tempfile::tempdir().expect("a place for the editor");
+    let script = stand_in.path().join("editor");
+    std::fs::write(
+        &script,
+        "#!/bin/sh
+# Stands in for the editor: names whom the letter copies.
+for file; do :; done
+printf '\\nCc: Dev <dev@example.org>\\n' >> \"$file\"
+",
+    )
+    .expect("the editor is written");
+    executable(&script);
+    let mut with_editor = kept_away(home.path());
+    with_editor.push((String::from("EDITOR"), script.display().to_string()));
+    let env = within(&with_editor);
+    let edited = run_from(repo.path(), &["edit-cover", "--edit"], &[], &env);
+    assert!(edited.status.success(), "{}", text(&edited.stderr));
+    let said = text(&edited.stdout);
+    assert!(
+        said.contains("  To: Series List <series@example.org>\n  Cc: Dev <dev@example.org>\n")
+            && !said.contains("To open the letter in the editor"),
+        "{said}"
+    );
+    let document = json(&run_from(repo.path(), &["edit-cover", "--json"], &[], &env));
+    assert_eq!(
+        document["recipients"],
+        serde_json::json!([
+            { "tag": "to", "address": "Series List <series@example.org>" },
+            { "tag": "cc", "address": "Dev <dev@example.org>" },
+        ])
+    );
+}
+
+#[test]
+fn what_would_go_out_is_shown_and_nothing_is_sent_but_where_the_terminal_says_so() {
+    if !has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let repo = repo(COVER_UNSENT, true);
+    checkout(repo.path(), "b4/probe");
+    git(
+        repo.path(),
+        &[
+            "config",
+            "b4.send-series-to",
+            "Series List <series@example.org>",
+        ],
+    );
+    let home = tempfile::tempdir().expect("a home");
+    let kept = kept_away(home.path());
+    let env = within(&kept);
+
+    // With no key to sign with, b4 sends nothing unless told not to sign.
+    let refused = run_from(repo.path(), &["send"], &[], &env);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty(), "{}", text(&refused.stdout));
+    assert!(
+        text(&refused.stderr).contains("no key configured"),
+        "{}",
+        text(&refused.stderr)
+    );
+
+    let shown = run_from(repo.path(), &["send", "--no-sign"], &[], &env);
+    assert!(shown.status.success(), "{}", text(&shown.stderr));
+    let said = text(&shown.stdout);
+    // A single patch goes out without a cover letter.
+    assert!(
+        said.starts_with(concat!(
+            "b4/probe, v1: 1 message as they would go out, not signed as asked\n",
+            "  0001-frobnicator-check-the-return-value.eml  [PATCH] frobnicator: check the ",
+            "return value\n",
+            "    to: Series List <series@example.org>\n",
+            "\n",
+            "Nothing was sent.\n",
+        )),
+        "{said}"
+    );
+    assert!(
+        said.ends_with(concat!(
+            "To send them to you alone first: `loreroll send --reflect --no-sign b4/probe`.\n",
+            "To send them to everyone they are addressed to: `loreroll send --live --no-sign \
+             b4/probe`.\n",
+        )),
+        "{said}"
+    );
+
+    // The message whole, and the steps that would send it.
+    let document = json(&run_from(
+        repo.path(),
+        &["send", "--json", "--no-sign"],
+        &[],
+        &env,
+    ));
+    assert_eq!(document["sign"], "not");
+    assert_eq!(
+        (
+            document["schema_version"].as_u64(),
+            document["branch"].as_str(),
+            document["version"].as_u64(),
+            document["messages"].as_array().expect("messages").len(),
+        ),
+        (Some(1), Some("b4/probe"), Some(1), 1)
+    );
+    let patch = &document["messages"][0];
+    assert_eq!(patch["name"], "0001-frobnicator-check-the-return-value.eml");
+    assert_eq!(
+        patch["subject"],
+        "[PATCH] frobnicator: check the return value"
+    );
+    assert_eq!(
+        patch["to"],
+        serde_json::json!(["Series List <series@example.org>"])
+    );
+    let whole = patch["text"].as_str().expect("the message whole");
+    assert!(
+        whole.starts_with("From: Probe <probe@example.org>"),
+        "{whole}"
+    );
+    assert!(whole.contains("diff --git a/a.c b/a.c"), "{whole}");
+    assert_eq!(
+        document["to_myself"]["argv"],
+        serde_json::json!(["b4", "send", "--reflect", "--no-sign"])
+    );
+    assert_eq!(document["to_myself"]["risk"], "send");
+    assert_eq!(
+        document["to_everyone"]["argv"],
+        serde_json::json!(["b4", "send", "--no-sign"])
+    );
+    assert!(
+        document["b4"]
+            .as_str()
+            .expect("b4 said something")
+            .contains("DRYRUN: Would have sent 1 message"),
+        "{document}"
+    );
+    assert!(tags(repo.path()).is_empty(), "no tag was made");
+
+    // To send, the terminal is asked first: from a pipe, nothing is sent.
+    for flag in ["--reflect", "--live"] {
+        let refused = run_from(repo.path(), &["send", flag, "--no-sign"], &[], &env);
+        assert_eq!(refused.status.code(), Some(1), "{flag}");
+        assert!(refused.stdout.is_empty(), "{flag}");
+        assert_eq!(
+            text(&refused.stderr),
+            "loreroll: sending needs the terminal, to ask first: nothing was sent. `loreroll \
+             send` shows the messages as they would go out, and sends nothing\n",
+            "{flag}"
+        );
+    }
+    // `--json` never sends: not even asked for.
+    let refused = run_from(repo.path(), &["send", "--json", "--reflect"], &[], &env);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        text(&refused.stderr).contains("`--json` never sends"),
+        "{}",
+        text(&refused.stderr)
+    );
+    assert!(tags(repo.path()).is_empty(), "no tag was made");
 }

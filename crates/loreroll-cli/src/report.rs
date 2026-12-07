@@ -5,9 +5,12 @@ use std::path::Path;
 use serde::Serialize;
 
 use loreroll_core::b4::{Collected, ShowInfo};
+use loreroll_core::checks::{Checks, Counted, Finding, Verdict};
+use loreroll_core::cover::{self, Recipient, Tag};
 use loreroll_core::local::{LocalPatch, Series};
-use loreroll_core::model::{AnchoredThread, MsgId};
+use loreroll_core::model::{ActionPlan, ActionStep, AnchoredThread, MsgId};
 use loreroll_core::review::{Review, Summary};
+use loreroll_core::send::{self, Sign, Whom};
 use loreroll_core::{ENGINE_REVISION, Error, SCHEMA_VERSION};
 
 use crate::Failure;
@@ -398,6 +401,308 @@ impl<'a> Trailers<'a> {
     }
 }
 
+/// What the checker said of the patches of a series, as lines or as one JSON document.
+#[derive(Serialize)]
+pub struct Check<'a> {
+    schema_version: u16,
+    engine_revision: u32,
+    /// The branch the patches are on.
+    pub branch: &'a str,
+    /// The version of the series.
+    pub version: u32,
+    /// What b4 said, told apart from how b4 words it.
+    pub checked: &'a Checks,
+}
+
+impl<'a> Check<'a> {
+    /// What the checker said of the patches of the series.
+    pub fn of(series: &'a Series, checked: &'a Checks) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            engine_revision: ENGINE_REVISION,
+            branch: &series.branch,
+            version: series.cover.tracking.series.revision,
+            checked,
+        }
+    }
+
+    /// The same, as one JSON text.
+    pub fn json(&self) -> serde_json::Result<String> {
+        document(self, true)
+    }
+
+    /// The same, as lines for a terminal or a pipe, with no newline after the last. When b4
+    /// said nothing of a patch, its words stand: they say why it could not check.
+    pub fn text(&self) -> String {
+        let head = format!("{}, v{}: ", self.branch, self.version);
+        if let Some(complaint) = self.checked.complaint() {
+            return format!("{head}b4 could not check the patches:\n\n{complaint}");
+        }
+        let mut lines: Vec<String> = Vec::new();
+        for patch in &self.checked.patches {
+            lines.push(format!(
+                "  {} {} {}",
+                mark(patch.verdict()),
+                patch.commit,
+                patch.subject
+            ));
+            for finding in &patch.findings {
+                lines.push(format!("      {}", said_of(finding)));
+            }
+        }
+        lines.push(String::new());
+        lines.push(format!("  {}", came_out(self.checked.counted())));
+        format!(
+            "{head}what the checker said of {}\n{}",
+            plural(self.checked.patches.len(), "patch", "patches"),
+            lines.join("\n")
+        )
+    }
+}
+
+/// How a patch came out, as a mark.
+fn mark(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Pass => "\u{2713}",
+        Verdict::Warn => "!",
+        Verdict::Fail => "\u{2717}",
+    }
+}
+
+/// One finding as b4 writes it: the checker, where in the patch it is, and what it says.
+fn said_of(finding: &Finding) -> String {
+    let said = match (&finding.file, finding.line) {
+        (Some(file), Some(line)) => format!("{file}:{line}: {}", finding.message),
+        (Some(file), None) => format!("{file}: {}", finding.message),
+        _ => finding.message.clone(),
+    };
+    format!("{}: {said}", finding.checker)
+}
+
+/// What the patches came to, from what b4 counted.
+fn came_out(counted: Counted) -> String {
+    let mut said = vec![plural(counted.passed, "patch passed", "patches passed")];
+    if counted.warnings > 0 {
+        said.push(plural(counted.warnings, "warning", "warnings"));
+    }
+    if counted.errors > 0 {
+        said.push(plural(counted.errors, "error", "errors"));
+    }
+    said.join(", ")
+}
+
+/// Whom the cover letter of a series names, and what was done with it, as lines or as one JSON
+/// document.
+#[derive(Serialize)]
+pub struct Cover<'a> {
+    schema_version: u16,
+    engine_revision: u32,
+    /// The branch the series is on.
+    pub branch: &'a str,
+    /// The version of the series.
+    pub version: u32,
+    /// Whom the letter names, as it goes out.
+    pub recipients: Vec<Recipient>,
+    /// What b4 says the letter wants before the series is sent.
+    pub wants: Vec<&'static str>,
+    /// What was done: `collect` when b4 collected into the letter, `edit` when it was opened
+    /// in the editor.
+    pub done: Vec<&'static str>,
+    /// What b4 said of what it did, when it said something.
+    pub b4: Option<String>,
+    /// What has b4 collect into the letter, as it would run. `None` when the series is
+    /// checked out in no work tree.
+    pub collect: Option<ActionPlan>,
+    /// What opens the letter in the editor, as it would run. `None` likewise.
+    pub edit: Option<ActionStep>,
+}
+
+impl<'a> Cover<'a> {
+    /// The letter of the series as it is, after `done` was done with it — `collect`, `edit`
+    /// — of which b4 `said` what it said. The letter opens in the editor `editor` names.
+    pub fn of(
+        series: &'a Series,
+        editor: &[String],
+        done: Vec<&'static str>,
+        said: Option<String>,
+    ) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            engine_revision: ENGINE_REVISION,
+            branch: &series.branch,
+            version: series.cover.tracking.series.revision,
+            recipients: cover::recipients(series),
+            wants: series.said.as_ref().map(letter_wants).unwrap_or_default(),
+            done,
+            b4: said,
+            collect: cover::collect(series).ok(),
+            edit: cover::edit(series, editor).ok(),
+        }
+    }
+
+    /// The same, as one JSON text.
+    pub fn json(&self) -> serde_json::Result<String> {
+        document(self, true)
+    }
+
+    /// The same, as lines for a terminal or a pipe, with no newline after the last.
+    pub fn text(&self) -> String {
+        let head = format!("{}, v{}: the cover letter", self.branch, self.version);
+        let mut lines: Vec<String> = Vec::new();
+        if self.recipients.is_empty() {
+            lines.push(format!("{head} names no one yet."));
+        } else {
+            lines.push(format!("{head} names, as it goes out:"));
+            for recipient in &self.recipients {
+                lines.push(format!("  {}: {}", named(recipient.tag), recipient.address));
+            }
+        }
+        if !self.wants.is_empty() {
+            lines.push(format!("b4 says it wants: {}.", self.wants.join(", ")));
+        }
+        if let Some(said) = &self.b4 {
+            lines.push(String::new());
+            lines.extend(said.lines().map(String::from));
+        }
+        if !self.done.contains(&"collect") && self.collect.is_some() {
+            lines.push(format!(
+                "To have b4 collect into the letter whom the patches name: `loreroll \
+                 edit-cover --collect {}`.",
+                self.branch
+            ));
+        }
+        if !self.done.contains(&"edit") && self.edit.is_some() {
+            lines.push(format!(
+                "To open the letter in the editor: `loreroll edit-cover --edit {}`.",
+                self.branch
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+/// How the letter addresses someone.
+fn named(tag: Tag) -> &'static str {
+    match tag {
+        Tag::To => "To",
+        Tag::Cc => "Cc",
+    }
+}
+
+/// One message of the series as b4 wrote it to be looked over, whole.
+#[derive(Serialize)]
+pub struct Written<'a> {
+    /// What it is about and whom it goes to.
+    #[serde(flatten)]
+    pub of: &'a send::Outgoing,
+    /// The message as b4 wrote it, headers and all.
+    pub text: String,
+}
+
+/// What would go out for a series, as lines or as one JSON document. Nothing of it sends.
+#[derive(Serialize)]
+pub struct Preview<'a> {
+    schema_version: u16,
+    engine_revision: u32,
+    /// The branch the series is on.
+    pub branch: &'a str,
+    /// The version of the series.
+    pub version: u32,
+    /// Whether b4 signed them: `as_configured`, or `not` where it was told not to.
+    pub sign: Sign,
+    /// The messages in the order they go out.
+    pub messages: Vec<Written<'a>>,
+    /// The step that sends them to the person alone, as it would run. `None` when the series
+    /// is checked out in no work tree, or has changes not committed.
+    pub to_myself: Option<ActionStep>,
+    /// The step that sends them to everyone they are addressed to, as it would run.
+    pub to_everyone: Option<ActionStep>,
+    /// What b4 said of writing them, on standard error.
+    pub b4: &'a str,
+}
+
+impl<'a> Preview<'a> {
+    /// What b4 wrote for the series, with `sign` saying whether it signed the messages.
+    /// `Err` when one of them could not be read back.
+    pub fn of(series: &'a Series, written: &'a send::Preview, sign: Sign) -> Result<Self, Error> {
+        let mut messages = Vec::with_capacity(written.messages().len());
+        for (at, of) in written.messages().iter().enumerate() {
+            let text = written.text(at)?.ok_or_else(|| Error::Branch {
+                branch: series.branch.clone(),
+                message: format!("has no message number {at}"),
+            })?;
+            messages.push(Written { of, text });
+        }
+        Ok(Self {
+            schema_version: SCHEMA_VERSION,
+            engine_revision: ENGINE_REVISION,
+            branch: &series.branch,
+            version: series.cover.tracking.series.revision,
+            sign,
+            messages,
+            to_myself: send::step(series, Whom::Myself, sign).ok(),
+            to_everyone: send::step(series, Whom::Everyone, sign).ok(),
+            b4: written.said(),
+        })
+    }
+
+    /// The same, as one JSON text.
+    pub fn json(&self) -> serde_json::Result<String> {
+        document(self, true)
+    }
+
+    /// The same, as lines for a terminal or a pipe, with no newline after the last.
+    pub fn text(&self) -> String {
+        let told = if self.sign == Sign::Not {
+            " --no-sign"
+        } else {
+            ""
+        };
+        let mut lines = vec![
+            self.listed(),
+            String::new(),
+            String::from("Nothing was sent."),
+        ];
+        if self.to_myself.is_some() {
+            lines.push(format!(
+                "To send them to you alone first: `loreroll send --reflect{told} {}`.",
+                self.branch
+            ));
+        }
+        if self.to_everyone.is_some() {
+            lines.push(format!(
+                "To send them to everyone they are addressed to: `loreroll send --live{told} \
+                 {}`.",
+                self.branch
+            ));
+        }
+        lines.join("\n")
+    }
+
+    /// The messages as they would go out, each with whom it goes to.
+    pub(crate) fn listed(&self) -> String {
+        let unsigned = if self.sign == Sign::Not {
+            ", not signed as asked"
+        } else {
+            ""
+        };
+        let mut lines = vec![format!(
+            "{}, v{}: {} as they would go out{unsigned}",
+            self.branch,
+            self.version,
+            plural(self.messages.len(), "message", "messages")
+        )];
+        for written in &self.messages {
+            lines.push(format!("  {}  {}", written.of.name, written.of.subject));
+            lines.push(format!("    to: {}", written.of.to.join(", ")));
+            if !written.of.cc.is_empty() {
+                lines.push(format!("    cc: {}", written.of.cc.join(", ")));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
 /// A patch as the branch holds it.
 #[derive(Serialize)]
 pub struct Patch<'a> {
@@ -480,6 +785,21 @@ pub(crate) fn wants(info: &ShowInfo) -> Vec<&'static str> {
     wants
 }
 
+/// What b4 says the cover letter wants before the series is sent.
+fn letter_wants(info: &ShowInfo) -> Vec<&'static str> {
+    let mut wants = Vec::new();
+    if info.needs_editing {
+        wants.push("the letter to be edited");
+    }
+    if info.needs_recipients {
+        wants.push("recipients to be named");
+    }
+    if info.needs_auto_to_cc {
+        wants.push("recipients to be collected with --auto-to-cc");
+    }
+    wants
+}
+
 /// `1 patch`, `2 patches`.
 fn plural(count: usize, one: &str, many: &str) -> String {
     if count == 1 {
@@ -492,6 +812,7 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    use loreroll_core::checks::{Checked, Level};
     use loreroll_core::model::MsgId;
     use std::collections::BTreeMap;
 
@@ -643,6 +964,294 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<String>(&document).expect("the document is one"),
             said
+        );
+    }
+
+    #[test]
+    fn the_checks_are_lines_and_a_document_that_say_what_the_checker_found() {
+        let checked = Checks {
+            patches: vec![
+                Checked {
+                    commit: String::from("1a2b3c4d5e6f"),
+                    subject: String::from("probe: add a variable"),
+                    findings: vec![Finding {
+                        level: Level::Error,
+                        checker: String::from("checkpatch"),
+                        file: Some(String::from("a.c")),
+                        line: Some(3),
+                        message: String::from("ERROR: code indent should use tabs where possible"),
+                    }],
+                },
+                Checked {
+                    commit: String::from("fedcba987654"),
+                    subject: String::from("probe: return it"),
+                    findings: Vec::new(),
+                },
+            ],
+            counted: Some(Counted {
+                passed: 1,
+                warnings: 0,
+                errors: 1,
+            }),
+            said: String::new(),
+        };
+        let told = Check {
+            schema_version: 1,
+            engine_revision: 2,
+            branch: "b4/probe",
+            version: 2,
+            checked: &checked,
+        };
+
+        assert_eq!(
+            told.text(),
+            concat!(
+                "b4/probe, v2: what the checker said of 2 patches\n",
+                "  ✗ 1a2b3c4d5e6f probe: add a variable\n",
+                "      checkpatch: a.c:3: ERROR: code indent should use tabs where possible\n",
+                "  ✓ fedcba987654 probe: return it\n",
+                "\n",
+                "  1 patch passed, 1 error",
+            )
+        );
+        assert_eq!(
+            told.json().expect("it is written"),
+            concat!(
+                "{\n",
+                "  \"schema_version\": 1,\n",
+                "  \"engine_revision\": 2,\n",
+                "  \"branch\": \"b4/probe\",\n",
+                "  \"version\": 2,\n",
+                "  \"checked\": {\n",
+                "    \"patches\": [\n",
+                "      {\n",
+                "        \"commit\": \"1a2b3c4d5e6f\",\n",
+                "        \"subject\": \"probe: add a variable\",\n",
+                "        \"findings\": [\n",
+                "          {\n",
+                "            \"level\": \"error\",\n",
+                "            \"checker\": \"checkpatch\",\n",
+                "            \"file\": \"a.c\",\n",
+                "            \"line\": 3,\n",
+                "            \"message\": \"ERROR: code indent should use tabs where possible\"\n",
+                "          }\n",
+                "        ]\n",
+                "      },\n",
+                "      {\n",
+                "        \"commit\": \"fedcba987654\",\n",
+                "        \"subject\": \"probe: return it\",\n",
+                "        \"findings\": []\n",
+                "      }\n",
+                "    ],\n",
+                "    \"counted\": {\n",
+                "      \"passed\": 1,\n",
+                "      \"warnings\": 0,\n",
+                "      \"errors\": 1\n",
+                "    },\n",
+                "    \"said\": \"\"\n",
+                "  }\n",
+                "}",
+            )
+        );
+
+        // When b4 said nothing of a patch, its words stand: they say why.
+        let nothing = Checks::read("CRITICAL: Failed to find a series on the branch\n");
+        let told = Check {
+            schema_version: 1,
+            engine_revision: 2,
+            branch: "b4/x",
+            version: 1,
+            checked: &nothing,
+        };
+        assert_eq!(
+            told.text(),
+            "b4/x, v1: b4 could not check the patches:\n\nCRITICAL: Failed to find a series on the branch"
+        );
+    }
+
+    #[test]
+    fn the_cover_letter_is_told_of_by_whom_it_names_and_what_was_done() {
+        let recipients = vec![
+            Recipient {
+                tag: Tag::To,
+                address: String::from("Alice Maintainer <alice@example.org>"),
+            },
+            Recipient {
+                tag: Tag::Cc,
+                address: String::from("list-a@lists.example.org"),
+            },
+        ];
+        let collect = ActionPlan {
+            title: String::from("collect"),
+            steps: Vec::new(),
+        };
+        let edit = ActionStep {
+            argv: vec![String::from("b4"), String::from("prep")],
+            stdin: None,
+            cwd: Path::new("/w").to_path_buf(),
+            env: BTreeMap::new(),
+            risk: loreroll_core::model::Risk::ReadOnly,
+            summary: String::from("opens the letter"),
+        };
+        let told = Cover {
+            schema_version: 1,
+            engine_revision: 2,
+            branch: "b4/probe",
+            version: 2,
+            recipients,
+            wants: vec!["recipients to be collected with --auto-to-cc"],
+            done: Vec::new(),
+            b4: None,
+            collect: Some(collect),
+            edit: Some(edit),
+        };
+
+        assert_eq!(
+            told.text(),
+            concat!(
+                "b4/probe, v2: the cover letter names, as it goes out:\n",
+                "  To: Alice Maintainer <alice@example.org>\n",
+                "  Cc: list-a@lists.example.org\n",
+                "b4 says it wants: recipients to be collected with --auto-to-cc.\n",
+                "To have b4 collect into the letter whom the patches name: `loreroll ",
+                "edit-cover --collect b4/probe`.\n",
+                "To open the letter in the editor: `loreroll edit-cover --edit b4/probe`.",
+            )
+        );
+        let json = told.json().expect("it is written");
+        assert!(
+            json.contains(concat!(
+                "\"recipients\": [\n",
+                "    {\n",
+                "      \"tag\": \"to\",\n",
+                "      \"address\": \"Alice Maintainer <alice@example.org>\"\n",
+                "    },\n"
+            )),
+            "{json}"
+        );
+        assert!(json.contains("\"done\": []"), "{json}");
+        assert!(
+            json.contains("\"collect\": {\n    \"title\": \"collect\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"edit\": {\n    \"argv\": [\n      \"b4\",\n      \"prep\"\n    ]"),
+            "{json}"
+        );
+
+        // What was done is said, with what b4 said of it, and not offered again.
+        let told = Cover {
+            wants: Vec::new(),
+            done: vec!["collect"],
+            b4: Some(String::from("Cover letter updated")),
+            ..told
+        };
+        assert_eq!(
+            told.text(),
+            concat!(
+                "b4/probe, v2: the cover letter names, as it goes out:\n",
+                "  To: Alice Maintainer <alice@example.org>\n",
+                "  Cc: list-a@lists.example.org\n",
+                "\n",
+                "Cover letter updated\n",
+                "To open the letter in the editor: `loreroll edit-cover --edit b4/probe`.",
+            )
+        );
+        assert!(
+            told.json()
+                .expect("it is written")
+                .contains("\"done\": [\n    \"collect\"\n  ]")
+        );
+
+        let nobody = Cover {
+            recipients: Vec::new(),
+            collect: None,
+            edit: None,
+            ..told
+        };
+        assert_eq!(
+            nobody.text(),
+            "b4/probe, v2: the cover letter names no one yet.\n\nCover letter updated"
+        );
+    }
+
+    #[test]
+    fn what_would_go_out_is_listed_with_whom_it_goes_to_and_nothing_in_it_sends() {
+        let of = [
+            send::Outgoing {
+                name: String::from("0000-cover-letter.patch.eml"),
+                subject: String::from("[PATCH v2 0/2] probe: a series"),
+                to: vec![String::from("Alice Maintainer <alice@example.org>")],
+                cc: Vec::new(),
+            },
+            send::Outgoing {
+                name: String::from("0001-probe-add-a-variable.eml"),
+                subject: String::from("[PATCH v2 1/2] probe: add a variable"),
+                to: vec![String::from("Alice Maintainer <alice@example.org>")],
+                cc: vec![
+                    String::from("List A <list-a@lists.example.org>"),
+                    String::from("Probe <probe@example.org>"),
+                ],
+            },
+        ];
+        let messages: Vec<Written> = of
+            .iter()
+            .zip(["From: Probe\n", "From: Probe\ndiff --git a/a.c\n"])
+            .map(|(of, text)| Written {
+                of,
+                text: String::from(text),
+            })
+            .collect();
+        let told = Preview {
+            schema_version: 1,
+            engine_revision: 2,
+            branch: "b4/probe",
+            version: 2,
+            sign: Sign::Not,
+            messages,
+            to_myself: None,
+            to_everyone: None,
+            b4: "DRYRUN: Would have sent 2 messages",
+        };
+
+        assert_eq!(
+            told.listed(),
+            concat!(
+                "b4/probe, v2: 2 messages as they would go out, not signed as asked\n",
+                "  0000-cover-letter.patch.eml  [PATCH v2 0/2] probe: a series\n",
+                "    to: Alice Maintainer <alice@example.org>\n",
+                "  0001-probe-add-a-variable.eml  [PATCH v2 1/2] probe: add a variable\n",
+                "    to: Alice Maintainer <alice@example.org>\n",
+                "    cc: List A <list-a@lists.example.org>, Probe <probe@example.org>",
+            )
+        );
+        assert_eq!(
+            told.text(),
+            format!("{}\n\nNothing was sent.", told.listed())
+        );
+        let json = told.json().expect("it is written");
+        assert!(json.contains("\"sign\": \"not\""), "{json}");
+        assert!(json.contains("\"to_myself\": null"), "{json}");
+        assert!(
+            json.contains(concat!(
+                "    {\n",
+                "      \"name\": \"0001-probe-add-a-variable.eml\",\n",
+                "      \"subject\": \"[PATCH v2 1/2] probe: add a variable\",\n",
+                "      \"to\": [\n",
+                "        \"Alice Maintainer <alice@example.org>\"\n",
+                "      ],\n",
+                "      \"cc\": [\n",
+                "        \"List A <list-a@lists.example.org>\",\n",
+                "        \"Probe <probe@example.org>\"\n",
+                "      ],\n",
+                "      \"text\": \"From: Probe\\ndiff --git a/a.c\\n\"\n",
+                "    }\n"
+            )),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"b4\": \"DRYRUN: Would have sent 2 messages\""),
+            "{json}"
         );
     }
 }

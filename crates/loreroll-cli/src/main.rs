@@ -5,6 +5,8 @@ mod tui;
 #[cfg(test)]
 mod fixture;
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -12,16 +14,21 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use loreroll_core::Error;
+use loreroll_core::action;
 use loreroll_core::b4::Collected;
-use loreroll_core::git::Git;
+use loreroll_core::cover;
+use loreroll_core::editor;
+use loreroll_core::git::{Git, Said};
 use loreroll_core::local::{self, Series};
 use loreroll_core::lore::{Cache, LoadInfo, LoreClient, Revalidate, load};
-use loreroll_core::model::{AnchoredThread, MsgId, ThreadOrigin};
+use loreroll_core::model::{ActionPlan, ActionStep, AnchoredThread, MsgId, ThreadOrigin};
+use loreroll_core::preflight;
 use loreroll_core::review::{self, Sources};
+use loreroll_core::send::{self, Whom};
 use loreroll_core::store::Store;
 use tui::render::printable;
 
-use args::{Bench, Command, Open, Status, Trailers};
+use args::{Bench, Check, Command, EditCover, Open, Send, Status, Trailers};
 
 /// Width of the text printed when there is no terminal to draw on.
 const TEXT_WIDTH: u16 = 100;
@@ -73,6 +80,9 @@ fn main() -> ExitCode {
         Command::Bench(bench) => open_bench(bench),
         Command::Status(status) => show_status(status),
         Command::Trailers(asked) => show_trailers(asked),
+        Command::Check(asked) => show_check(asked),
+        Command::EditCover(asked) => edit_cover(asked),
+        Command::Send(asked) => send_series(asked),
     }
 }
 
@@ -217,14 +227,7 @@ fn show_status(asked: Status) -> ExitCode {
         series,
         unreadable,
     );
-    if asked.json {
-        match status.json() {
-            Ok(text) => print(&text),
-            Err(error) => complain(&io::Error::other(error).into()),
-        }
-    } else {
-        show(&status.text())
-    }
+    tell(asked.json, || status.json(), status.text())
 }
 
 /// The repository around the current directory, with what was read of each of its series.
@@ -293,14 +296,7 @@ fn show_trailers(asked: Trailers) -> ExitCode {
         Err(failure) => return complain(&failure),
     };
     let told = report::Trailers::of(&branch, version, &msgid, &collected);
-    if asked.json {
-        match told.json() {
-            Ok(text) => print(&text),
-            Err(error) => complain(&io::Error::other(error).into()),
-        }
-    } else {
-        show(&told.text())
-    }
+    tell(asked.json, || told.json(), told.text())
 }
 
 /// What was asked of b4, and what it came to.
@@ -343,6 +339,196 @@ fn asked_of(asked: &Trailers) -> Result<AskedOf, Failure> {
         msgid: where_at.msgid,
         collected,
     })
+}
+
+/// Asks b4 what the checker said of the patches of a series, and tells of it: as JSON when
+/// asked, as text otherwise.
+fn show_check(asked: Check) -> ExitCode {
+    let (git, series) = match series_at(asked.branch.as_deref()) {
+        Ok(found) => found,
+        Err(failure) => return complain(&failure),
+    };
+    let checked = match preflight::check(&git, &series) {
+        Ok(checked) => checked,
+        Err(refusal) => return complain(&Failure::Said(refusal.to_string())),
+    };
+    let told = report::Check::of(&series, &checked);
+    tell(asked.json, || told.json(), told.text())
+}
+
+/// Tells whom the cover letter of a series names; has b4 collect into the letter, and opens
+/// it in the editor, as asked for: as JSON when asked, as text otherwise.
+fn edit_cover(asked: EditCover) -> ExitCode {
+    let branch = asked.branch.clone();
+    let (git, series) = match series_at(branch.as_deref()) {
+        Ok(found) => found,
+        Err(failure) => return complain(&failure),
+    };
+    let editor = editor::of(&git, std::env::var_os("EDITOR").as_deref());
+    let mut said = Vec::new();
+    let mut done = Vec::new();
+    if asked.collect {
+        let plan = match cover::collect(&series) {
+            Ok(plan) => plan,
+            Err(refusal) => return complain(&Failure::Said(refusal.to_string())),
+        };
+        match ran(&plan, git.environment()) {
+            Ok(words) => said.push(words),
+            Err(failure) => return complain(&failure),
+        }
+        done.push("collect");
+    }
+    if asked.edit {
+        let step = match cover::edit(&series, &editor) {
+            Ok(step) => step,
+            Err(refusal) => return complain(&Failure::Said(refusal.to_string())),
+        };
+        if let Err(failure) = at_terminal(&step, git.environment()) {
+            return complain(&failure);
+        }
+        done.push("edit");
+    }
+    // The letter as it is now: b4 or the editor may have changed whom it names.
+    let series = if done.is_empty() {
+        series
+    } else {
+        match series_at(branch.as_deref()) {
+            Ok((_, series)) => series,
+            Err(failure) => return complain(&failure),
+        }
+    };
+    let said = (!said.is_empty()).then(|| said.join("\n"));
+    let told = report::Cover::of(&series, &editor, done, said);
+    tell(asked.json, || told.json(), told.text())
+}
+
+/// Shows what would go out for a series, the messages as b4 would send them, and sends them
+/// only where the terminal is asked first: as JSON when asked, as text otherwise. Nothing is
+/// sent with `--json`.
+fn send_series(asked: Send) -> ExitCode {
+    let (git, series) = match series_at(asked.branch.as_deref()) {
+        Ok(found) => found,
+        Err(failure) => return complain(&failure),
+    };
+    let preview = match send::preview(&git, &series, asked.sign) {
+        Ok(preview) => preview,
+        Err(refusal) => return complain(&Failure::Said(refusal.to_string())),
+    };
+    let told = match report::Preview::of(&series, &preview, asked.sign) {
+        Ok(told) => told,
+        Err(error) => return complain(&error.into()),
+    };
+    let Some(whom) = asked.whom else {
+        return tell(asked.json, || told.json(), told.text());
+    };
+    // Sent from nowhere but the terminal, where what goes out is seen and said so.
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return complain(&Failure::Said(String::from(
+            "sending needs the terminal, to ask first: nothing was sent. `loreroll send` \
+             shows the messages as they would go out, and sends nothing",
+        )));
+    }
+    let step = match send::step(&series, whom, asked.sign) {
+        Ok(step) => step,
+        Err(refusal) => return complain(&Failure::Said(refusal.to_string())),
+    };
+    let goes_to = match whom {
+        Whom::Myself => "you alone",
+        Whom::Everyone => "everyone they are addressed to",
+    };
+    let mut out = io::stdout().lock();
+    let _ = writeln!(
+        out,
+        "{}\n\nThey go to {goes_to}:\n    {}\n\nb4 asks once more before anything leaves.\nSend? [y/N] ",
+        told.listed(),
+        step.shown()
+    );
+    let _ = out.flush();
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "y" {
+        return complain(&Failure::Said(String::from("nothing was sent")));
+    }
+    match action::send(&step, git.environment()) {
+        Ok(Some(0)) => ExitCode::SUCCESS,
+        Ok(status) => complain(&ended_with(&step, status, "")),
+        Err(error) => complain(&error.into()),
+    }
+}
+
+/// The series `branch` names in the repository around the current directory — the one
+/// committed to last when none is — with what b4 says of it when b4 says.
+fn series_at(branch: Option<&str>) -> Result<(Git, Series), Failure> {
+    let git = Git::at(&std::env::current_dir()?)?;
+    let workspace = local::find(&git)?;
+    let mut series = the_series(&workspace, branch)?.clone();
+    let _ = local::ask(&git, &mut series);
+    Ok((git, series))
+}
+
+/// What the steps of the plan said, run one after another where nobody has to answer. A step
+/// that ended with anything but 0 is the failure, in its own words, and nothing runs after it.
+fn ran(plan: &ActionPlan, env: &BTreeMap<OsString, OsString>) -> Result<String, Failure> {
+    let mut said = Vec::new();
+    for step in &plan.steps {
+        let answer = action::execute(step, env)?;
+        let status = answer.status;
+        let words = words_of(&answer);
+        match status {
+            Some(0) => said.push(words),
+            _ => return Err(ended_with(step, status, &words)),
+        }
+    }
+    Ok(said.join("\n"))
+}
+
+/// The step run where the person sees it, an editor: its terminal is where it says all it
+/// has to, and nothing is taken down here. It ended with anything but 0 is the failure.
+fn at_terminal(step: &ActionStep, env: &BTreeMap<OsString, OsString>) -> Result<String, Failure> {
+    match action::in_person(step, env)? {
+        Some(0) => Ok(String::new()),
+        status => Err(ended_with(step, status, "")),
+    }
+}
+
+/// What a program said on its outputs, as it said it.
+fn words_of(answer: &Said) -> String {
+    format!("{}{}", answer.stderr(), answer.stdout())
+        .trim()
+        .to_string()
+}
+
+/// A step that ended with anything but 0, as the failure of the command.
+fn ended_with(step: &ActionStep, status: Option<i32>, words: &str) -> Failure {
+    let how = match status {
+        Some(code) => format!("status {code}"),
+        None => String::from("a signal"),
+    };
+    let words = if words.is_empty() {
+        String::new()
+    } else {
+        format!(":\n{words}")
+    };
+    Failure::Said(format!(
+        "`{}` in {} ended with {how}{words}",
+        step.shown(),
+        step.cwd.display()
+    ))
+}
+
+/// Tells of what came of a command: as one JSON document when asked for, as lines otherwise.
+fn tell(
+    json: bool,
+    document: impl FnOnce() -> serde_json::Result<String>,
+    lines: String,
+) -> ExitCode {
+    if json {
+        match document() {
+            Ok(text) => print(&text),
+            Err(error) => complain(&io::Error::other(error).into()),
+        }
+    } else {
+        show(&lines)
+    }
 }
 
 /// The series on `branch`, or the one committed to last.

@@ -33,7 +33,7 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
-use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
 
 use crate::{Failure, report};
@@ -177,7 +177,9 @@ fn session(
 ) -> Result<Outcome, Failure> {
     // The signals are caught before the terminal is taken: one that lands in between would
     // end the program with the terminal still taken.
-    let mut signals = Signals::new([SIGINT, SIGQUIT, SIGTERM, SIGHUP])?;
+    // The window changing its size is caught for one thing: a caught signal wakes the waiting
+    // for the keys, and the page is drawn at the new size at once.
+    let mut signals = Signals::new([SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGWINCH])?;
     let keys = Keys::of_stdin()?;
     enable_raw_mode()?;
     let _raw = RawMode;
@@ -187,7 +189,7 @@ fn session(
     let signaled = tx.clone();
     thread::spawn(move || {
         for signal in signals.forever() {
-            if signaled.send(Message::Signal(signal)).is_err() {
+            if signal != SIGWINCH && signaled.send(Message::Signal(signal)).is_err() {
                 break;
             }
         }
@@ -240,30 +242,45 @@ fn shown(
         let drawn = terminal.draw(|frame| draw(frame, app));
         let came = keys.came(if waiting { POLL } else { IDLE_POLL });
         // What could not be drawn on a terminal that went is no failure to tell of.
-        if let Err(error) = drawn
-            && !matches!(came, Came::Gone)
-        {
-            return Err(error.into());
+        if !matches!(came, Came::Gone) {
+            drawn?;
         }
-        if matches!(came, Came::Gone) {
-            // The session ends as on a hang-up: it is one, and no signal says so.
-            return Ok(Outcome::Signal(SIGHUP));
-        }
-        if event::poll(Duration::ZERO)? {
-            let event = event::read()?;
-            // What is not a key, a resize or a mouse movement, changes nothing here, and
-            // the worker's news is still looked for after it.
-            if let Event::Key(key) = event
-                && key.kind != KeyEventKind::Release
-                && on_key(app, key) == Action::Quit
-            {
-                return Ok(Outcome::Quit);
-            }
+        // The session ends as on a hang-up when the terminal goes: it is one, and no signal
+        // says so.
+        let ended = match came {
+            Came::Gone => Some(Outcome::Signal(SIGHUP)),
+            Came::Said => answered(app, keys)?,
+            Came::Nothing => None,
+        };
+        if let Some(outcome) = ended {
+            return Ok(outcome);
         }
         if let Some(outcome) = inbox(rx, app)? {
             return Ok(outcome);
         }
     }
+}
+
+/// Answers what crossterm reads of the terminal until nothing is left: one read holds many
+/// keys, a paste. What comes back is how the session ended, when it ended: on a key, or on
+/// the terminal going.
+fn answered(app: &mut App, keys: &Keys) -> Result<Option<Outcome>, Failure> {
+    // The terminal is looked at once more before crossterm is asked each time: it may go
+    // between the waiting and the asking, and crossterm would go round on it without end.
+    // What is left of that is the moment between the looking and crossterm's reading.
+    while !keys.gone() && event::poll(Duration::ZERO)? {
+        let event = event::read()?;
+        // What is not a key, a resize or a mouse movement, changes nothing here, and the
+        // worker's news is still looked for after it.
+        if let Event::Key(key) = event
+            && key.kind != KeyEventKind::Release
+            && on_key(app, key) == Action::Quit
+        {
+            return Ok(Some(Outcome::Quit));
+        }
+    }
+    // The same of a terminal that went while its keys were answered.
+    Ok(keys.gone().then_some(Outcome::Signal(SIGHUP)))
 }
 
 /// What the terminal came to while it was waited on.
@@ -277,8 +294,10 @@ enum Came {
 
 /// The terminal the keys come from, as crossterm reads them: the standard input when it is
 /// a terminal, else `/dev/tty`. It is waited on in place of crossterm, which is asked only
-/// once it has something to say: a terminal that went away is a hang-up crossterm would go
-/// on reading without end, with no signal answered meanwhile.
+/// once the terminal has something to say: crossterm 0.29 goes round without end on a
+/// terminal that went (`UnixInternalEventSource::try_read` asks a read that answers nothing,
+/// again and again), and no signal says of a terminal that is the controlling terminal of no
+/// session.
 struct Keys {
     /// `/dev/tty`, when the standard input is no terminal.
     tty: Option<File>,

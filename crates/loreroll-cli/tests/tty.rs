@@ -290,6 +290,61 @@ fn ctrl_c_on_the_keyboard_closes_the_thread() {
 }
 
 #[test]
+fn keys_said_together_are_all_answered() {
+    let (_dir, mut session) = started();
+    // One write of the keyboard holds them all, as a paste does: so does one read.
+    session.press(b"jjjjq");
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert_eq!(
+        ended.code, 0,
+        "the last key is answered though the terminal said nothing more"
+    );
+    assert!(ended.shown.trim_end().ends_with(LEAVES_THE_SCREEN));
+    assert!(ended.terminal_is_as_it_was);
+}
+
+#[test]
+fn a_window_that_changes_its_size_is_drawn_again_and_ends_nothing() {
+    let (_dir, mut session) = started();
+    let narrow = 60;
+    assert!(
+        screen(&session)
+            .lines()
+            .any(|line| line.chars().count() > narrow),
+        "the page is drawn wider than the window is made:\n{}",
+        screen(&session)
+    );
+
+    session
+        .master
+        .resize(PtySize {
+            rows: 24,
+            cols: narrow as u16,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("the window is made narrower");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && screen(&session)
+            .lines()
+            .any(|line| line.chars().count() > narrow)
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let drawn = screen(&session);
+    assert!(
+        drawn.contains("comment.") && drawn.lines().all(|line| line.chars().count() <= narrow),
+        "the page is drawn again for the narrower window, with no key said:\n{drawn}"
+    );
+
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert_eq!(ended.code, 0, "a resize ends nothing");
+    assert!(ended.terminal_is_as_it_was);
+}
+
+#[test]
 fn a_signal_ends_the_thread_with_its_number_and_leaves_the_terminal_as_it_was() {
     for (signal, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
         let (_dir, session) = started();
@@ -395,8 +450,48 @@ fn a_terminal_that_goes_unsaid_ends_the_thread_as_a_hang_up_does() {
     // Whoever showed the terminal closed it. No hang-up reaches the interface: the terminal
     // is the controlling one of no session.
     drop(terminal);
+    assert_eq!(
+        ended_left_alone(&mut child),
+        Some(129),
+        "the interface ends with the number of a hang-up, and is not left running"
+    );
+}
+
+#[test]
+fn a_terminal_that_goes_once_keys_were_answered_ends_the_thread_as_a_hang_up_does() {
+    let (_dir, path) = thread_on_disk();
+    let path = path.to_str().expect("text");
+    let (mut terminal, mut child) = on_a_terminal_of_ours(&["open", "--file", path]);
+    // The page is waited for first: a key said before the terminal is taken is kept by the
+    // terminal, and answered by no one.
+    let subject = "frobnicator: check the return value";
+    assert!(
+        said_until(&terminal, subject).contains(subject),
+        "the thread is on the terminal"
+    );
+    terminal.write_all(b"?").expect("the key is said");
+    // What is drawn comes word by word, with the terminal's codes between: a word the help
+    // alone has is looked for.
+    let said = said_until(&terminal, "PgDn");
+    assert!(
+        said.contains("PgDn"),
+        "the keys are answered on the terminal:\n{}",
+        said.chars().filter(|c| !c.is_control()).collect::<String>()
+    );
+
+    drop(terminal);
+    assert_eq!(
+        ended_left_alone(&mut child),
+        Some(129),
+        "the interface ends with the number of a hang-up, and is not left running"
+    );
+}
+
+/// How the interface ended within ten seconds of being left alone: its exit code when it
+/// ended on its own, and nothing when it had to be made to.
+fn ended_left_alone(child: &mut std::process::Child) -> Option<i32> {
     let deadline = Instant::now() + Duration::from_secs(10);
-    let ended = loop {
+    loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.code(),
             Ok(None) if Instant::now() < deadline => {
@@ -408,13 +503,7 @@ fn a_terminal_that_goes_unsaid_ends_the_thread_as_a_hang_up_does() {
                 break None;
             }
         }
-    };
-
-    assert_eq!(
-        ended,
-        Some(129),
-        "the interface ends with the number of a hang-up, and is not left running"
-    );
+    }
 }
 
 #[test]

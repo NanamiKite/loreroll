@@ -131,6 +131,16 @@ impl Git {
         Cover::read(commit, &message)
     }
 
+    /// The letter of the cover commit as b4 edits it: the message down to its tracking, with
+    /// the notes b4 shows while it is edited in it.
+    pub(crate) fn letter(&self, commit: &str) -> Result<String, Error> {
+        let message = text(self.output(&["show", "-s", "--format=%B", commit])?);
+        Ok(message
+            .split_once(TRACKING)
+            .map_or(message.as_str(), |(letter, _)| letter)
+            .to_string())
+    }
+
     /// The commits of `range`, oldest first.
     pub fn commits(&self, range: &str) -> Result<Vec<Commit>, Error> {
         let asked = self.output(&[

@@ -12,8 +12,9 @@
 //! reply belongs to. [`git`] asks the repository what it holds, [`b4`] asks for what only b4
 //! knows of it, [`local`] finds the series b4 keeps on its branches, and [`project`] places a
 //! version's comments against the series as the branch holds it now. [`preflight`] has b4
-//! check the patches before they are sent and names how a finding is fixed by hand, with the
-//! editor [`editor`] names, and [`action`] runs what a plan says.
+//! check the patches before they are sent and names how a finding is fixed by hand, [`cover`]
+//! reads and changes whom the cover letter names, and [`action`] runs what a plan says, with
+//! the editor [`editor`] names.
 //!
 //! Two numbers version what comes out. [`SCHEMA_VERSION`] changes when the JSON shape changes;
 //! within one schema version only additive changes are made. [`ENGINE_REVISION`] changes when
@@ -34,6 +35,7 @@ pub mod action;
 pub mod anchor;
 pub mod b4;
 pub mod checks;
+pub mod cover;
 pub mod diff;
 pub mod editor;
 pub mod git;

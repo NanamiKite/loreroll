@@ -27,6 +27,12 @@ const EXE: &str = env!("CARGO_BIN_EXE_loreroll");
 /// What a terminal is told when a program enters its alternate screen, and when it leaves.
 const ENTERS_THE_SCREEN: &str = "\x1b[?1049h";
 const LEAVES_THE_SCREEN: &str = "\x1b[?1049l";
+/// What a terminal is told each time the page is drawn, whatever the page says: its cursor is
+/// hidden for it.
+const HIDES_THE_CURSOR: &str = "\x1b[?25l";
+/// The longest a turn waits for keys is half a second. A turn woken by the window comes in
+/// milliseconds; one woken by time comes when that wait ran out.
+const HALF_OF_THE_LONGEST_WAIT: Duration = Duration::from_millis(250);
 
 /// A thread on disk, for the interface to open.
 #[allow(clippy::expect_used)]
@@ -304,17 +310,31 @@ fn keys_said_together_are_all_answered() {
 }
 
 #[test]
-fn a_window_that_changes_its_size_is_drawn_again_and_ends_nothing() {
+fn a_window_that_changes_its_size_is_drawn_again_at_once_and_ends_nothing() {
     let (_dir, mut session) = started();
     let narrow = 60;
+    let wider = |page: &str| page.lines().any(|line| line.chars().count() > narrow);
     assert!(
-        screen(&session)
-            .lines()
-            .any(|line| line.chars().count() > narrow),
+        wider(&screen(&session)),
         "the page is drawn wider than the window is made:\n{}",
         screen(&session)
     );
+    let turns = |session: &Session| {
+        session
+            .shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .matches(HIDES_THE_CURSOR)
+            .count()
+    };
 
+    // The window is changed right after a turn drew the page: the wait for keys that turn
+    // then sits out only just began.
+    let before = turns(&session);
+    while turns(&session) == before {
+        thread::sleep(Duration::from_millis(2));
+    }
+    let drawn = turns(&session);
     session
         .master
         .resize(PtySize {
@@ -324,18 +344,27 @@ fn a_window_that_changes_its_size_is_drawn_again_and_ends_nothing() {
             pixel_height: 0,
         })
         .expect("the window is made narrower");
+    let changed = Instant::now();
+    while turns(&session) == drawn && changed.elapsed() < HALF_OF_THE_LONGEST_WAIT {
+        thread::sleep(Duration::from_millis(2));
+    }
+    let woken = changed.elapsed();
+
+    // What a turn draws reaches the terminal in parts: the page is waited for, the turn was
+    // not.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline
-        && screen(&session)
-            .lines()
-            .any(|line| line.chars().count() > narrow)
-    {
+    while Instant::now() < deadline && wider(&screen(&session)) {
         thread::sleep(Duration::from_millis(20));
     }
-    let drawn = screen(&session);
+    let page = screen(&session);
     assert!(
-        drawn.contains("comment.") && drawn.lines().all(|line| line.chars().count() <= narrow),
-        "the page is drawn again for the narrower window, with no key said:\n{drawn}"
+        turns(&session) > drawn
+            && woken < HALF_OF_THE_LONGEST_WAIT
+            && !wider(&page)
+            && page.contains("comment."),
+        "the page is drawn for the narrower window at once, with no key said: {} turns in {} ms:\n{page}",
+        turns(&session) - drawn,
+        woken.as_millis()
     );
 
     session.press(b"q");

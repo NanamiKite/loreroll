@@ -1,5 +1,5 @@
 //! The terminal interface. A session leaves the terminal as it found it, however it ends: on
-//! a key, on a signal, when the terminal goes, or on a panic.
+//! a key, on a signal, or on a panic. When the terminal goes, the session ends with it.
 
 mod bench;
 pub mod render;
@@ -10,6 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal};
 use std::panic;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -34,6 +35,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
+use signal_hook::flag;
 use signal_hook::iterator::Signals;
 
 use crate::{Failure, report};
@@ -177,9 +179,7 @@ fn session(
 ) -> Result<Outcome, Failure> {
     // The signals are caught before the terminal is taken: one that lands in between would
     // end the program with the terminal still taken.
-    // The window changing its size is caught for one thing: a caught signal wakes the waiting
-    // for the keys, and the page is drawn at the new size at once.
-    let mut signals = Signals::new([SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGWINCH])?;
+    let mut signals = Signals::new([SIGINT, SIGQUIT, SIGTERM, SIGHUP])?;
     let keys = Keys::of_stdin()?;
     enable_raw_mode()?;
     let _raw = RawMode;
@@ -189,7 +189,7 @@ fn session(
     let signaled = tx.clone();
     thread::spawn(move || {
         for signal in signals.forever() {
-            if signal != SIGWINCH && signaled.send(Message::Signal(signal)).is_err() {
+            if signaled.send(Message::Signal(signal)).is_err() {
                 break;
             }
         }
@@ -301,21 +301,34 @@ enum Came {
 struct Keys {
     /// `/dev/tty`, when the standard input is no terminal.
     tty: Option<File>,
+    /// Whether the window changed its size since the page was last drawn for it.
+    resized: Arc<AtomicBool>,
 }
 
 impl Keys {
     fn of_stdin() -> io::Result<Self> {
-        if io::stdin().is_terminal() {
-            return Ok(Self { tty: None });
-        }
-        let tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
-        Ok(Self { tty: Some(tty) })
+        // The window changing its size is a flag, and not one of the signals read as messages:
+        // a message is taken by whoever reads it first, and the waiting for the keys is to
+        // see every one of them.
+        let resized = Arc::new(AtomicBool::new(false));
+        flag::register(SIGWINCH, Arc::clone(&resized))?;
+        let tty = if io::stdin().is_terminal() {
+            None
+        } else {
+            Some(OpenOptions::new().read(true).write(true).open("/dev/tty")?)
+        };
+        Ok(Self { tty, resized })
     }
 
     /// Waits for the terminal for at most `wait`.
     fn came(&self, wait: Duration) -> Came {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
+        // The window changed its size since the last turn: the page is drawn for it now. The
+        // signal wakes a waiting it lands in, and is kept for one it lands out of.
+        if self.resized.swap(false, Ordering::Relaxed) {
+            return Came::Nothing;
+        }
         let gone = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
         let stdin = io::stdin();
         let mut terminal = [match &self.tty {

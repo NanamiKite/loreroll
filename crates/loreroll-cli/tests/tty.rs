@@ -1198,7 +1198,7 @@ fn a_finding_is_fixed_in_the_editor_at_its_line_and_the_checker_is_asked_again()
         screen(&session)
     );
     assert!(
-        session.shows("loreroll: fold what the editor left"),
+        session.shows("loreroll: fold what the editor changed"),
         "the terminal is told what is done to the branch meanwhile"
     );
     let saw = std::fs::read_to_string(notes.path().join("saw"))

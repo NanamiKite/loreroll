@@ -2,6 +2,7 @@
 //! changed — by hand in the editor, or as marked.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -42,16 +43,26 @@ impl Tag {
 /// The recipients the cover letter of the series names, as it goes out: the `To:` and `Cc:`
 /// among the trailers of its last paragraph, where b4 and every mailing list read them.
 pub fn recipients(series: &Series) -> Vec<Recipient> {
-    let last = series
-        .cover
-        .lines
-        .iter()
-        .rposition(|line| line.trim().is_empty())
-        .map_or(0, |at| at + 1);
-    series.cover.lines[last..]
+    let lines: Vec<&str> = series.cover.lines.iter().map(String::as_str).collect();
+    lines[trailer_block(&lines)]
         .iter()
         .filter_map(|line| recipient_in(line))
         .collect()
+}
+
+/// Where the trailer block of a letter is among its lines: its last paragraph that says
+/// anything, where b4 and every mailing list read whom it goes to. Empty lines after it — the
+/// letter as b4 edits it ends with them, before its tracking — are of no paragraph.
+fn trailer_block(lines: &[&str]) -> Range<usize> {
+    let end = lines
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map_or(0, |at| at + 1);
+    let from = lines[..end]
+        .iter()
+        .rposition(|line| line.trim().is_empty())
+        .map_or(0, |at| at + 1);
+    from..end
 }
 
 /// The recipient a line of the letter names, when it is a `To:` or a `Cc:`.
@@ -107,39 +118,54 @@ pub struct Draft {
 /// its recipients, and no other. Everything else in it stays as it is, the notes b4 shows
 /// while it is edited included.
 pub fn draft(git: &Git, series: &Series, kept: &[bool]) -> Result<Draft, Error> {
-    let named = recipients(series);
-    if kept.len() != named.len() {
-        return Err(Error::Branch {
-            branch: series.branch.clone(),
-            message: format!(
-                "names {} recipients, and {} were answered for",
-                named.len(),
-                kept.len()
-            ),
-        });
-    }
-    let dropped: Vec<Recipient> = named
-        .iter()
-        .zip(kept)
-        .filter(|(_, kept)| !**kept)
-        .map(|(recipient, _)| recipient.clone())
-        .collect();
     let letter = git.letter(&series.cover.commit)?;
-    let lines: Vec<&str> = letter
-        .lines()
-        .filter(|line| !recipient_in(line).is_some_and(|found| dropped.contains(&found)))
-        .collect();
+    let as_marked = marked(&letter, kept).map_err(|message| Error::Branch {
+        branch: series.branch.clone(),
+        message,
+    })?;
     let held = tempfile::tempdir().map_err(|error| Error::Io {
         context: String::from("a place for the cover letter as it is to be"),
         source: error,
     })?;
     let file = held.path().join("cover");
-    // As b4 hands the letter over, nothing follows its last word: b4 sees when nothing changed.
-    std::fs::write(&file, lines.join("\n").trim_end()).map_err(|error| Error::Io {
+    std::fs::write(&file, as_marked).map_err(|error| Error::Io {
         context: String::from("writing the cover letter as it is to be"),
         source: error,
     })?;
     Ok(Draft { kept: held, file })
+}
+
+/// The letter with the recipients `kept` answers for by place, and no other line changed: one
+/// named twice goes from the place not kept and stays in the other. As b4 hands the letter
+/// over, nothing follows its last word: b4 sees when nothing changed. `Err` when `kept` does
+/// not answer for each recipient the letter names.
+fn marked(letter: &str, kept: &[bool]) -> Result<String, String> {
+    let lines: Vec<&str> = letter.lines().collect();
+    let places: Vec<usize> = trailer_block(&lines)
+        .filter(|at| recipient_in(lines[*at]).is_some())
+        .collect();
+    if places.len() != kept.len() {
+        return Err(format!(
+            "names {} recipients, and {} were answered for",
+            places.len(),
+            kept.len()
+        ));
+    }
+    let dropped: Vec<usize> = places
+        .iter()
+        .zip(kept)
+        .filter(|(_, kept)| !**kept)
+        .map(|(at, _)| *at)
+        .collect();
+    Ok(lines
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| !dropped.contains(at))
+        .map(|(_, line)| *line)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_string())
 }
 
 impl Draft {
@@ -256,6 +282,64 @@ mod tests {
         // A paragraph of prose after them is no trailer block.
         assert!(recipients(&series(&["To: Alice <alice@example.org>", "", "Thanks."])).is_empty());
         assert!(recipients(&series(&[])).is_empty());
+    }
+
+    #[test]
+    fn a_recipient_named_twice_goes_where_not_kept_and_stays_where_kept() {
+        let letter = [
+            "probe: a series",
+            "",
+            "The series does a thing.",
+            "",
+            "Cc: List <list@example.org>",
+            "",
+            "To: Alice <alice@example.org>",
+            "Cc: List <list@example.org>",
+            "To: Alice <alice@example.org>",
+            "Signed-off-by: Probe <probe@example.org>",
+        ]
+        .join("\n");
+        let mut named = series(&[]);
+        named.cover.lines = letter.split('\n').map(str::to_string).collect();
+        assert_eq!(
+            recipients(&named),
+            vec![
+                to("Alice <alice@example.org>"),
+                cc("List <list@example.org>"),
+                to("Alice <alice@example.org>"),
+            ]
+        );
+
+        // The third goes and the first stays; what the body says stays too.
+        assert_eq!(
+            marked(&letter, &[true, true, false]).expect("each is answered for"),
+            "probe: a series\n\
+             \n\
+             The series does a thing.\n\
+             \n\
+             Cc: List <list@example.org>\n\
+             \n\
+             To: Alice <alice@example.org>\n\
+             Cc: List <list@example.org>\n\
+             Signed-off-by: Probe <probe@example.org>"
+        );
+        // The first goes and the third stays.
+        assert_eq!(
+            marked(&letter, &[false, true, true]).expect("each is answered for"),
+            "probe: a series\n\
+             \n\
+             The series does a thing.\n\
+             \n\
+             Cc: List <list@example.org>\n\
+             \n\
+             Cc: List <list@example.org>\n\
+             To: Alice <alice@example.org>\n\
+             Signed-off-by: Probe <probe@example.org>"
+        );
+        assert_eq!(
+            marked(&letter, &[true]).expect_err("two are not answered for"),
+            "names 3 recipients, and 1 were answered for"
+        );
     }
 
     #[test]

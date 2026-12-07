@@ -130,9 +130,12 @@ impl Held {
         self.repo.git(&["log", "--format=%s", "-4", "b4/probe"])
     }
 
-    /// Whether the branch is checked out again, with nothing left in the work tree.
+    /// Whether the branch is checked out again, with nothing left in the work tree that its
+    /// commits track.
     fn back_on_the_branch(&self) -> bool {
-        let status = self.repo.git(&["status", "--short", "--branch"]);
+        let status = self
+            .repo
+            .git(&["status", "--short", "--branch", "--untracked-files=no"]);
         status == "## b4/probe"
     }
 }
@@ -317,13 +320,10 @@ fn a_patch_is_not_stopped_at_for_a_finding_that_opens_nothing_or_while_something
         "b4/probe: has no patch number 9"
     );
 
-    // A file not tracked is not committed either: left there, it would end up in the patch.
+    // A file no commit tracks is nobody's to fold: it stops nothing, and is left as it is.
     held.repo.write("notes.txt", "scratch\n");
-    let refused = stop_at(&held.series, 0).expect_err("something is uncommitted");
-    assert!(
-        matches!(&refused, NotStopped::Dirty(what) if what == "notes.txt"),
-        "{refused}"
-    );
+    stop_at(&held.series, 0).expect("a file no commit tracks stops nothing");
+    // What is staged, though, would end up in the patch.
     held.repo.git(&["add", "notes.txt"]);
     let refused = stop_at(&held.series, 0).expect_err("something is staged");
     assert!(
@@ -370,15 +370,25 @@ fn what_the_editor_leaves_is_folded_into_the_patch_and_the_rest_put_back_on_top(
         held.repo.git(&["status", "--short", "--branch"])
     );
     held.repo.write("a.c", FIXED);
+    // The editor leaves a backup of its own behind: no commit tracks it, and it is not
+    // folded in.
+    held.repo.write("a.c~", DECLARED);
 
     let resume = fix.resume(&git).expect("the plan is made");
     assert!(resume.needs_confirm());
+    assert!(
+        resume
+            .title
+            .ends_with("; left as found, tracked by no commit: a.c~"),
+        "{}",
+        resume.title
+    );
     let steps: Vec<&[String]> = resume
         .steps
         .iter()
         .map(|step| step.argv.as_slice())
         .collect();
-    assert_eq!(steps[0], ["git", "add", "--all"]);
+    assert_eq!(steps[0], ["git", "add", "--update"]);
     assert_eq!(
         steps[1],
         ["git", "commit", "--quiet", "--amend", "--no-edit"]
@@ -418,6 +428,14 @@ fn what_the_editor_leaves_is_folded_into_the_patch_and_the_rest_put_back_on_top(
         .map(|file| file.trim_end().to_string())
     );
     assert!(!held.series.dirty);
+    // The backup is where the editor left it, in no patch, and makes the series no dirtier.
+    assert_eq!(
+        held.repo
+            .git(&["ls-files", "--others", "--exclude-standard"]),
+        "a.c~"
+    );
+    assert_eq!(held.repo.git(&["ls-files", "a.c~"]), "");
+    std::fs::remove_file(held.repo.path().join("a.c~")).expect("the backup is cleared away");
 
     // The last patch needs nothing put back on top of it.
     let fix = preflight::stop_at(
@@ -481,8 +499,15 @@ fn with_nothing_left_the_branch_is_checked_out_again_as_it_was() {
 
     action::execute(&fix.stop, git.environment()).expect("git runs");
     assert!(!held.back_on_the_branch());
+    // The editor changed nothing and left a backup of its own: nothing is folded, and the
+    // backup stays.
+    held.repo.write("a.c~", "a backup\n");
 
     let resume = fix.resume(&git).expect("the plan is made");
+    assert_eq!(
+        resume.title,
+        "back to `b4/probe`, the patch as it was; left as found, tracked by no commit: a.c~"
+    );
     assert_eq!(
         resume
             .steps
@@ -505,6 +530,10 @@ fn with_nothing_left_the_branch_is_checked_out_again_as_it_was() {
     let back = the_series(&held.repo);
     assert_eq!(back.tip, tip);
     assert!(held.back_on_the_branch());
+    assert!(
+        held.repo.path().join("a.c~").exists(),
+        "the backup stays where the editor left it"
+    );
 }
 
 #[test]

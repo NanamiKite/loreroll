@@ -1782,7 +1782,7 @@ impl App {
     }
 
     /// Opens the finding under the mark in the editor, at its line. The patch is stopped at
-    /// first, as the checker saw it; what the editor leaves is folded into it once the editor
+    /// first, as the checker saw it; what the editor changes in it is folded in once the editor
     /// is done.
     fn fix_finding(&mut self) -> Action {
         if !self.out.is_empty() {

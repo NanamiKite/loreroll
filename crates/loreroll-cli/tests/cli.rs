@@ -1239,6 +1239,72 @@ printf '\\nCc: Dev <dev@example.org>\\n' >> \"$file\"
 }
 
 #[test]
+fn a_persons_exported_git_configuration_stays_whole_under_the_editors_takeover() {
+    if !has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let repo = repo(COVER_UNSENT, true);
+    checkout(repo.path(), "b4/probe");
+    git(
+        repo.path(),
+        &[
+            "config",
+            "b4.send-series-to",
+            "Series List <series@example.org>",
+        ],
+    );
+    // The editor writes down what git tells it of three settings: two of the person's,
+    // exported as git takes them, and the editor's own, as loreroll hands it to b4. The
+    // person's are of loreroll's own section: b4 goes by the person's address in saying whose
+    // series it is.
+    let stand_in = tempfile::tempdir().expect("a place for the editor");
+    let script = stand_in.path().join("editor");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh
+# Stands in for the editor: says what git tells it of three settings, and names whom the letter copies.
+for file; do :; done
+{{ git config --get loreroll.persons-own || true; git config --get loreroll.persons-other || true; git config --get core.editor || true; }} > '{}/heard'
+printf '\\nCc: Dev <dev@example.org>\\n' >> \"$file\"
+",
+            stand_in.path().display()
+        ),
+    )
+    .expect("the editor is written");
+    executable(&script);
+    let home = tempfile::tempdir().expect("a home");
+    let mut exported = kept_away(home.path());
+    exported.push((String::from("EDITOR"), script.display().to_string()));
+    exported.extend(
+        [
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "loreroll.persons-own"),
+            ("GIT_CONFIG_VALUE_0", "kept"),
+            ("GIT_CONFIG_KEY_1", "loreroll.persons-other"),
+            ("GIT_CONFIG_VALUE_1", "kept too"),
+        ]
+        .map(|(name, value)| (String::from(name), String::from(value))),
+    );
+    let env = within(&exported);
+
+    let edited = run_from(repo.path(), &["edit-cover", "--edit"], &[], &env);
+    assert!(edited.status.success(), "{}", text(&edited.stderr));
+    assert!(
+        text(&edited.stdout).contains("Cc: Dev <dev@example.org>"),
+        "the letter is as the editor left it: {}",
+        text(&edited.stdout)
+    );
+
+    // The person's two entries are where b4 and the editor find them, and the editor's own
+    // comes last: it is the one in force.
+    let heard =
+        std::fs::read_to_string(stand_in.path().join("heard")).expect("the editor heard git");
+    assert_eq!(heard, format!("kept\nkept too\n{}\n", script.display()));
+}
+
+#[test]
 fn what_would_go_out_is_shown_and_nothing_is_sent_but_where_the_terminal_says_so() {
     if !has(&["b4", "--version"]) {
         eprintln!("b4 is not installed here: nothing to ask of it");

@@ -2,6 +2,7 @@
 //! only where the person can answer, through [`send`].
 
 use std::collections::BTreeMap;
+use std::env;
 use std::ffi::{OsStr, OsString};
 use std::process::Stdio;
 use std::time::Duration;
@@ -165,24 +166,30 @@ fn named(step: &ActionStep) -> Result<(&str, Vec<&str>), Error> {
 
 /// What the step runs with in its environment: what the caller gives every program, and what
 /// the step adds over it. Git's configuration comes counted through the environment, and a
-/// step that sets some of its own adds to what the caller gives — a person's `GIT_CONFIG_*`
-/// exported is kept whole: the step's entries are numbered past the caller's, and the two
-/// counts are summed. Git goes by the entry numbered last, so the step's setting is the one
-/// in force.
+/// step that sets some of its own adds to what is there already — the `GIT_CONFIG_*` a person
+/// exported, which the program starts with as the process has it, or the caller's where it
+/// sets a count: the step's entries are numbered past those, and the counts are summed. Git
+/// goes by the entry numbered last, so the step's setting is the one in force.
 fn environment(
     given: &BTreeMap<OsString, OsString>,
     step: &ActionStep,
 ) -> BTreeMap<OsString, OsString> {
-    let theirs = given
+    let counted = given
         .get(OsStr::new("GIT_CONFIG_COUNT"))
-        .and_then(|count| count.to_str())
-        .and_then(|count| count.parse::<usize>().ok())
-        .unwrap_or(0);
-    let added = step
-        .env
-        .get("GIT_CONFIG_COUNT")
-        .and_then(|count| count.parse::<usize>().ok())
-        .unwrap_or(0);
+        .cloned()
+        .or_else(|| env::var_os("GIT_CONFIG_COUNT"));
+    surroundings(counted.as_deref(), given, step)
+}
+
+/// [`environment`] for a program that starts with git configuration in `counted` entries of
+/// the environment, before any the step sets: `None` when it starts with none.
+fn surroundings(
+    counted: Option<&OsStr>,
+    given: &BTreeMap<OsString, OsString>,
+    step: &ActionStep,
+) -> BTreeMap<OsString, OsString> {
+    let theirs = entries(counted);
+    let added = entries(step.env.get("GIT_CONFIG_COUNT").map(OsStr::new));
     given
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
@@ -194,7 +201,7 @@ fn environment(
                 Some((kind @ ("KEY" | "VALUE"), at)) if theirs > 0 => {
                     at.parse::<usize>().map_or_else(
                         |_| name.clone(),
-                        |at| format!("GIT_CONFIG_{kind}_{}", at + theirs),
+                        |at| format!("GIT_CONFIG_{kind}_{}", at.saturating_add(theirs)),
                     )
                 }
                 _ => name.clone(),
@@ -204,10 +211,21 @@ fn environment(
         .chain((added > 0).then(|| {
             (
                 OsString::from("GIT_CONFIG_COUNT"),
-                OsString::from((theirs + added).to_string()),
+                OsString::from(theirs.saturating_add(added).to_string()),
             )
         }))
         .collect()
+}
+
+/// How many entries of git configuration a `GIT_CONFIG_COUNT` of `count` names. What git
+/// would refuse — not a number, or more than an int holds — names none: there is nothing
+/// there to keep.
+fn entries(count: Option<&OsStr>) -> usize {
+    count
+        .and_then(|count| count.to_str())
+        .and_then(|count| count.parse::<usize>().ok())
+        .filter(|count| *count <= i32::MAX as usize)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -321,6 +339,64 @@ mod tests {
         // Git goes by the entry numbered last: the step's setting is the one in force.
         let said = execute(&asked, &given).expect("git runs");
         assert_eq!(said.stdout(), "the step's own\n");
+    }
+
+    #[test]
+    fn a_persons_exported_git_configuration_stays_whole_under_a_steps_own() {
+        let exported = [
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "user.email"),
+            ("GIT_CONFIG_VALUE_0", "ada@example.org"),
+            ("GIT_CONFIG_KEY_1", "user.name"),
+            ("GIT_CONFIG_VALUE_1", "Ada Lovelace"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ];
+        let asked = step(&["git", "config", "--get", "core.editor"], None)
+            .with_git_config("core.editor", "the step's own");
+
+        let added = surroundings(Some(OsStr::new("2")), &BTreeMap::new(), &asked);
+        assert_eq!(
+            added.get(OsStr::new("GIT_CONFIG_COUNT")),
+            Some(&OsString::from("3"))
+        );
+        assert_eq!(
+            added.get(OsStr::new("GIT_CONFIG_KEY_0")),
+            None,
+            "no entry of the person's is written over"
+        );
+        assert_eq!(
+            added.get(OsStr::new("GIT_CONFIG_KEY_2")),
+            Some(&OsString::from("core.editor"))
+        );
+
+        // As the program runs: from what the person exported, with the step's additions over
+        // it. Git goes by the entry numbered last, and the person's others stand.
+        let git_says = |setting: &str| {
+            let output = std::process::Command::new("git")
+                .args(["config", "--get", setting])
+                .env_clear()
+                .envs(exported)
+                .envs(&added)
+                .output()
+                .expect("git runs");
+            assert!(output.status.success(), "git says nothing of {setting}");
+            String::from_utf8(output.stdout).expect("text")
+        };
+        assert_eq!(git_says("core.editor"), "the step's own\n");
+        assert_eq!(git_says("user.email"), "ada@example.org\n");
+        assert_eq!(git_says("user.name"), "Ada Lovelace\n");
+
+        // A count git refuses leaves nothing to keep: the step's entries stand as they are.
+        let added = surroundings(Some(OsStr::new("many")), &BTreeMap::new(), &asked);
+        assert_eq!(
+            added.get(OsStr::new("GIT_CONFIG_COUNT")),
+            Some(&OsString::from("1"))
+        );
+        assert_eq!(
+            added.get(OsStr::new("GIT_CONFIG_KEY_0")),
+            Some(&OsString::from("core.editor"))
+        );
     }
 
     #[test]

@@ -462,7 +462,7 @@ When the trailers could not be collected, nothing is printed as JSON: the exit c
 | `1` | The trailers could not be collected: no series is on the branch named, the series sent nothing, or `b4` refused to look or to add. One sentence is on stderr, with `--json` too. |
 | `1` | The state file could not be opened, or the platform has no cache directory or state directory. Every command that needs one ends so before it asks `git`, `b4` or the archive for anything; `open` from a file or from stdin, `--help` and `--version` are not touched. One sentence is on stderr, with `--json` too; `open --json` prints a `state` document instead. |
 | `2` | The command line made no sense (`--json` for the workbench, a thread for `status`), or the thread was to be read from the terminal itself. The reason is on stderr, with the help in the first case and with `--json` too. |
-| `128 + N` | Signal `N` ended the interface: `130` for `SIGINT`, `143` for `SIGTERM`. |
+| `128 + N` | Signal `N` ended the interface: `130` for `SIGINT`, `143` for `SIGTERM`. The interface also ends with `129` when the terminal it is drawn on goes away and no hang-up signal reaches the program. |
 
 ## The archive
 

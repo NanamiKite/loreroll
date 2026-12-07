@@ -288,3 +288,35 @@ fn a_series_is_sent_only_where_it_stands_as_it_stood_when_its_messages_were_writ
         ))
     );
 }
+
+#[test]
+fn a_series_stands_only_where_its_work_tree_has_its_branch_checked_out_still() {
+    let held = held();
+    let series = the_series(&held);
+    let stood = send::Standing::of(&held.opened(), &series)
+        .expect("the branch is checked out, without changes not committed");
+
+    // Another branch, with a series of its own on it: b4 sends whichever branch the work tree
+    // has checked out, so the work tree being on it is no standing of this one, with the
+    // branch as it was and nothing uncommitted.
+    held.git(&["checkout", "-q", "-b", "b4/another"]);
+    held.commit("probe: another series");
+    held.git(&["checkout", "-q", "b4/probe"]);
+    assert_eq!(stood.stands(&held.opened()), Ok(()), "back on the branch");
+    held.git(&["checkout", "-q", "b4/another"]);
+    assert_eq!(
+        stood.stands(&held.opened()),
+        Err(String::from(
+            "the work tree has `b4/another` checked out since b4 wrote the messages out, and not `b4/probe`"
+        ))
+    );
+
+    // Detached at the very commit of the branch: on no branch.
+    held.git(&["checkout", "-q", "--detach", "b4/probe"]);
+    assert_eq!(
+        stood.stands(&held.opened()),
+        Err(String::from(
+            "the work tree has no branch checked out since b4 wrote the messages out: HEAD is detached"
+        ))
+    );
+}

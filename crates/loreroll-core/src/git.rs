@@ -258,6 +258,44 @@ impl Git {
         .map(|asked| !asked.is_empty())
     }
 
+    /// The ref HEAD of the work tree at `dir` points at, as git names it: `None` when HEAD
+    /// is detached there.
+    pub(crate) fn head_ref(&self, dir: &Path) -> Result<Option<String>, Error> {
+        // A detached HEAD is no symbolic ref, with status 1.
+        match run(
+            "git",
+            &["symbolic-ref", "--quiet", "HEAD"],
+            dir,
+            &self.env,
+            PATIENCE,
+        ) {
+            Ok(said) => Ok(Some(text(said).trim_end().to_string())),
+            Err(Error::Command {
+                status: Some(1), ..
+            }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The commit HEAD of the work tree at `dir` is at. `None` when it is at none: the
+    /// branch there has no commit yet.
+    pub(crate) fn head_at(&self, dir: &Path) -> Result<Option<String>, Error> {
+        // Asked of a HEAD that is no commit, git says nothing and ends with 1.
+        match run(
+            "git",
+            &["rev-parse", "--verify", "--quiet", "HEAD", "--"],
+            dir,
+            &self.env,
+            PATIENCE,
+        ) {
+            Ok(said) => Ok(Some(text(said).trim_end().to_string())),
+            Err(Error::Command {
+                status: Some(1), ..
+            }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The branches that have a commit carrying b4's tracking in the last year of their
     /// history: the ones b4 may manage.
     pub(crate) fn managed(&self) -> Result<Vec<String>, Error> {

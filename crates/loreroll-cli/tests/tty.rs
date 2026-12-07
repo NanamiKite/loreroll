@@ -1764,6 +1764,49 @@ fn sending_is_asked_of_the_terminal_first_and_b4_asks_once_more() {
     );
 }
 
+/// What git says of `args`, run in the repository as from another terminal while the command
+/// waits: refused by nothing.
+#[allow(clippy::expect_used)]
+fn said_outside(repo: &Path, args: &[&str]) {
+    let said = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("git runs");
+    assert!(
+        said.status.success(),
+        "git {} was refused: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&said.stderr)
+    );
+}
+
+/// How a session of `send` ends with nothing sent, saying `why`: the command's own refusal,
+/// the exit code 1, b4 asked to send nothing, no version tagged and what was written out
+/// gone. Should the command let b4 come to its own question, that is answered with a break:
+/// the assertions fail then, and nothing is sent all the same.
+#[allow(clippy::expect_used)]
+fn nothing_sent(mut session: Session, repo: &Path, scratch: &TempDir, why: &str) {
+    if session.ends_or_shows(Duration::from_secs(20), "Ctrl-C to abort") {
+        session.press(b"\x03");
+    }
+    let ended = session.end(&format!("nothing was sent: {why}"));
+    assert_eq!(ended.code, 1, "{}", ended.shown);
+    assert!(
+        !ended.shown.contains("Ctrl-C to abort"),
+        "b4 was asked to send nothing:\n{}",
+        ended.shown
+    );
+    assert!(ended.terminal_is_as_it_was);
+    assert!(versions_sent(repo).is_empty(), "no version was sent");
+    assert!(
+        nothing_left(scratch),
+        "what was written out goes with the command that wrote it"
+    );
+}
+
 #[test]
 fn nothing_is_sent_for_a_series_that_moved_on_while_the_question_stood() {
     if !repository::has(&["b4", "--version"]) {
@@ -1771,41 +1814,6 @@ fn nothing_is_sent_for_a_series_that_moved_on_while_the_question_stood() {
         return;
     }
     let (repo, _home, scratch, surroundings) = about_to_send();
-    let outside = |args: &[&str]| {
-        let said = Command::new("git")
-            .args(args)
-            .current_dir(repo.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .expect("git runs");
-        assert!(
-            said.status.success(),
-            "git {} was refused: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&said.stderr)
-        );
-    };
-    let refused = |mut session: Session, why: &str| {
-        // Should the command let b4 come to its own question, that is answered with a break:
-        // the assertions below fail then, and nothing is sent.
-        if session.ends_or_shows(Duration::from_secs(20), "Ctrl-C to abort") {
-            session.press(b"\x03");
-        }
-        let ended = session.end(&format!("nothing was sent: {why}"));
-        assert_eq!(ended.code, 1, "{}", ended.shown);
-        assert!(
-            !ended.shown.contains("Ctrl-C to abort"),
-            "b4 was asked to send nothing:\n{}",
-            ended.shown
-        );
-        assert!(ended.terminal_is_as_it_was);
-        assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
-        assert!(
-            nothing_left(&scratch),
-            "what was written out goes with the command that wrote it"
-        );
-    };
 
     // A commit lands on the branch while the question stands, as from another terminal.
     let mut session = asked_in(
@@ -1814,16 +1822,21 @@ fn nothing_is_sent_for_a_series_that_moved_on_while_the_question_stood() {
         &surroundings,
     );
     assert!(asks_whether_to_send(&session), "{}", screen(&session));
-    outside(&[
-        "commit",
-        "-q",
-        "--allow-empty",
-        "-m",
-        "probe: one more thing",
-    ]);
+    said_outside(
+        repo.path(),
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "probe: one more thing",
+        ],
+    );
     session.press(b"y\n");
-    refused(
+    nothing_sent(
         session,
+        repo.path(),
+        &scratch,
         "the series changed since b4 wrote the messages out",
     );
 
@@ -1836,8 +1849,68 @@ fn nothing_is_sent_for_a_series_that_moved_on_while_the_question_stood() {
     assert!(asks_whether_to_send(&session), "{}", screen(&session));
     std::fs::write(repo.path().join("a.c"), "changed, not committed\n").expect("a.c is changed");
     session.press(b"y\n");
-    refused(
+    nothing_sent(
         session,
+        repo.path(),
+        &scratch,
         "the work tree of `b4/probe` has changes not committed since b4 wrote the messages out",
+    );
+}
+
+#[test]
+fn nothing_is_sent_of_a_work_tree_switched_to_another_branch_or_to_none_while_the_question_stood() {
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let (repo, _home, scratch, surroundings) = about_to_send();
+    // Another branch, with a series of its own on it: b4 sends whichever branch the work tree
+    // has checked out, and what would go out of it was written out by no one.
+    said_outside(repo.path(), &["checkout", "-q", "-b", "b4/another"]);
+    said_outside(
+        repo.path(),
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "probe: another series",
+        ],
+    );
+    said_outside(repo.path(), &["checkout", "-q", "b4/probe"]);
+
+    // The work tree is switched to it while the question stands, cleanly: the branch as it
+    // was, and nothing uncommitted. The series is named, for the other was committed to last.
+    let mut session = asked_in(
+        repo.path(),
+        &["send", "--reflect", "--no-sign", "b4/probe"],
+        &surroundings,
+    );
+    assert!(asks_whether_to_send(&session), "{}", screen(&session));
+    said_outside(repo.path(), &["checkout", "-q", "b4/another"]);
+    session.press(b"y\n");
+    nothing_sent(
+        session,
+        repo.path(),
+        &scratch,
+        "the work tree has `b4/another` checked out since b4 wrote the messages out, and not `b4/probe`",
+    );
+
+    // Detached at the very commit of the branch while the question stands: no branch is
+    // checked out.
+    said_outside(repo.path(), &["checkout", "-q", "b4/probe"]);
+    let mut session = asked_in(
+        repo.path(),
+        &["send", "--reflect", "--no-sign", "b4/probe"],
+        &surroundings,
+    );
+    assert!(asks_whether_to_send(&session), "{}", screen(&session));
+    said_outside(repo.path(), &["checkout", "-q", "--detach"]);
+    session.press(b"y\n");
+    nothing_sent(
+        session,
+        repo.path(),
+        &scratch,
+        "the work tree has no branch checked out since b4 wrote the messages out: HEAD is detached",
     );
 }

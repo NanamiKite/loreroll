@@ -36,7 +36,7 @@ use loreroll_core::model::{
 };
 use loreroll_core::preflight::{self, Fix};
 use loreroll_core::review::{self, Mailbox, Sources};
-use loreroll_core::send::{self, Sign, Whom};
+use loreroll_core::send::{self, Sign, Standing, Whom};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::execute;
@@ -578,10 +578,9 @@ struct Carried {
 /// What b4 wrote instead of sending, as the worker brings it in.
 struct Wrote {
     branch: String,
-    /// The tip of the series as it was when b4 was asked: the messages stand for it alone.
-    tip: String,
-    /// The messages, or why b4 wrote none.
-    result: Result<Written, String>,
+    /// Where the series stood while b4 was asked, with the messages, or why b4 wrote none:
+    /// what was written out stands for that one alone.
+    answer: Result<(Standing, Written), String>,
 }
 
 /// What b4 is asked to do with the cover letter.
@@ -777,14 +776,10 @@ impl Job {
             Job::WriteOut { dir, series, sign } => Message::Wrote(Box::new(Wrote {
                 branch: series.branch.clone(),
                 // The series as the repository holds it while b4 is asked, whatever the page
-                // was told of it last: the messages stand for that one.
-                tip: Git::at(&dir)
-                    .and_then(|git| git.tip_of(&series.branch))
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| series.tip.clone()),
-                result: tried("what would go out", || {
+                // was told of it last: the messages stand for that one, as on the command line.
+                answer: tried("what would go out", || {
                     let git = Git::at(&dir).map_err(in_words)?;
+                    let before = send::Standing::of(&git, &series)?;
                     let preview = send::preview(&git, &series, sign)?;
                     let mut messages = Vec::with_capacity(preview.messages().len());
                     for (at, of) in preview.messages().iter().enumerate() {
@@ -793,7 +788,9 @@ impl Job {
                             text: preview.text(at).map_err(in_words)?.unwrap_or_default(),
                         });
                     }
-                    Ok::<_, Refusal>(Written { messages })
+                    let stood =
+                        send::stood_while_writing(before, send::Standing::of(&git, &series))?;
+                    Ok::<_, Refusal>((stood, Written { messages }))
                 }),
             })),
         };
@@ -1261,6 +1258,15 @@ impl App {
         } else if let Some(series) = shown
             && let Some(flight) = &mut self.flight
         {
+            // What was written out stood for the series as the repository held it when b4 was
+            // asked: taken in again as another one, it stands for nothing, and is asked for
+            // again where the tab is entered.
+            if flight.is_written_out()
+                && let Ok(git) = Git::at(bench.root())
+                && flight.stands(&git).is_err()
+            {
+                flight.stale();
+            }
             flight.adopt(series);
         }
         self.enter();
@@ -1689,7 +1695,7 @@ impl App {
             .as_mut()
             .filter(|flight| flight.branch == answer.branch)
         {
-            flight.wrote(answer.tip, answer.result);
+            flight.wrote(answer.answer);
         }
     }
 
@@ -1757,27 +1763,16 @@ impl App {
         self.write_out();
     }
 
-    /// Whether the messages b4 wrote out stand for the series as the repository holds it now.
-    /// `Err` says why not, or why it could not be told.
-    fn stands(&self, dir: &Path, branch: &str) -> Result<(), String> {
-        let tip = Git::at(dir)
-            .and_then(|git| git.tip_of(branch))
-            .map_err(|error| error.to_string())?;
-        let Some(tip) = tip else {
-            return Err(format!(
-                "the branch `{branch}` is in the repository no longer"
-            ));
-        };
-        if self
+    /// Whether the messages b4 wrote out stand for the series as the repository holds it now,
+    /// as what says so of a send from the command line: the series at the same commit, in the
+    /// work tree with it checked out still, without changes not committed. `Err` says why not,
+    /// or why it could not be told.
+    fn stands(&self, dir: &Path) -> Result<(), String> {
+        let flight = self
             .flight
             .as_ref()
-            .is_some_and(|flight| flight.stands_for(&tip))
-        {
-            return Ok(());
-        }
-        Err(String::from(
-            "the series changed since b4 wrote the messages out",
-        ))
+            .ok_or_else(|| String::from("no series is held to send"))?;
+        flight.stands(&Git::at(dir).map_err(|error| error.to_string())?)
     }
 
     /// Has the messages written out again, for the series as the repository holds it now,
@@ -1814,7 +1809,7 @@ impl App {
         }
         // The messages were looked over for one series, and go out for it alone: one the
         // repository holds otherwise now has them written out again first.
-        if let Err(why) = self.stands(&dir, &series.branch) {
+        if let Err(why) = self.stands(&dir) {
             self.write_out_again(why);
             return;
         }
@@ -2189,12 +2184,12 @@ fn confirming(app: &mut App, key: KeyCode) -> Action {
             let Some((step, whom)) = flight.said_yes() else {
                 return Action::None;
             };
-            let Some((dir, series)) = app.held() else {
+            let Some((dir, _)) = app.held() else {
                 return Action::None;
             };
             // What was looked over goes out for the series it was written out for, as the
-            // repository holds it now, and for no other.
-            if let Err(why) = app.stands(&dir, &series.branch) {
+            // repository holds it now and from the work tree it had then, and for no other.
+            if let Err(why) = app.stands(&dir) {
                 if let Some(flight) = &mut app.flight {
                     flight.confirm = None;
                 }
@@ -3436,6 +3431,13 @@ mod tests {
         held
     }
 
+    /// Where the series stands in the repository at `root`: its branch checked out there,
+    /// without changes not committed, as when b4 wrote the messages out.
+    fn standing_of(root: &Path, series: &Series) -> send::Standing {
+        send::Standing::of(&Git::at(root).expect("the repository is found"), series)
+            .expect("the branch is checked out, without changes not committed")
+    }
+
     /// The workbench on the series, checked out in a repository of the test's own, with
     /// nothing asked of the worker.
     fn at(root: PathBuf, series: Series) -> (App, Receiver<Job>) {
@@ -3689,14 +3691,16 @@ mod tests {
         let repo = repository();
         let root = repo.path().to_path_buf();
         let series = checked_out(&root);
-        let tip = series.tip.clone();
+        let held = series.clone();
         let (mut app, given) = at(root.clone(), series);
         let (tx, rx) = mpsc::channel();
         let wrote = |result: Result<Written, &str>| {
             Message::Wrote(Box::new(Wrote {
                 branch: String::from("b4/probe"),
-                tip: tip.clone(),
-                result: result.map_err(str::to_string),
+                answer: match result {
+                    Ok(written) => Ok((standing_of(&root, &held), written)),
+                    Err(why) => Err(why.to_string()),
+                },
             }))
         };
 
@@ -3829,24 +3833,26 @@ mod tests {
         let repo = repository();
         let root = repo.path().to_path_buf();
         let series = checked_out(&root);
-        let tip = series.tip.clone();
+        let held = series.clone();
         let (mut app, given) = at(root.clone(), series);
         let (tx, rx) = mpsc::channel();
-        let wrote = |tip: &str| {
+        let wrote = |stood: &send::Standing| {
             Message::Wrote(Box::new(Wrote {
                 branch: String::from("b4/probe"),
-                tip: String::from(tip),
-                result: Ok(Written {
-                    messages: vec![Whole {
-                        of: Outgoing {
-                            name: String::from("0001-probe-add-a-variable.eml"),
-                            subject: String::from("[PATCH] probe: add a variable"),
-                            to: vec![String::from("List <list@example.org>")],
-                            cc: Vec::new(),
-                        },
-                        text: String::from("From: Probe <probe@example.org>\n\nnothing"),
-                    }],
-                }),
+                answer: Ok((
+                    stood.clone(),
+                    Written {
+                        messages: vec![Whole {
+                            of: Outgoing {
+                                name: String::from("0001-probe-add-a-variable.eml"),
+                                subject: String::from("[PATCH] probe: add a variable"),
+                                to: vec![String::from("List <list@example.org>")],
+                                cc: Vec::new(),
+                            },
+                            text: String::from("From: Probe <probe@example.org>\n\nnothing"),
+                        }],
+                    },
+                )),
             }))
         };
         let amend = |subject: &str| {
@@ -3855,11 +3861,7 @@ mod tests {
                 &["commit", "-q", "--allow-empty", "--amend", "-m", subject],
             );
         };
-        let tip_now = || {
-            said_in(&root, &["rev-parse", "HEAD"])
-                .trim_end()
-                .to_string()
-        };
+        let standing_now = || standing_of(&root, &held);
         on_key(&mut app, pressed(KeyCode::Char('p')));
         assert!(matches!(given.try_recv(), Ok(Job::Check { .. })));
         on_key(&mut app, pressed(KeyCode::Tab));
@@ -3882,7 +3884,7 @@ mod tests {
         // b4 wrote them out for the series as the repository holds it. It is changed
         // meanwhile, as another terminal would: what was looked over is not what would go
         // out, so it is written out again, and nothing is asked.
-        tx.send(wrote(&tip)).expect("the answer arrives");
+        tx.send(wrote(&standing_now())).expect("the answer arrives");
         assert!(matches!(inbox(&rx, &mut app), Ok(None)));
         assert!(!app.waits_for_b4(), "b4 is done writing");
         amend("probe: add a variable, again");
@@ -3908,7 +3910,7 @@ mod tests {
         // Written out for the series as it is, though the page was told of no change: asked,
         // and one yes noted. The series changing while the box is up is answered the same
         // way on the second.
-        tx.send(wrote(&tip_now())).expect("the answer arrives");
+        tx.send(wrote(&standing_now())).expect("the answer arrives");
         assert!(matches!(inbox(&rx, &mut app), Ok(None)));
         on_key(&mut app, pressed(KeyCode::Char('s')));
         assert!(
@@ -3938,7 +3940,7 @@ mod tests {
 
         // With the series as it was written out for, the second yes has b4 send from the
         // terminal.
-        tx.send(wrote(&tip_now())).expect("the answer arrives");
+        tx.send(wrote(&standing_now())).expect("the answer arrives");
         assert!(matches!(inbox(&rx, &mut app), Ok(None)));
         on_key(&mut app, pressed(KeyCode::Char('s')));
         on_key(&mut app, pressed(KeyCode::Char('y')));
@@ -3947,6 +3949,134 @@ mod tests {
         };
         assert!(before.sends);
         assert_eq!(before.step.argv, ["b4", "send", "--reflect"]);
+    }
+
+    #[test]
+    fn nothing_goes_out_of_a_work_tree_checked_out_to_another_branch_or_to_none_since_b4_wrote_out()
+    {
+        let repo = repository();
+        let root = repo.path().to_path_buf();
+        let series = checked_out(&root);
+        let held = series.clone();
+        // Another branch, with a series of its own on it: b4 sends whichever branch the work
+        // tree has checked out.
+        said_in(&root, &["checkout", "-q", "-b", "b4/another"]);
+        said_in(
+            &root,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "probe: another series",
+            ],
+        );
+        said_in(&root, &["checkout", "-q", "b4/probe"]);
+        let (mut app, given) = at(root.clone(), series);
+        let (tx, rx) = mpsc::channel();
+        let wrote = || {
+            Message::Wrote(Box::new(Wrote {
+                branch: String::from("b4/probe"),
+                answer: Ok((
+                    standing_of(&root, &held),
+                    Written {
+                        messages: Vec::new(),
+                    },
+                )),
+            }))
+        };
+        // Whether b4 is asked to write the messages out again, past whatever else it is asked.
+        fn written_out_again(given: &Receiver<Job>, root: &Path) -> bool {
+            loop {
+                match given.try_recv() {
+                    Ok(Job::WriteOut { dir, .. }) => break dir == root,
+                    Ok(_) => {}
+                    Err(_) => break false,
+                }
+            }
+        }
+        fn panel(app: &App) -> &Flight {
+            app.flight.as_ref().expect("the panel")
+        }
+        on_key(&mut app, pressed(KeyCode::Char('p')));
+        assert!(matches!(given.try_recv(), Ok(Job::Check { .. })));
+        on_key(&mut app, pressed(KeyCode::Tab));
+        on_key(&mut app, pressed(KeyCode::Tab));
+        assert!(written_out_again(&given, &root));
+        tx.send(checked(Ok(Checks::default())))
+            .expect("the answer arrives");
+        tx.send(wrote()).expect("the answer arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert!(panel(&app).is_written_out());
+
+        // The work tree is switched to the other branch, cleanly as from another terminal:
+        // the branch stands so still and nothing is uncommitted, and what was looked over is
+        // not what would go out.
+        said_in(&root, &["checkout", "-q", "b4/another"]);
+        on_key(&mut app, pressed(KeyCode::Char('s')));
+        assert!(panel(&app).confirm.is_none(), "nothing is asked");
+        assert_eq!(
+            remark(&app).as_deref(),
+            Some(
+                "the work tree has `b4/another` checked out since b4 wrote the messages out, and not `b4/probe`: they are written out again before anything is asked."
+            )
+        );
+        assert!(written_out_again(&given, &root), "written out again");
+
+        // Back on the branch, written out and asked: detached at the very commit of the branch
+        // while the box is up, the second yes sends nothing.
+        said_in(&root, &["checkout", "-q", "b4/probe"]);
+        tx.send(wrote()).expect("the answer arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        on_key(&mut app, pressed(KeyCode::Char('s')));
+        assert!(panel(&app).confirm.is_some(), "asked");
+        on_key(&mut app, pressed(KeyCode::Char('y')));
+        said_in(&root, &["checkout", "-q", "--detach"]);
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('y'))), Action::None);
+        assert!(
+            panel(&app).confirm.is_none() && !panel(&app).is_written_out(),
+            "the box is gone, and nothing was sent"
+        );
+        assert_eq!(
+            remark(&app).as_deref(),
+            Some(
+                "the work tree has no branch checked out since b4 wrote the messages out: HEAD is detached: they are written out again before anything is asked."
+            )
+        );
+        assert!(written_out_again(&given, &root), "written out again");
+
+        // The series taken in again with the work tree on the other branch: what was written
+        // out stands for nothing, and is asked for again where the tab is entered.
+        said_in(&root, &["checkout", "-q", "b4/probe"]);
+        tx.send(wrote()).expect("the answer arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert!(panel(&app).is_written_out());
+        said_in(&root, &["checkout", "-q", "b4/another"]);
+        let surveyed = || {
+            Message::Surveyed(Box::new(Ok((
+                workspace(vec![held.clone()], &root.to_string_lossy()),
+                Vec::new(),
+            ))))
+        };
+        tx.send(surveyed()).expect("the series arrive");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert!(
+            !panel(&app).is_written_out(),
+            "what was written out stands for nothing"
+        );
+        said_in(&root, &["checkout", "-q", "b4/probe"]);
+        tx.send(surveyed()).expect("the series arrive");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert!(
+            !panel(&app).is_written_out(),
+            "and is not written out again unasked"
+        );
+        on_key(&mut app, pressed(KeyCode::BackTab));
+        on_key(&mut app, pressed(KeyCode::Tab));
+        assert!(
+            written_out_again(&given, &root),
+            "asked for again where the tab is entered"
+        );
     }
 
     #[test]

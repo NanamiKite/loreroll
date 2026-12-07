@@ -221,8 +221,8 @@ fn sending_from(series: &Series) -> Result<&Path, Refusal> {
 }
 
 /// Where a series stands: the commit its branch is at, and the work tree b4 sends it from. b4
-/// sends the series as the repository holds it then, so nothing is to go out that was not
-/// written out for the series standing so.
+/// sends the branch that work tree has checked out, as the repository holds it then, so
+/// nothing is to go out that was not written out for the series standing so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Standing {
     branch: String,
@@ -242,8 +242,12 @@ impl Standing {
         })
     }
 
-    /// Whether the series stands so still: the branch at the same commit, and its work tree
-    /// without changes not committed. `Err` says what moved, or why it could not be told.
+    /// Whether the series stands so still, as b4 would send it: the branch at the same commit,
+    /// that work tree with the branch checked out still and at that commit, and without
+    /// changes not committed. The work tree is asked what it has checked out, and not only
+    /// what the branch is at: one switched cleanly to another branch has that one go out,
+    /// looked over by no one, and a detached HEAD is at the same commit on no branch.
+    /// `Err` says what moved, or why it could not be told.
     pub fn stands(&self, git: &Git) -> Result<(), String> {
         match git.tip_of(&self.branch) {
             Ok(tip) if tip == self.tip => {}
@@ -255,6 +259,33 @@ impl Standing {
             Ok(None) => {
                 return Err(format!(
                     "the branch `{}` is in the repository no longer",
+                    self.branch
+                ));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+        let on = format!("refs/heads/{}", self.branch);
+        match git.head_ref(&self.worktree) {
+            Ok(Some(head)) if head == on => {}
+            Ok(Some(head)) => {
+                return Err(format!(
+                    "the work tree has `{}` checked out since b4 wrote the messages out, and not `{}`",
+                    head.trim_start_matches("refs/heads/"),
+                    self.branch
+                ));
+            }
+            Ok(None) => {
+                return Err(String::from(
+                    "the work tree has no branch checked out since b4 wrote the messages out: HEAD is detached",
+                ));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+        match git.head_at(&self.worktree) {
+            Ok(at) if at == self.tip => {}
+            Ok(_) => {
+                return Err(format!(
+                    "the work tree is not at the commit of `{}` b4 wrote the messages out for",
                     self.branch
                 ));
             }

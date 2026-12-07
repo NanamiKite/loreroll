@@ -4,9 +4,10 @@
 
 use loreroll_core::checks::{Checks, Finding};
 use loreroll_core::cover::{self, Recipient};
+use loreroll_core::git::Git;
 use loreroll_core::local::Series;
 use loreroll_core::model::ActionStep;
-use loreroll_core::send::{Outgoing, Sign, Whom};
+use loreroll_core::send::{Outgoing, Sign, Standing, Whom};
 use ratatui::Frame;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
@@ -97,10 +98,10 @@ pub(super) struct Flight {
     /// What b4 said of collecting into the letter, when it was asked to.
     collected: Option<String>,
     /// What b4 wrote instead of sending, or why it refused: `None` until b4 answered, and
-    /// once the series changed since.
+    /// once the series stands otherwise than it did then.
     written: Option<Result<Written, String>>,
-    /// The tip of the series b4 wrote the messages out for: they stand for it alone.
-    written_for: Option<String>,
+    /// Where the series stood while b4 was asked: what was written out stands for that alone.
+    written_for: Option<Standing>,
     /// b4 is being asked to write them out.
     writing: bool,
     /// Whether b4 signs the messages.
@@ -144,17 +145,8 @@ impl Flight {
     }
 
     /// Takes what the series is now: whom its letter names, and what b4 says it wants. What
-    /// was marked stays so by who was marked: one the letter names anew is kept. What b4
-    /// wrote out stood for the series as it was when it was asked: of another one it stands
-    /// for nothing, and is asked for again.
+    /// was marked stays so by who was marked: one the letter names anew is kept.
     pub fn adopt(&mut self, series: &Series) {
-        if self
-            .written_for
-            .as_ref()
-            .is_some_and(|tip| *tip != series.tip)
-        {
-            self.stale();
-        }
         self.version = series.cover.tracking.series.revision;
         let before = std::mem::take(&mut self.recipients);
         self.recipients = cover::recipients(series);
@@ -314,20 +306,27 @@ impl Flight {
         self.writing = false;
     }
 
-    /// b4's answer about what would go out, written for the series at `tip` when b4 was
-    /// asked: the messages, or why b4 wrote none.
-    pub fn wrote(&mut self, tip: String, result: Result<Written, String>) {
-        self.written_for = Some(tip);
-        self.written = Some(result);
+    /// b4's answer about what would go out: where the series stood while b4 was asked, with
+    /// the messages, or why b4 wrote none.
+    pub fn wrote(&mut self, answer: Result<(Standing, Written), String>) {
+        self.written_for = answer.as_ref().ok().map(|(stood, _)| stood.clone());
+        self.written = Some(answer.map(|(_, written)| written));
         self.writing = false;
         self.mark = 0;
         self.top = 0;
         self.remark = None;
     }
 
-    /// Whether what was written out stands for the series at `tip`.
-    pub fn stands_for(&self, tip: &str) -> bool {
-        self.is_written_out() && self.written_for.as_deref() == Some(tip)
+    /// Whether what was written out stands for the series as the repository holds it now,
+    /// said by what says so before a send from the command line: the series at the same
+    /// commit, in the work tree with it checked out still, without changes not committed.
+    /// `Err` when b4 wrote nothing.
+    pub fn stands(&self, git: &Git) -> Result<(), String> {
+        self.written_for
+            .as_ref()
+            .filter(|_| self.is_written_out())
+            .ok_or_else(|| String::from("b4 has not written the messages out"))
+            .and_then(|stood| stood.stands(git))
     }
 
     /// What b4 said of collecting into the letter.
@@ -693,6 +692,53 @@ Success: 1, Warning: 1, Error: 1
         Flight::of(&crate::tui::bench::series("b4/probe", &[1]))
     }
 
+    /// A repository of the test's own with `b4/probe` checked out, and where a series on it
+    /// stands: what b4 wrote out stands for that.
+    fn standing() -> (tempfile::TempDir, Standing) {
+        let repo = tempfile::tempdir().expect("a repository");
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("git runs");
+            assert!(
+                output.status.success(),
+                "git {} was refused: {}{}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=Probe",
+            "-c",
+            "user.email=probe@example.org",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "probe: add a variable",
+        ]);
+        git(&["branch", "-q", "-M", "b4/probe"]);
+        let mut held = crate::tui::bench::series("b4/probe", &[1]);
+        held.tip = String::from_utf8_lossy(&git(&["rev-parse", "HEAD"]).stdout)
+            .trim_end()
+            .to_string();
+        held.worktree = Some(repo.path().to_path_buf());
+        let stood = Standing::of(
+            &Git::at(repo.path()).expect("the repository is found"),
+            &held,
+        )
+        .expect("the branch is checked out, without changes not committed");
+        (repo, stood)
+    }
+
     /// What the box shows, row by row as one text.
     fn text_of(flight: &Flight) -> String {
         flight
@@ -828,12 +874,9 @@ Success: 1, Warning: 1, Error: 1
         flight.collected(String::from("+ To: Series List <series@example.org>"));
         assert!(text_of(&flight).contains("\n\n+ To: Series List <series@example.org>"));
 
-        flight.wrote(
-            String::from("tip"),
-            Err(String::from(
-                "`b4 send -o …` in /repo: exited with status 1: CRITICAL: Error signing: no key configured",
-            )),
-        );
+        flight.wrote(Err(String::from(
+            "`b4 send -o …` in /repo: exited with status 1: CRITICAL: Error signing: no key configured",
+        )));
         flight.step_tab(true);
         let text = text_of(&flight);
         assert!(
@@ -841,9 +884,10 @@ Success: 1, Warning: 1, Error: 1
                 && text.contains("S has b4 not sign: for a person who has no key to sign with."),
             "{text}"
         );
-        flight.wrote(
-            String::from("tip"),
-            Ok(Written {
+        let (_repo, stood) = standing();
+        flight.wrote(Ok((
+            stood,
+            Written {
                 messages: vec![Whole {
                     of: Outgoing {
                         name: String::from("0000-cover-letter.patch.eml"),
@@ -853,8 +897,8 @@ Success: 1, Warning: 1, Error: 1
                     },
                     text: String::from("From: Probe <probe@example.org>\n\nnothing"),
                 }],
-            }),
-        );
+            },
+        )));
         let text = text_of(&flight);
         assert!(
             text.contains(concat!(
@@ -961,12 +1005,13 @@ Success: 1, Warning: 1, Error: 1
             !flight.step_tab(false) && !flight.step_tab(true),
             "b4 is writing"
         );
-        flight.wrote(
-            String::from("tip"),
-            Ok(Written {
+        let (_repo, stood) = standing();
+        flight.wrote(Ok((
+            stood,
+            Written {
                 messages: Vec::new(),
-            }),
-        );
+            },
+        )));
         assert!(
             !flight.step_tab(true) && !flight.step_tab(true),
             "what was written out is there, and a walk round asks for nothing"
@@ -976,34 +1021,5 @@ Success: 1, Warning: 1, Error: 1
             flight.step_tab(true),
             "asked for again once the series changed"
         );
-    }
-
-    #[test]
-    fn what_was_written_out_stands_for_the_series_it_was_written_for() {
-        let mut flight = flight();
-        flight.asking_to_write();
-        flight.wrote(
-            String::from("tip"),
-            Ok(Written {
-                messages: Vec::new(),
-            }),
-        );
-        assert!(
-            flight.stands_for("tip"),
-            "for the series as b4 was asked of it"
-        );
-        assert!(!flight.stands_for("another tip"), "for no other");
-
-        // The series as it was, taken in again: the messages stand.
-        let same = crate::tui::bench::series("b4/probe", &[1]);
-        flight.adopt(&same);
-        assert!(flight.is_written_out());
-        // Another: they stand for nothing, and are asked for again where the tab is entered.
-        let mut other = crate::tui::bench::series("b4/probe", &[1]);
-        other.tip = String::from("another tip");
-        flight.adopt(&other);
-        assert!(!flight.is_written_out());
-        assert!(!flight.stands_for("another tip"));
-        assert!(!flight.step_tab(true) && flight.step_tab(true));
     }
 }

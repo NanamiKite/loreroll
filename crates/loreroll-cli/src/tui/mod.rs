@@ -1,12 +1,13 @@
 //! The terminal interface. A session leaves the terminal as it found it, however it ends: on
-//! a key, on a signal, or on a panic.
+//! a key, on a signal, when the terminal goes, or on a panic.
 
 mod bench;
 pub mod render;
 mod view;
 
 use std::cell::Cell;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, IsTerminal};
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -177,6 +178,7 @@ fn session(
     // The signals are caught before the terminal is taken: one that lands in between would
     // end the program with the terminal still taken.
     let mut signals = Signals::new([SIGINT, SIGQUIT, SIGTERM, SIGHUP])?;
+    let keys = Keys::of_stdin()?;
     enable_raw_mode()?;
     let _raw = RawMode;
     execute!(io::stdout(), EnterAlternateScreen)?;
@@ -203,7 +205,7 @@ fn session(
     // signal, a failure or a panic. What b4 has open it goes on reading; the process is
     // ending anyway.
     let leaving = Leaving(Arc::clone(&posted));
-    let outcome = shown(&mut terminal, &rx, &mut app);
+    let outcome = shown(&mut terminal, &keys, &rx, &mut app);
     // b4 let to rewrite the commits is waited for: ended halfway it would leave the branch
     // between two states, and what it came to would be lost with the session.
     let unadded = if app.rewriting() {
@@ -214,6 +216,12 @@ fn session(
         None
     };
     drop(leaving);
+    // ratatui shows the cursor once more on its way out, and tells stderr when it cannot:
+    // on a terminal that went both fail, and the telling is a panic. Nothing is left to
+    // draw on it, so the drawing is not ended, only left.
+    if keys.gone() {
+        std::mem::forget(terminal);
+    }
     match (outcome, unadded) {
         (Ok(_), Some(why)) => Err(Failure::Said(why)),
         (outcome, _) => outcome,
@@ -223,13 +231,25 @@ fn session(
 /// Draws the page and answers the keys until the session ends.
 fn shown(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    keys: &Keys,
     rx: &Receiver<Message>,
     app: &mut App,
 ) -> Result<Outcome, Failure> {
     loop {
         let waiting = app.is_waiting();
-        terminal.draw(|frame| draw(frame, app))?;
-        if event::poll(if waiting { POLL } else { IDLE_POLL })? {
+        let drawn = terminal.draw(|frame| draw(frame, app));
+        let came = keys.came(if waiting { POLL } else { IDLE_POLL });
+        // What could not be drawn on a terminal that went is no failure to tell of.
+        if let Err(error) = drawn
+            && !matches!(came, Came::Gone)
+        {
+            return Err(error.into());
+        }
+        if matches!(came, Came::Gone) {
+            // The session ends as on a hang-up: it is one, and no signal says so.
+            return Ok(Outcome::Signal(SIGHUP));
+        }
+        if event::poll(Duration::ZERO)? {
             let event = event::read()?;
             // What is not a key, a resize or a mouse movement, changes nothing here, and
             // the worker's news is still looked for after it.
@@ -243,6 +263,70 @@ fn shown(
         if let Some(outcome) = inbox(rx, app)? {
             return Ok(outcome);
         }
+    }
+}
+
+/// What the terminal came to while it was waited on.
+enum Came {
+    /// It has something to say.
+    Said,
+    /// It went away: whoever showed it closed it, without a word said to the program.
+    Gone,
+    Nothing,
+}
+
+/// The terminal the keys come from, as crossterm reads them: the standard input when it is
+/// a terminal, else `/dev/tty`. It is waited on in place of crossterm, which is asked only
+/// once it has something to say: a terminal that went away is a hang-up crossterm would go
+/// on reading without end, with no signal answered meanwhile.
+struct Keys {
+    /// `/dev/tty`, when the standard input is no terminal.
+    tty: Option<File>,
+}
+
+impl Keys {
+    fn of_stdin() -> io::Result<Self> {
+        if io::stdin().is_terminal() {
+            return Ok(Self { tty: None });
+        }
+        let tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+        Ok(Self { tty: Some(tty) })
+    }
+
+    /// Waits for the terminal for at most `wait`.
+    fn came(&self, wait: Duration) -> Came {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        let gone = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+        let stdin = io::stdin();
+        let mut terminal = [match &self.tty {
+            Some(tty) => PollFd::new(tty, gone | PollFlags::IN),
+            None => PollFd::new(&stdin, gone | PollFlags::IN),
+        }];
+        let Ok(until) = Timespec::try_from(wait) else {
+            return Came::Nothing;
+        };
+        if let Err(error) = poll(&mut terminal, Some(&until)) {
+            // Interrupted, the terminal is asked again on the next turn. Anything else
+            // would come back at once for as long as asked: the turn is waited out instead.
+            if error.kind() != io::ErrorKind::Interrupted {
+                thread::sleep(wait);
+            }
+            return Came::Nothing;
+        }
+        let came = terminal[0].revents();
+        if came.intersects(gone) {
+            Came::Gone
+        } else if came.contains(PollFlags::IN) {
+            Came::Said
+        } else {
+            Came::Nothing
+        }
+    }
+
+    /// Whether the terminal went away.
+    fn gone(&self) -> bool {
+        matches!(self.came(Duration::ZERO), Came::Gone)
     }
 }
 

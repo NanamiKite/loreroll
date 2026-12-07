@@ -15,7 +15,7 @@ use archive::{Answer, Archive, gzipped};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -306,6 +306,115 @@ fn a_signal_ends_the_thread_with_its_number_and_leaves_the_terminal_as_it_was() 
         assert!(ended.shown.trim_end().ends_with(LEAVES_THE_SCREEN));
         assert!(ended.terminal_is_as_it_was, "SIG{signal} leaves raw mode");
     }
+}
+
+/// The interface with `args` on a terminal of the test's own, which is the controlling
+/// terminal of no session: when the terminal goes, no hang-up reaches the interface. What
+/// comes back is the terminal, and the interface's process.
+#[allow(clippy::expect_used)]
+fn on_a_terminal_of_ours(args: &[&str]) -> (std::fs::File, std::process::Child) {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::pty::{OpenptFlags, openpt, ptsname, unlockpt};
+    use rustix::termios::{Winsize, tcsetwinsize};
+
+    // The master is no one's to inherit: held by the interface, it would keep the terminal.
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::CLOEXEC).expect("a terminal");
+    // A terminal comes locked: its other end is no one's to open until it is unlocked.
+    unlockpt(&master).expect("the terminal is unlocked");
+    // A terminal comes with no size, and nothing is drawn on one without.
+    tcsetwinsize(
+        &master,
+        Winsize {
+            ws_row: 24,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .expect("the terminal has a size");
+    let name = ptsname(&master, Vec::new()).expect("the terminal's other end is named");
+    let name = name.to_string_lossy().into_owned();
+    // The other end is the controlling terminal of no session, whatever session runs the test.
+    let other_end = || {
+        Stdio::from(
+            open(
+                name.as_str(),
+                OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY,
+                Mode::empty(),
+            )
+            .expect("the terminal's other end"),
+        )
+    };
+    let child = Command::new(EXE)
+        .args(args)
+        .env("TERM", "xterm-256color")
+        .stdin(other_end())
+        .stdout(other_end())
+        .stderr(other_end())
+        .spawn()
+        .expect("the interface starts");
+    (std::fs::File::from(master), child)
+}
+
+/// What the interface says on `terminal` until it says `text`, or twenty seconds went by.
+#[allow(clippy::expect_used)]
+fn said_until(mut terminal: &std::fs::File, text: &str) -> String {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let mut said = String::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !said.contains(text) && Instant::now() < deadline {
+        let mut ready = [PollFd::new(terminal, PollFlags::IN)];
+        let turn = Timespec::try_from(Duration::from_millis(50)).expect("a wait");
+        let _ = poll(&mut ready, Some(&turn));
+        if ready[0].revents().contains(PollFlags::IN) {
+            let mut bytes = [0u8; 8192];
+            let len = terminal.read(&mut bytes).expect("the terminal is read");
+            if len == 0 {
+                break;
+            }
+            said.push_str(&String::from_utf8_lossy(&bytes[..len]));
+        }
+    }
+    said
+}
+
+#[test]
+fn a_terminal_that_goes_unsaid_ends_the_thread_as_a_hang_up_does() {
+    let (_dir, path) = thread_on_disk();
+    let path = path.to_str().expect("text");
+    let (terminal, mut child) = on_a_terminal_of_ours(&["open", "--file", path]);
+    let subject = "frobnicator: check the return value";
+    let said = said_until(&terminal, subject);
+    assert!(
+        said.contains(subject),
+        "the thread is on the terminal:\n{}",
+        said.chars().filter(|c| !c.is_control()).collect::<String>()
+    );
+
+    // Whoever showed the terminal closed it. No hang-up reaches the interface: the terminal
+    // is the controlling one of no session.
+    drop(terminal);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let ended = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    assert_eq!(
+        ended,
+        Some(129),
+        "the interface ends with the number of a hang-up, and is not left running"
+    );
 }
 
 #[test]

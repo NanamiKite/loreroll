@@ -868,6 +868,7 @@ dependencies = [
  "loreroll-core",
  "portable-pty",
  "ratatui",
+ "rustix",
  "serde",
  "serde_json",
  "signal-hook 0.4.6",

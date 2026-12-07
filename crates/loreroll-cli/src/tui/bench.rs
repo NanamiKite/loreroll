@@ -298,6 +298,7 @@ pub(super) fn series(branch: &str, versions: &[u32]) -> Series {
         sent: Vec::new(),
         said: None,
         unsaid: None,
+        known: true,
     }
 }
 

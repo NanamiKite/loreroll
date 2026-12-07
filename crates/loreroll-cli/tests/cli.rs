@@ -814,6 +814,17 @@ fn a_state_file_that_cannot_be_opened_is_heard_of_and_the_archive_is_left_alone(
         &env,
     ));
     assert_eq!(opened["thread"]["comments"][0]["text"], "Needs a comment.");
+
+    // Nor do the help and the version.
+    for args in [&["--help"][..], &["--version"][..]] {
+        let output = run_from(home.path(), args, &[], &env);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+        assert!(output.stderr.is_empty(), "{args:?}");
+    }
 }
 
 #[test]
@@ -970,4 +981,31 @@ fn a_series_whose_start_only_b4_can_say_and_which_said_nothing_has_patches_not_k
     );
     // Nothing was placed, so the review was not asked for.
     assert!(archive.asked().is_empty(), "{:?}", archive.asked());
+}
+
+#[test]
+fn what_the_mail_holds_is_one_json_document_and_carries_no_terminal_commands() {
+    // JSON writes a control character of the C0 range as text, but DEL and the C1 range as
+    // they are: a terminal takes those for commands of its own.
+    const SAID: &str = "a\u{1b}b\u{7f}c\u{9b}d\u{85}e";
+    let dir = file("thread.mbox", &mbox::thread(SAID));
+    let path = dir.path().join("thread.mbox");
+    let path = path.to_str().expect("the path is text");
+
+    let opened = run_ok(&["open", "--json", "--file", path], &[]);
+    assert_eq!(json(&opened)["thread"]["comments"][0]["text"], SAID);
+    assert!(
+        !text(&opened.stdout)
+            .chars()
+            .any(|c| c.is_control() && c != '\n'),
+        "{}",
+        text(&opened.stdout)
+    );
+
+    // As text, the same mail is written out.
+    let printed = text(&run_ok(&["open", "--file", path], &[]).stdout);
+    assert!(
+        printed.contains("a\\u{1b}b\\u{7f}c\\u{9b}d\\u{85}e"),
+        "{printed:?}"
+    );
 }

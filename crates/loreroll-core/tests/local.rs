@@ -536,3 +536,23 @@ fn b4_is_asked_in_the_work_tree_of_the_series_not_in_the_one_loreroll_started_in
     assert_eq!(subjects(tip), ["tip: add a variable"]);
     assert!(tip.patches_known());
 }
+
+#[test]
+fn a_letter_that_is_the_first_commit_of_its_branch_makes_an_empty_series_known() {
+    let repo = Repo::new();
+    repo.base();
+    // The letter is the root of the branch: nothing is before it, and nothing after it yet.
+    repo.git(&["checkout", "-q", "--orphan", "b4/root"]);
+    repo.commit(COVER);
+    repo.git(&["checkout", "-q", "main"]);
+
+    let found = find(&repo.opened()).expect("the branches are read");
+
+    let root = series(&found, "b4/root");
+    assert_eq!(root.base_commit, None);
+    assert!(root.patches.is_empty());
+    assert!(
+        root.patches_known(),
+        "where the series starts is no question: the letter is its first commit"
+    );
+}

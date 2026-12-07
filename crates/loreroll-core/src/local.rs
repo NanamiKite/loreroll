@@ -50,6 +50,10 @@ pub struct Series {
     pub said: Option<ShowInfo>,
     /// Why b4 said nothing, when it was asked and did not.
     pub unsaid: Option<String>,
+    /// Whether the patches are all here: where the series starts is known. A series whose
+    /// letter is not its first commit has none here until b4 says where it starts.
+    #[serde(default)]
+    pub known: bool,
 }
 
 /// A version of a series that was sent, as b4 tagged it.
@@ -158,7 +162,8 @@ pub fn find(git: &Git) -> Result<Workspace, Error> {
             }
             Err(error) => return Err(error),
         };
-        let (base_commit, patches) = if git.cover_strategy(&branch.name)? == "commit" {
+        let known = git.cover_strategy(&branch.name)? == "commit";
+        let (base_commit, patches) = if known {
             (
                 cover.parent.clone(),
                 git.commits(&format!("{}..{}", cover.commit, branch.tip))?,
@@ -188,6 +193,7 @@ pub fn find(git: &Git) -> Result<Workspace, Error> {
                 dirty,
                 said: None,
                 unsaid: None,
+                known,
             },
         ));
     }
@@ -212,13 +218,14 @@ pub fn ask(git: &Git, series: &mut Series) -> Result<(), Refusal> {
         }
     };
     series.unsaid = None;
-    if series.patches.is_empty()
-        && let (Some(start), Some(end)) = (&said.start_commit, &said.end_commit)
-        && start != end
-    {
-        series.patches = git
-            .commits(&format!("{start}..{end}"))
-            .map_err(|error| Refusal::Other(error.to_string()))?;
+    if let (Some(start), Some(end)) = (&said.start_commit, &said.end_commit) {
+        // b4 said where the series starts: its patches are known, be there any.
+        series.known = true;
+        if start != end && series.patches.is_empty() {
+            series.patches = git
+                .commits(&format!("{start}..{end}"))
+                .map_err(|error| Refusal::Other(error.to_string()))?;
+        }
         series.base_commit = said.base_commit.clone();
     }
     series.said = Some(said);
@@ -242,10 +249,9 @@ impl Series {
             .unwrap_or(&self.branch)
     }
 
-    /// Whether the patches of the series are known: git could tell where it starts, b4 said
-    /// so, or there are some.
+    /// Whether the patches are all here.
     pub fn patches_known(&self) -> bool {
-        !self.patches.is_empty() || self.base_commit.is_some()
+        self.known
     }
 
     /// The versions sent, oldest first: those the tags under `sent/` were made for, and

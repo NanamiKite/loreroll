@@ -5,12 +5,16 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 use serde::{Deserialize, Serialize};
 
@@ -603,7 +607,8 @@ pub(crate) fn said(
         status: None,
         message,
     };
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .current_dir(dir)
         // Nothing here may stop to ask the person at the terminal, or wait on the network.
@@ -625,7 +630,12 @@ pub(crate) fn said(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // The program and whatever it starts are a process group of their own: ended for running
+    // too long, they are ended together, or what it left behind keeps the pipes open.
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
         .spawn()
         .map_err(|error| refused(format!("could not be run: {error}")))?;
     if let Some(input) = input.map(<[u8]>::to_vec)
@@ -638,22 +648,22 @@ pub(crate) fn said(
         });
     }
     // Both pipes are read as they fill, or a full one keeps the program from ending.
-    let out = reader(child.stdout.take());
-    let err = reader(child.stderr.take());
+    let (out, err) = (
+        Written::read(child.stdout.take()),
+        Written::read(child.stderr.take()),
+    );
     let deadline = Instant::now() + patience;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                end(&mut child);
                 // What it said is not lost with it: a program ended for running too long was
                 // doing something, and what it said tells how far it had come.
                 let said = Said {
                     status: None,
-                    out: out.join().unwrap_or_default(),
-                    err: err.join().unwrap_or_default(),
+                    ..said_by(&out, &err, Instant::now() + GRACE)
                 };
                 let mut had_said = tail(&said.stderr());
                 if had_said.is_empty() {
@@ -672,21 +682,83 @@ pub(crate) fn said(
             Err(error) => return Err(refused(format!("could not be waited for: {error}"))),
         }
     };
+    // The pipes come to their ends when the program does. Something it left behind may hold
+    // them open: what was read is taken without waiting for that.
     Ok(Said {
         status: status.code(),
-        out: out.join().unwrap_or_default(),
-        err: err.join().unwrap_or_default(),
+        ..said_by(&out, &err, deadline.min(Instant::now() + GRACE))
     })
 }
 
-fn reader(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
-        }
-        bytes
-    })
+/// How long what a program wrote is waited for once it ended.
+const GRACE: Duration = Duration::from_secs(2);
+
+/// Ends the program and, with it, whatever it started.
+fn end(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// What the program said by `until`. The pipes are waited for to come to their ends for that
+/// long, and what was read by then is taken: waiting longer would be waiting for something
+/// the program left behind that holds them open.
+fn said_by(out: &Written, err: &Written, until: Instant) -> Said {
+    while !(out.at_end() && err.at_end()) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(5));
+    }
+    Said {
+        status: None,
+        out: out.so_far(),
+        err: err.so_far(),
+    }
+}
+
+/// What a program wrote to one of its pipes, as it wrote it.
+struct Written {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    /// The pipe is at its end.
+    at_end: Arc<AtomicBool>,
+}
+
+impl Written {
+    fn read(pipe: Option<impl Read + Send + 'static>) -> Self {
+        let written = Self {
+            bytes: Arc::new(Mutex::new(Vec::new())),
+            at_end: Arc::new(AtomicBool::new(false)),
+        };
+        let (bytes, at_end) = (Arc::clone(&written.bytes), Arc::clone(&written.at_end));
+        thread::spawn(move || {
+            if let Some(mut pipe) = pipe {
+                let mut buffer = vec![0u8; 64 * 1024];
+                // A chunk at a time, and the lock with each: what was read is taken while the
+                // rest may still be coming. A pipe that cannot be read is at its end.
+                while let Ok(read) = pipe.read(&mut buffer)
+                    && read != 0
+                {
+                    bytes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend_from_slice(&buffer[..read]);
+                }
+            }
+            at_end.store(true, Ordering::Release);
+        });
+        written
+    }
+
+    fn at_end(&self) -> bool {
+        self.at_end.load(Ordering::Acquire)
+    }
+
+    /// What was read so far.
+    fn so_far(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.bytes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 /// How the program ended, in the words of the shell.
@@ -836,5 +908,45 @@ Signed-off-by: Probe <probe@example.org>
         );
         let silent = ended("sleep 30");
         assert!(!silent.contains("was ended after 0 s:"), "{silent}");
+    }
+
+    #[test]
+    fn what_a_program_left_behind_holding_its_pipes_does_not_hold_loreroll() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let none = BTreeMap::new();
+
+        // Ended for running too long: what it left behind is ended with it, and loreroll
+        // does not wait for what that one holds.
+        let started = Instant::now();
+        let ended = said(
+            "sh",
+            &["-c", "(sleep 5) & sleep 5"],
+            None,
+            dir.path(),
+            &none,
+            Duration::from_millis(300),
+        )
+        .expect_err("it runs for too long")
+        .to_string();
+        assert!(started.elapsed() < Duration::from_secs(4), "{ended}");
+        assert!(ended.contains("was ended after 0 s"), "{ended}");
+
+        // Ended well, with what it left behind still holding its pipes: what it said is
+        // taken all the same, and loreroll goes on.
+        let started = Instant::now();
+        let done = said(
+            "sh",
+            &["-c", "echo out; (sleep 5) & exit 0"],
+            None,
+            dir.path(),
+            &none,
+            Duration::from_secs(60),
+        )
+        .expect("it ends");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(
+            (done.status, done.stdout()),
+            (Some(0), String::from("out\n"))
+        );
     }
 }

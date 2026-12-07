@@ -40,12 +40,15 @@ pub struct Refused {
 
 /// The thread as one JSON document.
 pub fn opened(thread: &AnchoredThread, error: &Option<String>) -> serde_json::Result<String> {
-    serde_json::to_string_pretty(&Opened {
-        schema_version: SCHEMA_VERSION,
-        engine_revision: ENGINE_REVISION,
-        loaded: Loaded { error },
-        thread,
-    })
+    document(
+        &Opened {
+            schema_version: SCHEMA_VERSION,
+            engine_revision: ENGINE_REVISION,
+            loaded: Loaded { error },
+            thread,
+        },
+        true,
+    )
 }
 
 /// The failure as one JSON document.
@@ -80,7 +83,7 @@ pub fn refused(failure: &Failure) -> serde_json::Result<String> {
             retry_after: None,
         },
     };
-    serde_json::to_string(&refused)
+    document(&refused, false)
 }
 
 fn kind(error: &Error) -> &'static str {
@@ -98,6 +101,28 @@ fn kind(error: &Error) -> &'static str {
         Error::NoVersion { .. } => "no_version",
         Error::Uncached { .. } => "uncached",
     }
+}
+
+/// The value as one JSON document. A control character that JSON lets through as it is —
+/// DEL and the C1 range — is written as an escape: mail is written by other people, and
+/// nothing loreroll prints is to be taken for a terminal command.
+fn document<T: Serialize>(value: &T, pretty: bool) -> serde_json::Result<String> {
+    let json = if pretty {
+        serde_json::to_string_pretty(value)?
+    } else {
+        serde_json::to_string(value)?
+    };
+    // Outside a string JSON has nothing but its own ASCII: these are inside one.
+    Ok(json
+        .chars()
+        .map(|c| {
+            if matches!(c, '\u{7f}' | '\u{80}'..='\u{9f}') {
+                format!("\\u{:04x}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect())
 }
 
 /// The series of a repository, as one JSON document.
@@ -133,7 +158,7 @@ impl<'a> Status<'a> {
 
     /// The document as one JSON text.
     pub fn json(&self) -> serde_json::Result<String> {
-        serde_json::to_string_pretty(self)
+        document(self, true)
     }
 
     /// The same, as lines for a terminal or a pipe, with no newline after the last.
@@ -340,7 +365,7 @@ impl<'a> Trailers<'a> {
 
     /// The same, as one JSON text.
     pub fn json(&self) -> serde_json::Result<String> {
-        serde_json::to_string_pretty(self)
+        document(self, true)
     }
 
     /// The same, as lines for a terminal or a pipe, with no newline after the last.
@@ -606,6 +631,18 @@ mod tests {
                 "uncommitted changes\n",
                 "  not sent yet",
             )
+        );
+    }
+
+    #[test]
+    fn a_document_is_one_whatever_it_holds_and_carries_no_terminal_commands() {
+        let said = String::from("a\u{1b}b\u{7f}c\u{9b}d\u{85}e\u{a0}f");
+        let document = document(&said, false).expect("a document");
+        assert_eq!(document, "\"a\\u001bb\\u007fc\\u009bd\\u0085e\u{a0}f\"");
+        assert!(!document.contains(char::is_control));
+        assert_eq!(
+            serde_json::from_str::<String>(&document).expect("the document is one"),
+            said
         );
     }
 }

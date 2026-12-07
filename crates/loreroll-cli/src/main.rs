@@ -223,7 +223,7 @@ fn show_status(asked: Status) -> ExitCode {
             Err(error) => complain(&io::Error::other(error).into()),
         }
     } else {
-        print(&status.text())
+        show(&status.text())
     }
 }
 
@@ -299,7 +299,7 @@ fn show_trailers(asked: Trailers) -> ExitCode {
             Err(error) => complain(&io::Error::other(error).into()),
         }
     } else {
-        print(&told.text())
+        show(&told.text())
     }
 }
 
@@ -370,15 +370,13 @@ fn the_series<'a>(
 }
 
 fn shown(open: &Open, thread: &AnchoredThread, info: &LoadInfo) -> ExitCode {
-    let text = if open.json {
-        match report::opened(thread, &info.error) {
-            Ok(text) => text,
-            Err(error) => return complain(&io::Error::other(error).into()),
-        }
-    } else {
-        tui::render::dump(thread, TEXT_WIDTH)
-    };
-    print(&text)
+    if open.json {
+        return match report::opened(thread, &info.error) {
+            Ok(document) => print(&document),
+            Err(error) => complain(&io::Error::other(error).into()),
+        };
+    }
+    show(&tui::render::dump(thread, TEXT_WIDTH))
 }
 
 /// The failure as JSON for whoever reads `--json`: the document says what went wrong, and
@@ -399,11 +397,17 @@ fn complain(failure: &Failure) -> ExitCode {
     ExitCode::from(1)
 }
 
+/// Writes text out, with every control character but the line break and the tab written out
+/// as text: mail is written by other people, and is not to give the terminal commands.
+fn show(text: &str) -> ExitCode {
+    print(&printable(text))
+}
+
+/// Writes what is given out as it is: a JSON document, with its control characters written
+/// as JSON writes them, or text made printable already.
 fn print(text: &str) -> ExitCode {
     let mut out = io::stdout().lock();
-    // Mail is written by other people: what comes of it is not given to the terminal as
-    // commands. A JSON document has none to give: its own are written as text already.
-    let shown = writeln!(out, "{}", printable(text)).and_then(|()| out.flush());
+    let shown = writeln!(out, "{text}").and_then(|()| out.flush());
     if shown.is_ok() {
         ExitCode::SUCCESS
     } else {

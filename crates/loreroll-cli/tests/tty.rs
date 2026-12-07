@@ -13,6 +13,7 @@ mod repository;
 use archive::{Answer, Archive, gzipped};
 
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -497,11 +498,12 @@ fn b4_is_here() -> bool {
     false
 }
 
-/// The workbench on a series whose review collected a trailer, with the box of trailers up:
-/// b4 said what it would add. `TMPDIR` is a directory of the test's, where the mailbox b4
-/// reads is written: that is the second of the three.
+/// The workbench on a series whose review collected a trailer, with the review on the
+/// screen. `scratch` is `TMPDIR`: a directory of the test's, where the mailbox b4 reads is
+/// written. `more` is added to the program's surroundings. What comes back is the home of
+/// the program's own, the repository, and the session.
 #[allow(clippy::expect_used)]
-fn offered() -> (TempDir, TempDir, Session) {
+fn workbench(scratch: &TempDir, more: &[(&str, &str)]) -> (TempDir, TempDir, Session) {
     let archive = Archive::start(Answer::Thread {
         body: gzipped(&mbox::thread(&format!("Needs a comment.\n\n{REVIEWED}"))),
         etag: "\"v1\"",
@@ -509,20 +511,29 @@ fn offered() -> (TempDir, TempDir, Session) {
     let repo = repository::repo(repository::COVER_SENT, true);
     repository::checkout(repo.path(), "b4/probe");
     let home = tempfile::tempdir().expect("a home");
-    let scratch = tempfile::tempdir().expect("a directory for what is written out");
-    let home = home.path().to_str().expect("text");
-    let mut surroundings = surroundings(&archive.base_url, home);
+    let mut surroundings = surroundings(&archive.base_url, home.path().to_str().expect("text"));
     surroundings.push(("TMPDIR", scratch.path().display().to_string()));
     let surroundings = surroundings
         .iter()
         .map(|(name, value)| (*name, value.as_str()))
+        .chain(more.iter().copied())
         .collect::<Vec<_>>();
-    let mut session = Session::in_dir(repo.path(), &surroundings);
+    let session = Session::in_dir(repo.path(), &surroundings);
     assert!(
         session.shows("comment."),
         "the review of what the series sent is on the screen:\n{}",
         screen(&session)
     );
+    (home, repo, session)
+}
+
+/// The same once `T` was pressed: the box of trailers is over the page, and b4 said what it
+/// would add. What comes back is the repository, the directory the mailbox b4 reads is
+/// written to, and the session.
+#[allow(clippy::expect_used)]
+fn offered() -> (TempDir, TempDir, Session) {
+    let scratch = tempfile::tempdir().expect("a directory for what is written out");
+    let (_home, repo, mut session) = workbench(&scratch, &[]);
 
     // The box over the page says which trailers b4 would add, and the command that adds them.
     session.press(b"T");
@@ -657,6 +668,106 @@ fn a_signal_with_the_box_of_trailers_up_takes_the_mailbox_with_it() {
     assert!(
         nothing_left(&scratch),
         "the mailbox b4 read goes with the workbench"
+    );
+}
+
+/// A `b4` ahead of the real one on the path that says nothing of the trailers for a long
+/// time: asking it is still going on when a session ends.
+#[allow(clippy::expect_used)]
+fn slow_b4() -> TempDir {
+    let real = std::env::var_os("PATH")
+        .expect("a path")
+        .to_string_lossy()
+        .split(':')
+        .map(|dir| Path::new(dir).join("b4"))
+        .find(|b4| b4.is_file())
+        .expect("b4 is installed");
+    let dir = tempfile::tempdir().expect("a directory");
+    let shim = dir.path().join("b4");
+    std::fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *' trailers '*) sleep 15; exit 1;; esac\nexec '{}' \"$@\"\n",
+            real.display()
+        ),
+    )
+    .expect("the shim is written");
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).expect("the shim runs");
+    dir
+}
+
+/// The workbench with b4 asked about the trailers, and not answered yet. What comes back is
+/// what `slow_b4` made, the directory the mailbox b4 reads is written to, and the session.
+#[allow(clippy::expect_used)]
+fn asking() -> (TempDir, TempDir, Session) {
+    let slow = slow_b4();
+    let scratch = tempfile::tempdir().expect("a directory for what is written out");
+    let path = format!(
+        "{}:{}",
+        slow.path().display(),
+        std::env::var("PATH").expect("a path")
+    );
+    let (_home, _repo, mut session) = workbench(&scratch, &[("PATH", &path)]);
+    session.press(b"T");
+    assert!(
+        session.shows("asking b4 about the trailers"),
+        "b4 is being asked:\n{}",
+        screen(&session)
+    );
+    // The mailbox is written out before b4 is asked, and is there while b4 reads it.
+    assert!(
+        !nothing_left(&scratch),
+        "the mailbox for b4 is written before b4 is asked"
+    );
+    (slow, scratch, session)
+}
+
+#[test]
+fn quitting_while_b4_is_still_asked_about_the_trailers_takes_the_mailbox_with_it() {
+    if !b4_is_here() {
+        return;
+    }
+    let (_slow, scratch, mut session) = asking();
+
+    session.press(b"q");
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+
+    assert_eq!(ended.code, 0, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+    assert!(
+        !ended.shown.contains("y adds them"),
+        "b4 had not answered:\n{}",
+        ended.shown
+    );
+    assert!(
+        nothing_left(&scratch),
+        "the mailbox b4 read goes with the workbench, b4 not done with asking"
+    );
+}
+
+#[test]
+fn a_signal_while_b4_is_still_asked_about_the_trailers_takes_the_mailbox_with_it() {
+    if !b4_is_here() {
+        return;
+    }
+    let (_slow, scratch, session) = asking();
+    let pid = session
+        .child
+        .process_id()
+        .expect("the interface has a process");
+    let sent = Command::new("sh")
+        .args(["-c", &format!("kill -TERM {pid}")])
+        .status();
+    assert!(sent.expect("the signal is sent").success());
+
+    let ended = session.end(LEAVES_THE_SCREEN);
+
+    assert_eq!(ended.code, 143, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
+    assert!(
+        nothing_left(&scratch),
+        "the mailbox b4 read goes with the workbench, b4 not done with asking"
     );
 }
 

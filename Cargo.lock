@@ -885,6 +885,7 @@ dependencies = [
  "mail-parser",
  "postcard",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

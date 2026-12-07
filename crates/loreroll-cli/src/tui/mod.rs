@@ -193,15 +193,16 @@ fn session(
     // One worker, one job at a time: neither b4 nor the archive is asked of at once.
     let (jobs, work) = mpsc::channel::<Job>();
     let posted = Arc::new(Mutex::new(Posted::default()));
-    let worker = {
-        let posted = Arc::clone(&posted);
-        thread::spawn(move || {
-            for job in work {
-                job.run(&tx, &client, cache.as_ref().as_ref(), &posted);
-            }
-        })
-    };
-    let mut app = App::start(mode, asks, jobs);
+    let worker = thread::spawn(move || {
+        for job in work {
+            job.run(&tx, &client, cache.as_ref().as_ref());
+        }
+    });
+    let mut app = App::start(mode, asks, jobs, Arc::clone(&posted));
+    // The room of the mailbox for b4 goes with the session, however it ends: by a key, a
+    // signal, a failure or a panic. What b4 has open it goes on reading; the process is
+    // ending anyway.
+    let leaving = Leaving(Arc::clone(&posted));
     let outcome = shown(&mut terminal, &rx, &mut app);
     // b4 let to rewrite the commits is waited for: ended halfway it would leave the branch
     // between two states, and what it came to would be lost with the session.
@@ -212,11 +213,7 @@ fn session(
     } else {
         None
     };
-    // The mailbox b4 read goes with the session, and one still being written is taken away
-    // when it comes back.
-    let mut held = posted.lock().unwrap_or_else(PoisonError::into_inner);
-    held.closed = true;
-    held.mailbox = None;
+    drop(leaving);
     match (outcome, unadded) {
         (Ok(_), Some(why)) => Err(Failure::Said(why)),
         (outcome, _) => outcome,
@@ -249,22 +246,49 @@ fn shown(
     }
 }
 
-/// What the worker and the thread that ends the session share about the trailers: the mailbox
-/// written out for b4 stays here from the offer to what adds them.
+/// What the worker and the thread that ends the session share about the trailers: the room
+/// the mailbox for b4 is written in is made before b4 is asked, and is taken away when the
+/// offer is over or the session ends, whatever became of asking.
 #[derive(Default)]
 struct Posted {
-    /// The mailbox of the last offer, until it is added from or the session ends.
-    mailbox: Option<Mailbox>,
-    /// The session ended: a mailbox that comes back after that goes with it.
-    closed: bool,
+    /// The room of the offer, until it is over.
+    room: Option<Arc<Mailbox>>,
+}
+
+impl Posted {
+    /// Keeps the room an offer is made in, taking the room of the offer before back.
+    fn hold(&mut self, room: Arc<Mailbox>) {
+        self.take_back();
+        self.room = Some(room);
+    }
+
+    /// Takes the room away. A b4 still reading the mail goes on reading what it has open.
+    fn take_back(&mut self) {
+        if let Some(room) = self.room.take() {
+            room.remove();
+        }
+    }
+}
+
+/// Takes the room away when the session leaves, however it leaves.
+struct Leaving(Arc<Mutex<Posted>>);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_back();
+    }
 }
 
 /// Why b4 added nothing, as the worker last said of it: `None` when it added them.
 fn unadded(rx: &Receiver<Message>) -> Option<String> {
     let mut why = None;
-    while let Ok(Message::Trailers(asked)) = rx.try_recv() {
-        if let Err(refused) = asked.result {
-            why = Some(refused);
+    while let Ok(message) = rx.try_recv() {
+        // What else was said on the way, by the worker or by a signal, is nothing to this.
+        if let Message::Trailers(asked) = message {
+            why = asked.result.as_ref().err().cloned();
         }
     }
     why
@@ -326,12 +350,14 @@ enum Job {
         revalidate: Revalidate,
     },
     /// Ask `b4` which trailers the review of `version` of the series collected, from the
-    /// thread the cache holds at `where_at`; with `apply`, have it add them.
+    /// thread the cache holds at `where_at`, written into `room`; with `apply`, have it add
+    /// them from what it read.
     Trailers {
         dir: PathBuf,
         series: Box<Series>,
         version: u32,
         where_at: LoreLocator,
+        room: Arc<Mailbox>,
         apply: bool,
     },
 }
@@ -353,15 +379,8 @@ impl Job {
     }
 
     /// Does it on the worker's thread. Whatever comes of it, a panic included, is one message:
-    /// the interface must not be left waiting for news that never comes. The mailbox written
-    /// out for b4 is left in `posted` for the thread that ends the session.
-    fn run(
-        self,
-        tx: &Sender<Message>,
-        client: &LoreClient,
-        cache: Option<&Cache>,
-        posted: &Mutex<Posted>,
-    ) {
+    /// the interface must not be left waiting for news that never comes.
+    fn run(self, tx: &Sender<Message>, client: &LoreClient, cache: Option<&Cache>) {
         let said = tx.clone();
         let mut report = move |stage| {
             let _ = said.send(Message::Stage(stage));
@@ -405,13 +424,14 @@ impl Job {
                 series,
                 version,
                 where_at,
+                room,
                 apply,
             } => Message::Trailers(Box::new(Asked {
                 branch: series.branch.clone(),
                 version,
                 result: caught("the trailers", || {
                     Git::at(&dir)
-                        .and_then(|git| trailers(&git, &series, &where_at, cache, posted, apply))
+                        .and_then(|git| trailers(&git, &series, &where_at, cache, &room, apply))
                 })
                 .map_err(|error| error.to_string()),
             })),
@@ -502,40 +522,30 @@ fn read(
 }
 
 /// Asks `b4` about the trailers the review of the thread at `where_at` collected, and has it
-/// add them when `apply` is set. b4 reads the thread from a mailbox written out of the cache,
-/// left in `posted` for what adds them: that reads the one the offer was made from.
+/// add them when `apply` is set. b4 reads the thread from the mailbox in `room`, which the
+/// thread that gives the job made: with `apply` that is the one the offer was made from.
 fn trailers(
     git: &Git,
     series: &Series,
     where_at: &LoreLocator,
     cache: Option<&Cache>,
-    posted: &Mutex<Posted>,
+    room: &Mailbox,
     apply: bool,
 ) -> Result<Collected, Error> {
     if apply {
         // What was listed is what is added: the mailbox the offer was made from.
-        let mut held = posted.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(mailbox) = held
-            .mailbox
-            .take()
-            .filter(|mailbox| mailbox.holds(where_at))
-        else {
+        if !room.holds(where_at) || !room.path().is_file() {
             return Err(Error::Uncached {
                 msgid: where_at.msgid.clone(),
             });
-        };
-        return review::trailers(series, &mailbox, git, true);
+        }
+        return review::trailers(series, room, git, true);
     }
     let cache = cache.ok_or(Error::Uncached {
         msgid: where_at.msgid.clone(),
     })?;
-    let mailbox = review::mailbox(cache, where_at)?;
-    let collected = review::trailers(series, &mailbox, git, false)?;
-    let mut held = posted.lock().unwrap_or_else(PoisonError::into_inner);
-    if !held.closed {
-        held.mailbox = Some(mailbox);
-    }
-    Ok(collected)
+    room.fill(cache)?;
+    review::trailers(series, room, git, false)
 }
 
 /// How far the worker is through a job, as the page says of it. Empty when it is nothing
@@ -658,11 +668,18 @@ struct App {
     /// b4 is rewriting the commits of the series: what it comes to is not lost with the
     /// session.
     rewriting: bool,
+    /// The room of the mailbox for b4, which the thread that ends the session takes away.
+    posted: Arc<Mutex<Posted>>,
 }
 
 impl App {
     /// The page before anything was read, with the first job on its way to the worker.
-    fn start(mode: Mode, asks: Revalidate, worker: Sender<Job>) -> Self {
+    fn start(
+        mode: Mode,
+        asks: Revalidate,
+        worker: Sender<Job>,
+        posted: Arc<Mutex<Posted>>,
+    ) -> Self {
         let (phase, first) = match &mode {
             Mode::Open { source } => (
                 Phase::Loading {
@@ -697,6 +714,7 @@ impl App {
             help: false,
             offer: None,
             rewriting: false,
+            posted,
         };
         app.give(first);
         app
@@ -1000,6 +1018,19 @@ impl App {
         };
         match series.thread_of(version) {
             Ok(where_at) => {
+                // The room for the mailbox is made here, before b4 is asked: it is the
+                // session's to take away, however the session ends and whatever b4 is doing.
+                let room = match Mailbox::room(&where_at) {
+                    Ok(room) => Arc::new(room),
+                    Err(error) => {
+                        self.remark = Some(error.to_string());
+                        return;
+                    }
+                };
+                self.posted
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .hold(Arc::clone(&room));
                 self.offer = Some(Offer {
                     branch: series.branch.clone(),
                     version,
@@ -1012,6 +1043,7 @@ impl App {
                     series: Box::new(series.clone()),
                     version,
                     where_at,
+                    room,
                     apply: false,
                 };
                 self.give(job);
@@ -1037,14 +1069,21 @@ impl App {
         };
         self.offer = Some(match result {
             Ok(Collected::WouldAdd { listed, apply }) => offer(listed, Some(apply)),
-            Ok(Collected::NothingToAdd) => offer(String::from("No trailer updates found."), None),
+            Ok(Collected::NothingToAdd) => {
+                self.clear_room();
+                offer(String::from("No trailer updates found."), None)
+            }
             Ok(Collected::Done(said)) => {
                 // The commits changed: what b4 and the branch say of the series is read
                 // again.
                 self.read_again();
+                self.clear_room();
                 offer(said, None)
             }
-            Err(why) => offer(why, None),
+            Err(why) => {
+                self.clear_room();
+                offer(why, None)
+            }
         });
     }
 
@@ -1068,11 +1107,22 @@ impl App {
         };
         let version = offer.version;
         offer.said = String::from("adding the trailers…");
+        // The room the offer was made from, with the mail b4 read.
+        let room = self
+            .posted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .room
+            .clone();
+        let Some(room) = room.filter(|room| room.holds(&where_at)) else {
+            return;
+        };
         let job = Job::Trailers {
             dir: bench.root().to_path_buf(),
             series: Box::new(series),
             version,
             where_at,
+            room,
             apply: true,
         };
         self.give(job);
@@ -1083,6 +1133,17 @@ impl App {
     fn scroll_offer(&mut self, by: i16) {
         if let Some(offer) = self.offer.as_mut() {
             offer.top = offer.top.saturating_add_signed(by);
+        }
+    }
+
+    /// Takes the room of the mailbox back once b4 is not adding: the offer is over, or the
+    /// box was closed. While b4 adds it reads the mail, and the room stays until it is done.
+    fn clear_room(&mut self) {
+        if !self.rewriting {
+            self.posted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take_back();
         }
     }
 
@@ -1183,7 +1244,10 @@ fn offered(app: &mut App, key: KeyCode) -> Action {
         return Action::None;
     }
     match key {
-        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('T') => app.offer = None,
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('T') => {
+            app.offer = None;
+            app.clear_room();
+        }
         KeyCode::Char('?') => app.help = true,
         KeyCode::Char('y') => app.add_trailers(),
         KeyCode::Char('j') | KeyCode::Down => app.scroll_offer(1),
@@ -1402,7 +1466,11 @@ mod tests {
     /// to look at instead of being done.
     fn started(mode: Mode) -> (App, Receiver<Job>) {
         let (worker, given) = mpsc::channel();
-        (App::start(mode, Revalidate::WhenStale, worker), given)
+        let posted = Arc::new(Mutex::new(Posted::default()));
+        (
+            App::start(mode, Revalidate::WhenStale, worker, posted),
+            given,
+        )
     }
 
     /// The interface with the fixture's thread shown, as `open` leaves it once it came.
@@ -1924,6 +1992,80 @@ mod tests {
     /// What the status line says.
     fn said(app: &App) -> String {
         state(app)[0].to_string()
+    }
+
+    #[test]
+    fn the_room_of_the_mailbox_is_taken_back_when_the_offer_is_over_or_the_session_ends() {
+        let room_of = |given: &Receiver<Job>| match given.try_recv() {
+            Ok(Job::Trailers { room, .. }) => room,
+            other => panic!("b4 is asked about the trailers: {other:?}"),
+        };
+        let room_stands =
+            |room: &Mailbox| room.path().parent().is_some_and(std::path::Path::exists);
+        let asked = || {
+            let (mut app, given) = workbench(vec![series("b4/probe", &[1])], None);
+            on_key(&mut app, pressed(KeyCode::Char('T')));
+            let room = room_of(&given);
+            (app, given, room)
+        };
+
+        // The box closes while b4 is still being asked: the job keeps the room, and the
+        // room is taken away all the same.
+        let (mut app, _given, room) = asked();
+        assert!(room_stands(&room), "the room is made before b4 is asked");
+        on_key(&mut app, pressed(KeyCode::Char('q')));
+        assert!(!room_stands(&room), "the room goes with the box");
+
+        // The session ends with the box still up.
+        let (app, _given, room) = asked();
+        drop(Leaving(Arc::clone(&app.posted)));
+        assert!(!room_stands(&room), "the room goes with the session");
+
+        // The box closes while b4 adds: b4 reads the mail, and the room stays until it is done.
+        let (mut app, given, room) = asked();
+        let (tx, rx) = mpsc::channel();
+        tx.send(answered(Ok(Collected::WouldAdd {
+            listed: String::from("+ Reviewed-by: Rev <rev@example.org>"),
+            apply: adding(),
+        })))
+        .expect("the answer arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        on_key(&mut app, pressed(KeyCode::Char('y')));
+        assert!(
+            matches!(given.try_recv(), Ok(Job::Trailers { apply: true, .. })),
+            "b4 is let to add them"
+        );
+        on_key(&mut app, pressed(KeyCode::Char('q')));
+        assert!(room_stands(&room), "the room stays while b4 adds");
+        tx.send(answered(Ok(Collected::Done(String::from(
+            "Trailers updated.",
+        )))))
+        .expect("the answer arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert!(!room_stands(&room), "the room goes once b4 is done");
+    }
+
+    #[test]
+    fn why_b4_added_nothing_is_the_last_the_worker_said_of_it_whatever_was_said_on_the_way() {
+        let (tx, rx) = mpsc::channel();
+        for message in [
+            Message::Signal(signal_hook::consts::SIGINT),
+            answered(Err(String::from("b4 refused"))),
+            Message::Signal(signal_hook::consts::SIGTERM),
+        ] {
+            tx.send(message).expect("it is said on the way");
+        }
+        assert_eq!(unadded(&rx).as_deref(), Some("b4 refused"));
+
+        // A refusal told of before is not b4's last word.
+        let (tx, rx) = mpsc::channel();
+        for message in [
+            answered(Err(String::from("b4 refused"))),
+            answered(Ok(Collected::Done(String::from("Trailers updated.")))),
+        ] {
+            tx.send(message).expect("it is said on the way");
+        }
+        assert_eq!(unadded(&rx), None);
     }
 
     #[test]

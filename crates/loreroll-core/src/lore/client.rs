@@ -297,13 +297,13 @@ fn redirected(from: &str, location: &str) -> Option<String> {
     Some(format!("{scheme}://{authority}{path}"))
 }
 
-/// The instance an address is on, as the state file names one: its scheme and its authority.
+/// The instance an address is on, as the state file names one: its scheme and its host.
 fn instance(at: &str) -> String {
     let Some((scheme, rest)) = at.split_once("://") else {
         return at.trim_end_matches('/').to_string();
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    format!("{scheme}://{authority}")
+    format!("{scheme}://{}", bare(scheme, authority))
 }
 
 /// Whether an address is where the request already went, or the same over TLS: the same host
@@ -315,20 +315,23 @@ fn same_origin(scheme: &str, authority: &str, to_scheme: &str, to_authority: &st
     ) {
         return false;
     }
-    let bare = |scheme: &str, authority: &str| {
-        let host = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host)
-            .to_ascii_lowercase();
-        let default_port = match scheme {
-            "http" => ":80",
-            "https" => ":443",
-            _ => "",
-        };
-        host.strip_suffix(default_port)
-            .map_or_else(|| host.clone(), str::to_string)
-    };
     bare(scheme, authority) == bare(to_scheme, to_authority)
+}
+
+/// The host of an authority, as one host is one host: without who is named in it, and
+/// without a port that is the scheme's own.
+fn bare(scheme: &str, authority: &str) -> String {
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+        .to_ascii_lowercase();
+    let default_port = match scheme {
+        "http" => ":80",
+        "https" => ":443",
+        _ => "",
+    };
+    host.strip_suffix(default_port)
+        .map_or_else(|| host.clone(), str::to_string)
 }
 
 pub(super) fn condition_of(headers: &ureq::http::HeaderMap) -> Condition {
@@ -436,6 +439,17 @@ mod tests {
         assert_eq!(
             instance("https://lore.kernel.org/all/a@b/t.mbox.gz"),
             instance("https://lore.kernel.org/")
+        );
+        // One host is one instance, however it is spelled.
+        for same in [
+            "https://lore.kernel.org:443/",
+            "https://ada@lore.kernel.org/",
+        ] {
+            assert_eq!(instance(same), instance("https://lore.kernel.org"));
+        }
+        assert_ne!(
+            instance("https://lore.kernel.org:8443/"),
+            instance("https://lore.kernel.org")
         );
         let client = LoreClient::new();
         let (first, second) = ("https://one.example", "https://two.example");

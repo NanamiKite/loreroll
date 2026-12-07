@@ -336,6 +336,25 @@ fn a_thread_the_cache_does_not_hold_whole_is_written_out_for_no_one() {
 }
 
 #[test]
+fn a_room_taken_away_stays_taken() {
+    let held = held(PATCH, REVIEWED);
+    let room = review::Mailbox::room(&held.where_at()).expect("a room");
+    room.fill(&held.cache())
+        .expect("the mail is written into the room");
+    assert!(room.path().is_file());
+
+    // The session ends while b4 may still be reading: what was written goes with the room,
+    // and a mail that comes late finds no room.
+    room.remove();
+    assert!(!room.path().exists());
+    assert!(room.fill(&held.cache()).is_err());
+    assert!(
+        !room.path().parent().is_some_and(|room| room.exists()),
+        "nothing is written into a room taken away"
+    );
+}
+
+#[test]
 fn a_message_id_starting_with_a_dash_is_given_to_b4_as_what_it_is() {
     if !has(&["b4", "--version"]) || !has(&["git", "filter-repo", "--version"]) {
         eprintln!("b4 or git-filter-repo is not installed here: nothing to ask of it");

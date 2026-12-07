@@ -462,29 +462,14 @@ fn written_out(asked: &Send, git: &Git, series: &Series, held: &mut Held) -> Exi
              shows the messages as they would go out, and sends nothing",
         )));
     }
-    // Where the series stands before b4 is asked to write its messages out: what goes out is
-    // to be what was written out and looked over, and b4 sends the series as the repository
-    // holds it then.
-    let before = match asked.whom {
-        Some(_) => match send::Standing::of(git, series) {
-            Ok(stood) => Some(stood),
-            Err(refusal) => return complain(&refused_of(&series.branch, refusal)),
-        },
-        None => None,
-    };
+    // What b4 wrote stands for the series as it stood all the while b4 was at it, in the work
+    // tree that had its branch checked out: where it stood then comes with the messages, and
+    // nothing goes out that was written out for no one series.
     let preview = match send::preview(git, series, asked.sign) {
         Ok(preview) => preview,
         Err(refusal) => return complain(&refused_of(&series.branch, refusal)),
     };
-    // b4 takes a while: the series is to stand as it did when b4 was asked, or the messages
-    // were written out for no one series.
-    let stood = match before {
-        Some(before) => match send::stood_while_writing(before, send::Standing::of(git, series)) {
-            Ok(stood) => Some(stood),
-            Err(refusal) => return complain(&refused_of(&series.branch, refusal)),
-        },
-        None => None,
-    };
+    let stood = asked.whom.is_some().then(|| preview.stood().clone());
     let told = match report::Preview::of(series, &preview, asked.sign) {
         Ok(told) => told,
         Err(error) => return complain(&error.into()),

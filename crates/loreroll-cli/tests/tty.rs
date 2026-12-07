@@ -941,13 +941,7 @@ fn a_signal_with_the_box_of_trailers_up_takes_the_mailbox_with_it() {
 /// `seconds` and then fails: the asking is still going on when a session ends.
 #[allow(clippy::expect_used)]
 fn slow_b4(word: &str, seconds: u64) -> TempDir {
-    let real = std::env::var_os("PATH")
-        .expect("a path")
-        .to_string_lossy()
-        .split(':')
-        .map(|dir| Path::new(dir).join("b4"))
-        .find(|b4| b4.is_file())
-        .expect("b4 is installed");
+    let real = real_b4();
     let dir = tempfile::tempdir().expect("a directory");
     let shim = dir.path().join("b4");
     std::fs::write(
@@ -960,6 +954,71 @@ fn slow_b4(word: &str, seconds: u64) -> TempDir {
     .expect("the shim is written");
     std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).expect("the shim runs");
     dir
+}
+
+/// The `b4` installed here, by its path.
+#[allow(clippy::expect_used)]
+fn real_b4() -> std::path::PathBuf {
+    std::env::var_os("PATH")
+        .expect("a path")
+        .to_string_lossy()
+        .split(':')
+        .map(|dir| Path::new(dir).join("b4"))
+        .find(|b4| b4.is_file())
+        .expect("b4 is installed")
+}
+
+/// A `b4` ahead of the real one on the path that, asked to write the messages out, says so in
+/// the file `asked`; once the file `hold` is there, it goes on only when the file `release`
+/// is: the messages are still to be written while the work tree is dealt with elsewhere. Kept
+/// so that it is there as long as b4 runs.
+#[allow(clippy::expect_used)]
+fn b4_held_before_writing(asked: &Path, hold: &Path, release: &Path) -> TempDir {
+    let real = real_b4();
+    let dir = tempfile::tempdir().expect("a directory");
+    let shim = dir.path().join("b4");
+    std::fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *' -o '*) touch '{}'; if [ -e '{}' ]; then while [ ! -e '{}' ]; do sleep 0.05; done; fi;; esac\nexec '{}' \"$@\"\n",
+            asked.display(),
+            hold.display(),
+            release.display(),
+            real.display()
+        ),
+    )
+    .expect("the shim is written");
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).expect("the shim runs");
+    dir
+}
+
+/// The directory of what is said of b4, kept as long as b4 runs; the file in it that says b4
+/// was asked to write the messages out; the file that has b4 held from then on; the file that
+/// lets it go on; and the `b4` held so.
+#[allow(clippy::expect_used)]
+fn held_b4() -> (
+    TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    TempDir,
+) {
+    let room = tempfile::tempdir().expect("a place for what is said of b4");
+    let asked = room.path().join("asked");
+    let hold = room.path().join("hold");
+    let release = room.path().join("release");
+    let held = b4_held_before_writing(&asked, &hold, &release);
+    (room, asked, hold, release, held)
+}
+
+/// Waits until b4 says it was asked to write the messages out, where it is held.
+#[allow(clippy::expect_used)]
+fn until_b4_is_asked_to_write(asked: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !asked.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(asked.exists(), "b4 was asked to write the messages out");
 }
 
 /// The workbench with b4 asked about the trailers, and not answered yet. What comes back is
@@ -1056,6 +1115,43 @@ fn letter(recipients: &[&str]) -> String {
     letter
 }
 
+/// The cover letter of another series, as b4 keeps it: it has somewhere to go.
+const ANOTHER: &str = "frobnicator: another thing
+
+Another series.
+
+To: Series List <series@example.org>
+
+--- b4-submit-tracking ---
+# This section is used internally by b4 prep for tracking purposes.
+{
+  \"series\": {
+    \"revision\": 1,
+    \"change-id\": \"20261207-frobnicator-0123456789ab\",
+    \"prefixes\": []
+  }
+}
+";
+
+/// Another series b4 manages in the repository, on `b4/another`: a cover letter and a patch,
+/// from where `main` stands. The branch checked out when this began is left checked out.
+#[allow(clippy::expect_used)]
+fn another_series(repo: &Path) {
+    let here = said_in(repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    said_in(repo, &["checkout", "-q", "main"]);
+    said_in(repo, &["checkout", "-q", "-b", "b4/another"]);
+    std::fs::write(repo.join("cover.txt"), ANOTHER).expect("the letter is written");
+    said_in(repo, &["commit", "-q", "--allow-empty", "-F", "cover.txt"]);
+    std::fs::remove_file(repo.join("cover.txt")).expect("the letter leaves nothing behind");
+    std::fs::write(
+        repo.join("a.c"),
+        "\tint ret = frob_disable(f);\n\tif (ret)\n\t\treturn ret;\n\treturn 0;\n}\n",
+    )
+    .expect("a.c is changed");
+    said_in(repo, &["commit", "-q", "-am", "frobnicator: another thing"]);
+    said_in(repo, &["checkout", "-q", here.trim_end()]);
+}
+
 /// What git said in `dir` of `args`, which ran well.
 #[allow(clippy::expect_used)]
 fn said_in(dir: &Path, args: &[&str]) -> String {
@@ -1130,14 +1226,16 @@ sed -i '1s/.*/\\tint ret = 0;/' \"$2\"
 /// once the page is up.
 #[allow(clippy::expect_used)]
 fn unsent(repo: &TempDir, more: &[(&str, &str)]) -> (TempDir, Session) {
-    unsent_in(repo, more, None)
+    unsent_in(repo, &[], more, None)
 }
 
-/// The same, with the workbench's standard input fed from the file `input`, as a shell's `<`
-/// leaves it: the keys come from the terminal all the same.
+/// The same, started with `args` on the command line, and with the workbench's standard input
+/// fed from the file `input`, as a shell's `<` leaves it: the keys come from the terminal all
+/// the same.
 #[allow(clippy::expect_used)]
 fn unsent_in(
     repo: &TempDir,
+    args: &[&str],
     more: &[(&str, &str)],
     input: Option<std::path::PathBuf>,
 ) -> (TempDir, Session) {
@@ -1153,7 +1251,7 @@ fn unsent_in(
                 .map(|(name, value)| (String::from(*name), String::from(*value))),
         )
         .collect::<Vec<_>>();
-    let mut session = Session::started(&[], input, Some((repo.path(), &env)));
+    let mut session = Session::started(args, input, Some((repo.path(), &env)));
     // b4 and loreroll write under the home while the workbench runs: it goes with the session.
     session.kept.push(home);
     assert!(
@@ -1537,7 +1635,8 @@ fn b4_is_answered_on_the_terminal_when_the_workbench_reads_its_standard_input_fr
     );
     let tags = || said_in(repo.path(), &["tag", "-l"]);
     // As a shell starts it, `< /dev/null`: the keys come from the terminal all the same.
-    let (scratch, mut session) = unsent_in(&repo, &[], Some(std::path::PathBuf::from("/dev/null")));
+    let (scratch, mut session) =
+        unsent_in(&repo, &[], &[], Some(std::path::PathBuf::from("/dev/null")));
     session.press(b"p");
     session.press(b"\t");
     session.press(b"\t");
@@ -1913,4 +2012,177 @@ fn nothing_is_sent_of_a_work_tree_switched_to_another_branch_or_to_none_while_th
         &scratch,
         "the work tree has no branch checked out since b4 wrote the messages out: HEAD is detached",
     );
+}
+
+#[test]
+fn what_b4_wrote_with_the_work_tree_switched_meanwhile_is_no_preview_and_sends_nothing_once_switched_back()
+ {
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let (repo, _home, scratch, mut surroundings) = about_to_send();
+    another_series(repo.path());
+    let (_room, asked, hold, release, held) = held_b4();
+    surroundings.push((
+        "PATH",
+        format!(
+            "{}:{}",
+            held.path().display(),
+            std::env::var("PATH").expect("a path")
+        ),
+    ));
+
+    // b4 is asked to write the messages out, and held before it does.
+    std::fs::write(&hold, b"").expect("b4 is held from now on");
+    let mut session = asked_in(
+        repo.path(),
+        &["send", "--reflect", "--no-sign", "b4/probe"],
+        &surroundings,
+    );
+    until_b4_is_asked_to_write(&asked);
+
+    // Meanwhile the work tree is switched to the other series, as from another terminal, and
+    // b4 is let go: what it wrote is of that one, no preview of this. Nothing is asked of
+    // anyone, and the command ends with its refusal.
+    said_outside(repo.path(), &["checkout", "-q", "b4/another"]);
+    std::fs::write(&release, b"").expect("b4 is let go");
+    assert!(
+        !session.ends_or_shows(Duration::from_secs(20), "Send? [y/N] "),
+        "nothing is asked of what b4 wrote with the work tree elsewhere:\n{}",
+        screen(&session)
+    );
+    let ended = session.end("the work tree has `b4/another` checked out, and not `b4/probe`");
+    assert_eq!(ended.code, 1, "{}", ended.shown);
+    assert!(
+        !ended.shown.contains("Ctrl-C to abort"),
+        "b4 was asked to send nothing:\n{}",
+        ended.shown
+    );
+    assert!(ended.terminal_is_as_it_was);
+    assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
+    assert!(
+        nothing_left(&scratch),
+        "what b4 wrote of the other series goes with the command that would not have it"
+    );
+
+    // Switched back, the refused messages are nothing to send from: the next run has b4
+    // write them out anew before anything is asked, and sends nothing unless said so.
+    said_outside(repo.path(), &["checkout", "-q", "b4/probe"]);
+    let mut session = asked_in(
+        repo.path(),
+        &["send", "--reflect", "--no-sign", "b4/probe"],
+        &surroundings,
+    );
+    assert!(asks_whether_to_send(&session), "{}", screen(&session));
+    session.press(b"n\n");
+    let ended = session.end("nothing was sent");
+    assert_eq!(ended.code, 1, "{}", ended.shown);
+    assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
+    assert!(nothing_left(&scratch));
+}
+
+#[test]
+fn what_b4_wrote_with_the_work_tree_switched_meanwhile_is_no_preview_in_the_workbench_either() {
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let repo = repository::repo(&letter(&["To: Series List <series@example.org>"]), true);
+    repository::checkout(repo.path(), "b4/probe");
+    another_series(repo.path());
+    let (_room, asked, hold, release, held) = held_b4();
+    let path = format!(
+        "{}:{}",
+        held.path().display(),
+        std::env::var("PATH").expect("a path")
+    );
+    // The series of b4/probe, which is not the one committed to last.
+    let (scratch, mut session) = unsent_in(&repo, &["b4/probe"], &[("PATH", &path)], None);
+
+    // The work tree is switched to the other series before the tab is opened, as in another
+    // terminal: b4 would write that one out, so it is asked to write nothing.
+    said_outside(repo.path(), &["checkout", "-q", "b4/another"]);
+    session.press(b"p");
+    session.press(b"\t");
+    session.press(b"\t");
+    assert!(
+        session.shows_all(&[
+            "b4 wrote nothing:",
+            "the work tree has `b4/another` checked out, and not `b4/probe`",
+            SETTLED,
+        ]),
+        "the panel says why b4 wrote nothing:\n{}",
+        screen(&session)
+    );
+    assert!(!asked.exists(), "b4 was asked to write nothing out");
+    session.press(b"q");
+    said_outside(repo.path(), &["checkout", "-q", "b4/probe"]);
+
+    // Back on the branch, the tab of what would go out has b4 write the messages out: b4 is
+    // held before it does.
+    std::fs::write(&hold, b"").expect("b4 is held from now on");
+    session.press(b"p");
+    session.press(b"\t");
+    session.press(b"\t");
+    assert!(
+        session.shows_all(&["b4 is writing the messages out"]),
+        "b4 is writing:\n{}",
+        screen(&session)
+    );
+    until_b4_is_asked_to_write(&asked);
+
+    // Meanwhile the work tree is switched to the other series, as from another terminal, and
+    // b4 is let go: what it wrote is of that one, no preview of this.
+    said_outside(repo.path(), &["checkout", "-q", "b4/another"]);
+    std::fs::write(&release, b"").expect("b4 is let go");
+    assert!(
+        session.shows_all(&[
+            "b4 wrote nothing:",
+            "the work tree has `b4/another` checked out, and not `b4/probe`",
+            SETTLED,
+        ]),
+        "the panel says why b4 wrote nothing:\n{}",
+        screen(&session)
+    );
+
+    // Switched back, what was refused is no preview to send from: s asks nothing of anyone.
+    said_outside(repo.path(), &["checkout", "-q", "b4/probe"]);
+    session.press(b"s");
+    assert!(
+        session.shows_all(&["nothing is sent unseen: r asks b4 again."]),
+        "nothing is asked:\n{}",
+        screen(&session)
+    );
+    assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
+
+    // S has b4 write them out without a signature, for the series as it stands: that is
+    // what is looked over before anything is asked.
+    session.press(b"S");
+    assert!(
+        session.comes_to(
+            &["1 message as they would go out"],
+            &["nothing is sent unseen"]
+        ),
+        "b4 wrote them out anew:\n{}",
+        screen(&session)
+    );
+    session.press(b"s");
+    assert!(
+        session.shows_all(&["what would go out for b4/probe, and to whom:"]),
+        "the box asks whether, and to whom:\n{}",
+        screen(&session)
+    );
+    session.press(b"n");
+    assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
+    assert!(
+        nothing_left(&scratch),
+        "what was written out goes with the workbench"
+    );
+
+    session.press(b"q");
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert_eq!(ended.code, 0, "{}", ended.shown);
+    assert!(ended.terminal_is_as_it_was);
 }

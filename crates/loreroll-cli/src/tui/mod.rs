@@ -779,7 +779,6 @@ impl Job {
                 // was told of it last: the messages stand for that one, as on the command line.
                 answer: tried("what would go out", || {
                     let git = Git::at(&dir).map_err(in_words)?;
-                    let before = send::Standing::of(&git, &series)?;
                     let preview = send::preview(&git, &series, sign)?;
                     let mut messages = Vec::with_capacity(preview.messages().len());
                     for (at, of) in preview.messages().iter().enumerate() {
@@ -788,9 +787,7 @@ impl Job {
                             text: preview.text(at).map_err(in_words)?.unwrap_or_default(),
                         });
                     }
-                    let stood =
-                        send::stood_while_writing(before, send::Standing::of(&git, &series))?;
-                    Ok::<_, Refusal>((stood, Written { messages }))
+                    Ok::<_, Refusal>((preview.stood().clone(), Written { messages }))
                 }),
             })),
         };

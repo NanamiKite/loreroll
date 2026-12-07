@@ -66,7 +66,8 @@ pub struct Outgoing {
 }
 
 /// What b4 wrote instead of sending: every message of the series as it would go out, kept in
-/// a directory of its own for as long as it is looked over.
+/// a directory of its own for as long as it is looked over, standing for the series as it
+/// stood all the while b4 wrote.
 #[derive(Debug)]
 pub struct Preview {
     /// Kept so that the messages are there for as long as they are looked over.
@@ -77,14 +78,22 @@ pub struct Preview {
     messages: Vec<Outgoing>,
     /// What b4 said, on standard error.
     said: String,
+    stood: Standing,
 }
 
 /// Has b4 write every message of the series as it would go out — the cover letter first, then
-/// each patch — without sending anything, and without a tag or a commit made. `Err` when no
-/// work tree has the branch without changes not committed, and with b4's words when it
-/// refused: no key to sign with, where `sign` does not say not to sign.
+/// each patch — without sending anything, and without a tag or a commit made.
+///
+/// b4 writes out whichever branch the work tree has checked out, as the repository holds it
+/// then, so the work tree is asked to have the branch checked out, at its tip and without
+/// changes not committed, before b4 is asked and once it is done as well: what b4 wrote with
+/// it otherwise is no preview of the series, whatever b4 came to, and nothing of it is kept.
+/// `Err` then, and with b4's words when it refused: no key to sign with, where `sign` does
+/// not say not to sign.
 pub fn preview(git: &Git, series: &Series, sign: Sign) -> Result<Preview, Refusal> {
     let worktree = sending_from(series)?;
+    let before = Standing::of(git, series)?;
+    before.stands_now(git).map_err(Refusal::Other)?;
     let kept = tempfile::tempdir().map_err(|error| Error::Io {
         context: String::from("a place for the messages as they would go out"),
         source: error,
@@ -101,14 +110,21 @@ pub fn preview(git: &Git, series: &Series, sign: Sign) -> Result<Preview, Refusa
         .copied()
         .chain(sign.switches().iter().copied())
         .collect();
-    let said = answered("b4", &asked, None, worktree, git.environment(), SENDING)
-        .map_err(Refusal::from)?;
+    let said = answered("b4", &asked, None, worktree, git.environment(), SENDING);
+    // The work tree first, whatever b4 came to: its words may be of another branch's series.
+    let after = Standing::of(git, series).and_then(|after| {
+        after.stands_now(git).map_err(Refusal::Other)?;
+        Ok(after)
+    });
+    let stood = stood_while_writing(before, after)?;
+    let said = said.map_err(Refusal::from)?;
 
     Ok(Preview {
         messages: written(&out)?,
         kept,
         out,
         said: said.stderr(),
+        stood,
     })
 }
 
@@ -185,6 +201,12 @@ impl Preview {
     /// What b4 said of it, on standard error.
     pub fn said(&self) -> &str {
         &self.said
+    }
+
+    /// Where the series stood all the while b4 wrote them: they stand for that one, in a work
+    /// tree with its branch checked out, and nothing is sent once it stands otherwise.
+    pub fn stood(&self) -> &Standing {
+        &self.stood
     }
 }
 
@@ -264,40 +286,105 @@ impl Standing {
             }
             Err(error) => return Err(error.to_string()),
         }
+        self.in_work_tree(git)
+            .map_err(|otherwise| otherwise.since_written(&self.branch))
+    }
+
+    /// Whether the work tree stands so now, as b4 is asked to write the messages out and just
+    /// done: b4 writes out whichever branch it has checked out, and what was written out
+    /// elsewhere is no preview of the series.
+    fn stands_now(&self, git: &Git) -> Result<(), String> {
+        self.in_work_tree(git)
+            .map_err(|otherwise| otherwise.now(&self.branch))
+    }
+
+    /// Whether the work tree is where the series stands: the branch checked out, `HEAD` at
+    /// the commit the branch stood, and no change not committed.
+    fn in_work_tree(&self, git: &Git) -> Result<(), Looked> {
+        self.on_its_branch(git)?;
+        self.at_its_tip(git)?;
+        self.without_changes(git)
+    }
+
+    /// Whether the work tree has the branch checked out, and not another one, nor none.
+    fn on_its_branch(&self, git: &Git) -> Result<(), Looked> {
         let on = format!("refs/heads/{}", self.branch);
         match git.head_ref(&self.worktree) {
-            Ok(Some(head)) if head == on => {}
-            Ok(Some(head)) => {
-                return Err(format!(
-                    "the work tree has `{}` checked out since b4 wrote the messages out, and not `{}`",
-                    head.trim_start_matches("refs/heads/"),
-                    self.branch
-                ));
-            }
-            Ok(None) => {
-                return Err(String::from(
-                    "the work tree has no branch checked out since b4 wrote the messages out: HEAD is detached",
-                ));
-            }
-            Err(error) => return Err(error.to_string()),
+            Ok(Some(head)) if head == on => Ok(()),
+            Ok(Some(head)) => Err(Looked::Switched(Some(
+                head.trim_start_matches("refs/heads/").to_string(),
+            ))),
+            Ok(None) => Err(Looked::Switched(None)),
+            Err(error) => Err(Looked::Untold(error.to_string())),
         }
+    }
+
+    /// Whether `HEAD` in the work tree is at the commit the branch stood.
+    fn at_its_tip(&self, git: &Git) -> Result<(), Looked> {
         match git.head_at(&self.worktree) {
-            Ok(at) if at == self.tip => {}
-            Ok(_) => {
-                return Err(format!(
-                    "the work tree is not at the commit of `{}` b4 wrote the messages out for",
-                    self.branch
-                ));
-            }
-            Err(error) => return Err(error.to_string()),
+            Ok(at) if at == self.tip => Ok(()),
+            Ok(_) => Err(Looked::Elsewhere),
+            Err(error) => Err(Looked::Untold(error.to_string())),
         }
+    }
+
+    /// Whether the work tree has no change to a tracked file that is not committed.
+    fn without_changes(&self, git: &Git) -> Result<(), Looked> {
         match git.dirty(&self.worktree) {
             Ok(false) => Ok(()),
-            Ok(true) => Err(format!(
-                "the work tree of `{}` has changes not committed since b4 wrote the messages out",
-                self.branch
-            )),
-            Err(error) => Err(error.to_string()),
+            Ok(true) => Err(Looked::Dirty),
+            Err(error) => Err(Looked::Untold(error.to_string())),
+        }
+    }
+}
+
+/// How a work tree comes to differ from the one a series's messages were written out in, or
+/// why that could not be told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Looked {
+    /// Another branch is checked out, or none: `None` when `HEAD` is detached.
+    Switched(Option<String>),
+    /// `HEAD` is at another commit than the branch stood.
+    Elsewhere,
+    /// A change to a tracked file is not committed.
+    Dirty,
+    /// Why it could not be told.
+    Untold(String),
+}
+
+impl Looked {
+    /// In words, of a series looked at once more after b4 wrote its messages out.
+    fn since_written(&self, branch: &str) -> String {
+        match self {
+            Self::Switched(Some(other)) => format!(
+                "the work tree has `{other}` checked out since b4 wrote the messages out, and not `{branch}`"
+            ),
+            Self::Switched(None) => String::from(
+                "the work tree has no branch checked out since b4 wrote the messages out: HEAD is detached",
+            ),
+            Self::Elsewhere => format!(
+                "the work tree is not at the commit of `{branch}` b4 wrote the messages out for"
+            ),
+            Self::Dirty => format!(
+                "the work tree of `{branch}` has changes not committed since b4 wrote the messages out"
+            ),
+            Self::Untold(why) => why.clone(),
+        }
+    }
+
+    /// In words, of a series looked at before b4 is asked to write its messages out, or just
+    /// after it is done.
+    fn now(&self, branch: &str) -> String {
+        match self {
+            Self::Switched(Some(other)) => {
+                format!("the work tree has `{other}` checked out, and not `{branch}`")
+            }
+            Self::Switched(None) => {
+                String::from("the work tree has no branch checked out: HEAD is detached")
+            }
+            Self::Elsewhere => format!("the work tree is not at the commit of `{branch}`"),
+            Self::Dirty => format!("the work tree of `{branch}` has changes not committed"),
+            Self::Untold(why) => why.clone(),
         }
     }
 }
@@ -305,7 +392,7 @@ impl Standing {
 /// Where the series stood while b4 wrote its messages out: `before` b4 was asked, and what
 /// it comes to `after` b4 is done, which is to be the one standing. b4 takes a while, and a
 /// series that moved meanwhile was written out as no one series stands.
-pub fn stood_while_writing(
+fn stood_while_writing(
     before: Standing,
     after: Result<Standing, Refusal>,
 ) -> Result<Standing, Refusal> {

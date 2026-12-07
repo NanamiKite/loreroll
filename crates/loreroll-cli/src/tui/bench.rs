@@ -36,6 +36,8 @@ pub enum Page<'a> {
 #[derive(Debug)]
 pub struct Read {
     pub branch: String,
+    /// The commit the branch was at when the review was placed on it.
+    pub tip: String,
     pub version: u32,
     pub result: Result<Review, String>,
 }
@@ -53,8 +55,10 @@ pub struct Bench {
     wanted: Option<String>,
     /// The version whose review each series shows, by branch.
     shown: BTreeMap<String, u32>,
-    /// What the review of each version came to, by branch and version.
-    pages: BTreeMap<(String, u32), Result<Review, String>>,
+    /// What the review of each version came to, by branch, by the commit the branch was at
+    /// when the review was placed on it, and by version: a review is shown only on the series
+    /// it was placed on.
+    pages: BTreeMap<(String, String, u32), Result<Review, String>>,
     /// Where the ticks are kept; `None` when the page is shown without a state file.
     store: Option<Arc<Store>>,
 }
@@ -101,12 +105,17 @@ impl Bench {
         Some((series, version?))
     }
 
+    /// Where what came of the review of `version` of `series` is kept.
+    fn place(&self, series: &Series, version: u32) -> (String, String, u32) {
+        (series.branch.clone(), series.tip.clone(), version)
+    }
+
     /// What the page of the series shown comes to.
     pub fn page(&self) -> Page<'_> {
         let Some((series, version)) = self.opens_on() else {
             return Page::NotSent;
         };
-        match self.pages.get(&(series.branch.clone(), version)) {
+        match self.pages.get(&self.place(series, version)) {
             Some(Ok(review)) => Page::Review(review),
             Some(Err(why)) => Page::Unread { version, why },
             None => Page::Coming { version },
@@ -116,7 +125,7 @@ impl Bench {
     /// The review the page of the series shown is still to be read for.
     pub fn wanted(&self) -> Option<(String, u32)> {
         let (series, version) = self.opens_on()?;
-        let held = self.pages.contains_key(&(series.branch.clone(), version));
+        let held = self.pages.contains_key(&self.place(series, version));
         (!held).then(|| (series.branch.clone(), version))
     }
 
@@ -134,18 +143,28 @@ impl Bench {
             .and_then(at)
             .or_else(|| before.as_deref().and_then(at))
             .unwrap_or(0);
-        // What is held of a branch that is gone has no page any more.
+        // What is held of a branch that is gone has no page any more, nor has a review placed
+        // on a branch that moved on since: it would stand against patches it was not placed on.
         self.shown.retain(|branch, _| at(branch).is_some());
-        self.pages.retain(|(branch, _), _| at(branch).is_some());
+        self.pages
+            .retain(|(branch, tip, _), _| at(branch).is_some_and(|i| self.series[i].tip == *tip));
         match asked {
             Some(asked) if at(&asked).is_none() => Err(asked),
             _ => Ok(()),
         }
     }
 
-    /// Keeps what the review of a version of a series came to.
+    /// Keeps what the review of a version of a series came to. What came of a series that
+    /// moved on since is not kept: it was placed on patches the series no longer holds.
     pub fn read(&mut self, read: Read) {
-        self.pages.insert((read.branch, read.version), read.result);
+        if self
+            .named(&read.branch)
+            .is_some_and(|series| series.tip != read.tip)
+        {
+            return;
+        }
+        self.pages
+            .insert((read.branch, read.tip, read.version), read.result);
     }
 
     /// Makes the page show the version before the one shown, or the one after, when the series
@@ -227,9 +246,10 @@ impl Bench {
     pub fn toggle(&mut self, version: u32, msgid: &MsgId) -> Result<bool, String> {
         let series = &self.series[self.current];
         let store = self.store.as_ref().ok_or_else(|| String::from(NO_STORE))?;
+        let place = self.place(series, version);
         let review = self
             .pages
-            .get_mut(&(series.branch.clone(), version))
+            .get_mut(&place)
             .and_then(|page| page.as_mut().ok());
         let Some(review) = review else {
             return Err(String::from("the review is no longer held"));
@@ -363,19 +383,21 @@ mod tests {
         bench.current().map(|series| series.branch.as_str())
     }
 
-    fn read(branch: &str, version: u32, result: Result<Review, String>) -> Read {
+    fn read(branch: &str, version: u32, tip: &str, result: Result<Review, String>) -> Read {
         Read {
             branch: branch.to_string(),
+            tip: tip.to_string(),
             version,
             result,
         }
     }
 
-    /// The first comment of the thread of a review, and the review of `version` holding it.
-    fn with_comment(branch: &str, version: u32) -> (MsgId, Read) {
+    /// The first comment of the thread of a review, and the review of `version` holding it,
+    /// placed on the branch as it stood at `tip`.
+    fn with_comment(branch: &str, version: u32, tip: &str) -> (MsgId, Read) {
         let review = review(branch, version, None);
         let msgid = review.thread.comments[0].msgid.clone();
-        (msgid, read(branch, version, Ok(review)))
+        (msgid, read(branch, version, tip, Ok(review)))
     }
 
     #[test]
@@ -413,7 +435,7 @@ mod tests {
         );
 
         assert!(bench.step_version(true));
-        bench.read(with_comment("b4/probe", 2).1);
+        bench.read(with_comment("b4/probe", 2, "tip").1);
         assert!(matches!(bench.page(), Page::Review(review) if review.version == 2));
         assert_eq!(
             bench.wanted(),
@@ -448,6 +470,7 @@ mod tests {
         bench.read(read(
             "b4/next",
             1,
+            "tip",
             Err(String::from("the archive could not be reached")),
         ));
         assert!(bench.step_series(true));
@@ -492,7 +515,7 @@ mod tests {
     fn a_tick_is_kept_under_the_series_and_turns_back_when_asked_again() {
         let state = tempfile::tempdir().expect("a place for the state");
         let store = Store::open(state.path()).expect("the state file opens");
-        let (msgid, read) = with_comment("b4/probe", 1);
+        let (msgid, read) = with_comment("b4/probe", 1, "tip");
         let mut bench = holding(vec![series("b4/probe", &[1])], Some(Arc::new(store)));
         bench.read(read);
         let key = bench
@@ -518,7 +541,7 @@ mod tests {
         assert!(kept.ticked(&key, 1).expect("the ticks are read").is_empty());
 
         // Without a state file nothing can be ticked, and the page is left as it was.
-        let (msgid, read) = with_comment("b4/probe", 1);
+        let (msgid, read) = with_comment("b4/probe", 1, "tip");
         let mut bench = holding(vec![series("b4/probe", &[1])], None);
         bench.read(read);
         assert_eq!(bench.toggle(1, &msgid), Err(String::from(NO_STORE)));
@@ -526,5 +549,51 @@ mod tests {
             panic!("the review is in memory");
         };
         assert_eq!(review.ticked, BTreeSet::new());
+    }
+
+    #[test]
+    fn a_review_placed_on_a_branch_that_moved_on_is_read_again_and_not_shown_as_it_was() {
+        let mut bench = holding(vec![series("b4/probe", &[1, 2])], None);
+        // The version before the last one is shown, its review placed on the branch as it
+        // stood.
+        assert!(bench.step_version(false));
+        let (_, read) = with_comment("b4/probe", 1, "tip");
+        bench.read(read);
+        assert!(matches!(bench.page(), Page::Review(review) if review.version == 1));
+
+        // The branch moved on, and the series were read again: the survey brings the review
+        // of the version sent last, placed on the branch as it stands now.
+        let mut moved = series("b4/probe", &[1, 2]);
+        moved.tip = String::from("tip-2");
+        assert_eq!(bench.adopt(workspace(vec![moved], "/repo")), Ok(()));
+        let (_, read) = with_comment("b4/probe", 2, "tip-2");
+        bench.read(read);
+        assert_eq!(
+            bench.page(),
+            Page::Coming { version: 1 },
+            "the review placed on the branch as it stood is not shown"
+        );
+        assert_eq!(
+            bench.wanted(),
+            Some((String::from("b4/probe"), 1)),
+            "it is read again for the branch as it stands"
+        );
+
+        // What comes of the branch as it stood, now that it moved on, is not kept.
+        let (_, late) = with_comment("b4/probe", 1, "tip");
+        bench.read(late);
+        assert_eq!(bench.page(), Page::Coming { version: 1 });
+
+        let (_, read) = with_comment("b4/probe", 1, "tip-2");
+        bench.read(read);
+        assert!(matches!(bench.page(), Page::Review(review) if review.version == 1));
+        assert_eq!(bench.wanted(), None);
+
+        // A survey that finds the branch where it was leaves what is held.
+        let mut still = series("b4/probe", &[1, 2]);
+        still.tip = String::from("tip-2");
+        assert_eq!(bench.adopt(workspace(vec![still], "/repo")), Ok(()));
+        assert!(matches!(bench.page(), Page::Review(review) if review.version == 1));
+        assert_eq!(bench.wanted(), None);
     }
 }

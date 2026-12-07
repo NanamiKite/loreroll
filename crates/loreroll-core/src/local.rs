@@ -9,6 +9,7 @@ use crate::Error;
 use crate::b4::{Refusal, ShowInfo, Trailers, show_info};
 use crate::diff::{parse_diff, parse_patch};
 use crate::git::{Commit, Cover, Git, SentTag};
+use crate::mail::clean_msgid;
 use crate::model::{DiffFile, DiffLineId, LoreLocator, MsgId};
 
 /// A repository as the contributor works in it.
@@ -281,7 +282,10 @@ impl Series {
     }
 
     /// Where the archive keeps the thread of `version`: under the Message-ID its cover
-    /// letter was last sent with, which the letter remembers. `Err` when it remembers none.
+    /// letter was last sent with, which the letter remembers as mail writes it, within angle
+    /// brackets. The identifier is taken bare, as [`parse_locator`](crate::lore::parse_locator)
+    /// takes it from an address: the archive is asked by the same name, and the copy kept
+    /// for one is the copy found for the other. `Err` when the letter remembers none.
     pub fn thread_of(&self, version: u32) -> Result<LoreLocator, Error> {
         let sent = self
             .cover
@@ -291,12 +295,12 @@ impl Series {
             .get(&format!("v{version}"));
         let msgid = sent
             .and_then(|sent| sent.last())
-            .filter(|msgid| !msgid.is_empty())
+            .and_then(|msgid| clean_msgid(msgid))
             .ok_or(Error::Unrecorded { version })?;
         Ok(LoreLocator {
             base_url: crate::lore::base_url(),
             inbox: crate::lore::DEFAULT_INBOX.to_string(),
-            msgid: MsgId::new(msgid.as_str()),
+            msgid,
         })
     }
 

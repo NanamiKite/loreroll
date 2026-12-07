@@ -241,3 +241,50 @@ fn the_step_that_sends_is_shown_as_it_runs_and_never_runs_unconfirmed() {
         "it sends mail"
     );
 }
+
+#[test]
+fn a_series_is_sent_only_where_it_stands_as_it_stood_when_its_messages_were_written_out() {
+    let held = held();
+    let series = the_series(&held);
+    let stood = send::Standing::of(&held.opened(), &series)
+        .expect("the branch is checked out, without changes not committed");
+    assert_eq!(stood.stands(&held.opened()), Ok(()));
+
+    // A file b4 does not send is no change to what was written out.
+    held.write("notes.txt", "not part of the series\n");
+    assert_eq!(stood.stands(&held.opened()), Ok(()));
+    held.git(&["clean", "-fq"]);
+
+    // A commit lands on the branch.
+    held.commit("probe: one more thing");
+    assert_eq!(
+        stood.stands(&held.opened()),
+        Err(String::from(
+            "the series changed since b4 wrote the messages out"
+        ))
+    );
+
+    // Taken again, the series stands so until a change is left in the work tree.
+    let series = the_series(&held);
+    let stood = send::Standing::of(&held.opened(), &series)
+        .expect("the branch is checked out, without changes not committed");
+    assert_eq!(stood.stands(&held.opened()), Ok(()));
+    held.write("a.c", "changed, not committed\n");
+    assert_eq!(
+        stood.stands(&held.opened()),
+        Err(String::from(
+            "the work tree of `b4/probe` has changes not committed since b4 wrote the messages out"
+        ))
+    );
+    held.git(&["checkout", "-q", "--", "a.c"]);
+
+    // The branch is gone.
+    held.git(&["checkout", "-q", "main"]);
+    held.git(&["branch", "-q", "-D", "b4/probe"]);
+    assert_eq!(
+        stood.stands(&held.opened()),
+        Err(String::from(
+            "the branch `b4/probe` is in the repository no longer"
+        ))
+    );
+}

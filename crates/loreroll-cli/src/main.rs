@@ -462,6 +462,15 @@ fn written_out(asked: &Send, git: &Git, series: &Series, held: &mut Held) -> Exi
              shows the messages as they would go out, and sends nothing",
         )));
     }
+    // Where the series stands as its messages are written out. b4 sends the series as the
+    // repository holds it then: what goes out is to be what was written out and looked over.
+    let stood = match asked.whom {
+        Some(_) => match send::Standing::of(git, series) {
+            Ok(stood) => Some(stood),
+            Err(refusal) => return complain(&refused_of(&series.branch, refusal)),
+        },
+        None => None,
+    };
     let preview = match send::preview(git, series, asked.sign) {
         Ok(preview) => preview,
         Err(refusal) => return complain(&refused_of(&series.branch, refusal)),
@@ -493,6 +502,11 @@ fn written_out(asked: &Send, git: &Git, series: &Series, held: &mut Held) -> Exi
     }
     if !said_yes(held) {
         return complain(&Failure::Said(String::from("nothing was sent")));
+    }
+    if let Some(stood) = &stood
+        && let Err(moved) = stood.stands(git)
+    {
+        return complain(&Failure::Said(format!("nothing was sent: {moved}")));
     }
     match action::send(&step, git.environment(), Stdio::inherit()) {
         Ok(Some(0)) => ExitCode::SUCCESS,

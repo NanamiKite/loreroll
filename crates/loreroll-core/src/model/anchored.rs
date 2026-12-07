@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{DiffLineId, MessageSection, MsgId, SeriesSnapshot, ThreadOrigin};
+use super::{DiffLineId, LoreLocator, MessageSection, MsgId, SeriesSnapshot, ThreadOrigin};
 
 /// A patch thread with every review reply anchored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,6 +14,15 @@ pub struct AnchoredThread {
     pub series: Vec<SeriesSnapshot>,
     /// Thread order: depth-first from the root, siblings by date.
     pub comments: Vec<AnchoredComment>,
+}
+
+impl AnchoredThread {
+    /// Whether the thread is the one the archive keeps at `locator`: it was brought in from
+    /// there, and from nowhere else. A parse is read back from the cache, where another may
+    /// have put any file: it is taken for this thread only once it says so.
+    pub fn comes_from(&self, locator: &LoreLocator) -> bool {
+        self.origin == ThreadOrigin::Lore(locator.clone())
+    }
 }
 
 /// One run of new text in a reply, and what it is attached to. A mail yields one

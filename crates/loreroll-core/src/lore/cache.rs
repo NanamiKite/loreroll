@@ -82,8 +82,9 @@ impl Cache {
     }
 
     /// Serves a cached thread, decoding its mail again only when the stored parse is not one
-    /// this build can read. `None` when the cache cannot: a file that is missing or damaged
-    /// is a miss, never an error.
+    /// this build can read, is not what the index says was kept, or is of another thread.
+    /// `None` when the cache cannot: a file that is missing or damaged is a miss, never an
+    /// error.
     pub(super) fn serve(
         &self,
         entry: &Entry,
@@ -91,11 +92,18 @@ impl Cache {
         report: &mut dyn FnMut(Stage),
     ) -> Option<AnchoredThread> {
         let stored = self.file("parsed", &entry.key, "bin");
-        if meta
+        // The parse is taken for this thread on three counts: the index says it was made of
+        // this mail, it hashes to what it did when it was kept, and it says where it came
+        // from. The directory is one others write to, and a thread shown that is not the one
+        // asked for would be believed.
+        if let Some(parsed) = meta
             .parsed
             .as_ref()
-            .is_some_and(|parsed| parsed.current(&meta.blob_sha256))
-            && let Some(thread) = read_postcard::<AnchoredThread>(&stored)
+            .filter(|parsed| parsed.current(&meta.blob_sha256))
+            && let Some(bytes) = read_bounded(&stored)
+            && parsed.parse_sha256 == sha256(&bytes)
+            && let Ok(thread) = postcard::from_bytes::<AnchoredThread>(&bytes)
+            && thread.comes_from(&meta.locator)
         {
             report(Stage::UpToDate);
             return Some(thread);
@@ -103,7 +111,7 @@ impl Cache {
         // The mail is decoded again from the bytes the archive served, if the cache still
         // holds them whole.
         let blob = read_bounded(&self.file("mbox", &entry.key, "mbox.gz"))?;
-        if format!("{:x}", Sha256::digest(&blob)) != meta.blob_sha256 {
+        if sha256(&blob) != meta.blob_sha256 {
             return None;
         }
         report(Stage::UpToDate);
@@ -112,10 +120,12 @@ impl Cache {
         report(Stage::Placing);
         let thread = anchor_thread(&thread, ThreadOrigin::Lore(meta.locator.clone()));
         // The new parse is kept, and said to be current, so that this is not done twice.
-        if postcard::to_stdvec(&thread).is_ok_and(|bytes| self.write(&stored, &bytes).is_ok()) {
+        if let Ok(parse) = postcard::to_stdvec(&thread)
+            && self.write(&stored, &parse).is_ok()
+        {
             let _ = self
                 .store
-                .parsed(&entry.key, &Parsed::of(&meta.blob_sha256));
+                .parsed(&entry.key, &Parsed::of(&meta.blob_sha256, &sha256(&parse)));
         }
         Some(thread)
     }
@@ -125,7 +135,7 @@ impl Cache {
     pub fn mbox(&self, locator: &LoreLocator) -> Option<Vec<u8>> {
         let entry = self.entry(locator);
         let blob = read_bounded(&self.file("mbox", &entry.key, "mbox.gz"))?;
-        if entry.meta?.blob_sha256 != format!("{:x}", Sha256::digest(&blob)) {
+        if entry.meta?.blob_sha256 != sha256(&blob) {
             return None;
         }
         let mail = Vec::with_capacity(blob.len().min(1 << 20));
@@ -147,23 +157,21 @@ impl Cache {
             return;
         };
         let key = key(address);
-        let kept = (|| -> io::Result<()> {
+        let kept = (|| -> io::Result<Vec<u8>> {
             fs::create_dir_all(self.root.join("mbox"))?;
             blob.persist(self.file("mbox", &key, "mbox.gz"))?;
-            self.write(
-                &self.file("parsed", &key, "bin"),
-                &postcard::to_stdvec(thread).map_err(io::Error::other)?,
-            )?;
-            Ok(())
+            let parse = postcard::to_stdvec(thread).map_err(io::Error::other)?;
+            self.write(&self.file("parsed", &key, "bin"), &parse)?;
+            Ok(parse)
         })();
-        if kept.is_ok() {
+        if let Ok(parse) = kept {
             let meta = Meta {
                 locator: address.clone(),
                 etag: validators.etag.clone(),
                 last_modified: validators.last_modified.clone(),
                 fetched_at: now(),
                 blob_sha256: hash.to_string(),
-                parsed: Some(Parsed::of(hash)),
+                parsed: Some(Parsed::of(hash, &sha256(&parse))),
             };
             let _ = self.store.keep(&key, &meta, msgids);
         }
@@ -276,8 +284,9 @@ fn forget_abandoned(dir: &Path) {
     }
 }
 
-fn read_postcard<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    read_bounded(path).and_then(|bytes| postcard::from_bytes(&bytes).ok())
+/// The SHA-256 of `bytes`, as the index keeps it.
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// The file's bytes, when it is no larger than a thread may be. The cache is a directory

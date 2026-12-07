@@ -15,7 +15,7 @@ use crate::{ENGINE_REVISION, SCHEMA_VERSION};
 /// Name of the file in the state directory.
 pub const FILE: &str = "loreroll.db";
 /// The layout of the file, as `PRAGMA user_version` keeps it.
-const LAYOUT: i64 = 1;
+const LAYOUT: i64 = 2;
 /// How long a caller waits for another process that is writing to the file.
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS thread (
     blob_sha256 TEXT NOT NULL,
     parsed_sha256 TEXT,
     parsed_engine_revision INTEGER,
-    parsed_schema_version INTEGER
+    parsed_schema_version INTEGER,
+    parse_sha256 TEXT
 );
 CREATE TABLE IF NOT EXISTS msgid (
     base_url TEXT NOT NULL,
@@ -83,6 +84,12 @@ impl Store {
         let made = match version {
             0 => connection
                 .execute_batch(TABLES)
+                .and_then(|()| connection.pragma_update(None, "user_version", LAYOUT)),
+            // The layout before said of a kept parse only which mail it was made of, not
+            // whether the file is that parse. Nothing kept then is said to be one this build
+            // reads, so the mail of each thread is decoded once again.
+            1 => connection
+                .execute_batch("ALTER TABLE thread ADD COLUMN parse_sha256 TEXT")
                 .and_then(|()| connection.pragma_update(None, "user_version", LAYOUT)),
             LAYOUT => Ok(()),
             newer => {
@@ -164,20 +171,30 @@ impl Store {
                 .query_row(
                     "SELECT base_url, inbox, root_msgid, etag, last_modified, fetched_at,
                             blob_sha256, parsed_sha256, parsed_engine_revision,
-                            parsed_schema_version
+                            parsed_schema_version, parse_sha256
                      FROM thread WHERE key = ?1",
                     [key],
                     |row| {
                         let parsed_of = row.get::<_, Option<String>>(7)?;
                         let engine_revision = row.get::<_, Option<u32>>(8)?;
                         let schema_version = row.get::<_, Option<u16>>(9)?;
-                        let parsed = parsed_of.zip(engine_revision.zip(schema_version)).map(
-                            |(blob_sha256, (engine_revision, schema_version))| Parsed {
-                                blob_sha256,
-                                engine_revision,
-                                schema_version,
-                            },
-                        );
+                        let parse = row.get::<_, Option<String>>(10)?;
+                        let parsed = parsed_of
+                            .zip(parse)
+                            .zip(engine_revision.zip(schema_version))
+                            .map(
+                                |(
+                                    (blob_sha256, parse_sha256),
+                                    (engine_revision, schema_version),
+                                )| {
+                                    Parsed {
+                                        blob_sha256,
+                                        parse_sha256,
+                                        engine_revision,
+                                        schema_version,
+                                    }
+                                },
+                            );
                         Ok(Meta {
                             locator: LoreLocator {
                                 base_url: row.get(0)?,
@@ -218,8 +235,9 @@ impl Store {
             work.execute(
                 "INSERT INTO thread (key, base_url, inbox, root_msgid, etag, last_modified,
                                      fetched_at, blob_sha256, parsed_sha256,
-                                     parsed_engine_revision, parsed_schema_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                                     parsed_engine_revision, parsed_schema_version,
+                                     parse_sha256)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(key) DO UPDATE SET
                      etag = excluded.etag,
                      last_modified = excluded.last_modified,
@@ -227,7 +245,8 @@ impl Store {
                      blob_sha256 = excluded.blob_sha256,
                      parsed_sha256 = excluded.parsed_sha256,
                      parsed_engine_revision = excluded.parsed_engine_revision,
-                     parsed_schema_version = excluded.parsed_schema_version",
+                     parsed_schema_version = excluded.parsed_schema_version,
+                     parse_sha256 = excluded.parse_sha256",
                 params![
                     key,
                     instance(&meta.locator.base_url),
@@ -242,6 +261,9 @@ impl Store {
                         .map(|parsed| parsed.blob_sha256.as_str()),
                     meta.parsed.as_ref().map(|parsed| parsed.engine_revision),
                     meta.parsed.as_ref().map(|parsed| parsed.schema_version),
+                    meta.parsed
+                        .as_ref()
+                        .map(|parsed| parsed.parse_sha256.as_str()),
                 ],
             )?;
             for msgid in msgids {
@@ -279,13 +301,14 @@ impl Store {
             connection
                 .execute(
                     "UPDATE thread SET parsed_sha256 = ?2, parsed_engine_revision = ?3,
-                                        parsed_schema_version = ?4
+                                        parsed_schema_version = ?4, parse_sha256 = ?5
                      WHERE key = ?1",
                     params![
                         key,
                         parsed.blob_sha256,
                         parsed.engine_revision,
-                        parsed.schema_version
+                        parsed.schema_version,
+                        parsed.parse_sha256
                     ],
                 )
                 .map(|_| ())
@@ -380,19 +403,25 @@ pub(crate) struct Meta {
     pub(crate) parsed: Option<Parsed>,
 }
 
-/// What a kept parse was made of. The thread is parsed again whenever any of it changes.
+/// What a kept parse was made of, and which bytes it is. The thread is parsed again whenever
+/// any of it changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Parsed {
     pub(crate) blob_sha256: String,
+    /// SHA-256 of the bytes of the parse itself. The file is read back from a directory
+    /// others write to: it is taken to be this parse only while it still hashes so.
+    pub(crate) parse_sha256: String,
     pub(crate) engine_revision: u32,
     pub(crate) schema_version: u16,
 }
 
 impl Parsed {
-    /// The stamp of a parse this build makes of the mail `blob_sha256` names.
-    pub(crate) fn of(blob_sha256: &str) -> Self {
+    /// The stamp of a parse this build makes of the mail `blob_sha256` names, whose own
+    /// bytes hash to `parse_sha256`.
+    pub(crate) fn of(blob_sha256: &str, parse_sha256: &str) -> Self {
         Self {
             blob_sha256: blob_sha256.to_string(),
+            parse_sha256: parse_sha256.to_string(),
             engine_revision: ENGINE_REVISION,
             schema_version: SCHEMA_VERSION,
         }
@@ -505,6 +534,59 @@ mod tests {
     }
 
     #[test]
+    fn a_file_of_the_layout_before_opens_with_its_ticks_and_says_of_no_parse() {
+        let dir = tempfile::tempdir().expect("a state directory");
+        let path = dir.path().join(FILE);
+        // As the layout before made it: the same tables, saying of a kept parse only which
+        // mail it was made of.
+        let before = TABLES.replace(
+            "    parsed_schema_version INTEGER,\n    parse_sha256 TEXT\n",
+            "    parsed_schema_version INTEGER\n",
+        );
+        assert_ne!(
+            before, TABLES,
+            "the tables say of the parse's own bytes now"
+        );
+        let old = Connection::open(&path).expect("the file opens");
+        old.execute_batch(&before).expect("the tables are made");
+        old.execute(
+            "INSERT INTO thread (key, base_url, inbox, root_msgid, fetched_at, blob_sha256,
+                                 parsed_sha256, parsed_engine_revision,
+                                 parsed_schema_version)
+             VALUES (?1, 'https://lore.kernel.org', 'all', 'p1@example.org', 7, 'abc', 'abc',
+                     ?2, ?3)",
+            params![KEY, ENGINE_REVISION, SCHEMA_VERSION],
+        )
+        .expect("a thread is kept as it was");
+        old.execute(
+            "INSERT INTO checked (series, version, msgid) VALUES ('a-series', 2, 'r1@example.org')",
+            [],
+        )
+        .expect("a tick is kept");
+        old.pragma_update(None, "user_version", LAYOUT - 1)
+            .expect("the file is of the layout before");
+
+        let store = Store::open(dir.path()).expect("the file opens");
+
+        let ticked = store.ticked("a-series", 2).expect("the ticks are read");
+        assert_eq!(ticked, BTreeSet::from([MsgId::new("r1@example.org")]));
+        let meta = store.thread(KEY).expect("the thread is still there");
+        assert_eq!(meta.blob_sha256, "abc");
+        assert_eq!(
+            meta.parsed, None,
+            "nothing says whether the parse kept is the one that was recorded"
+        );
+        // What is kept from now on says of its own bytes.
+        store
+            .parsed(KEY, &Parsed::of("abc", "def"))
+            .expect("the parse is recorded");
+        assert_eq!(
+            store.thread(KEY).expect("the thread is still there").parsed,
+            Some(Parsed::of("abc", "def"))
+        );
+    }
+
+    #[test]
     fn the_file_is_kept_so_that_reading_does_not_wait_for_writing() {
         let (_dir, store) = opened();
 
@@ -529,7 +611,7 @@ mod tests {
             last_modified: None,
             fetched_at: 7,
             blob_sha256: "abc".into(),
-            parsed: Some(Parsed::of("abc")),
+            parsed: Some(Parsed::of("abc", "def")),
         };
         store
             .keep(
@@ -573,6 +655,7 @@ mod tests {
         // A parse another build made is not said to be one this build reads.
         let other_build = Parsed {
             blob_sha256: "abc".into(),
+            parse_sha256: "def".into(),
             engine_revision: ENGINE_REVISION + 1,
             schema_version: SCHEMA_VERSION,
         };

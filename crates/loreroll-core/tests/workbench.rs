@@ -9,6 +9,7 @@ mod common;
 mod repo;
 
 use std::io::Write;
+use std::sync::Arc;
 
 use archive::Reply;
 use common::{mail, mbox, text};
@@ -30,7 +31,7 @@ const BEFORE: &str = "\treturn 0;\n}\n";
 const AFTER: &str = "\tint ret = frob_enable(f);\n\tif (ret)\n\t\treturn ret;\n\treturn 0;\n}\n";
 
 /// The cover letter as b4 leaves it once v1 was sent: working towards v2, and remembering
-/// the Message-ID v1 went out under.
+/// the Message-ID v1 went out under, as mail writes it: within angle brackets.
 fn cover_sent() -> String {
     format!(
         "probe: check the return value
@@ -44,7 +45,7 @@ A series.
     \"revision\": 2,
     \"change-id\": \"20261207-probe-dfecd3601f64\",
     \"prefixes\": [],
-    \"history\": {{\"v1\": [\"{PATCH}\"]}}
+    \"history\": {{\"v1\": [\"<{PATCH}>\"]}}
   }}
 }}
 "
@@ -95,20 +96,20 @@ fn thread() -> Vec<u8> {
 }
 
 #[allow(clippy::expect_used)]
-/// An archive holding the thread of v1. Returns its address.
-fn archive() -> String {
+/// An archive holding the thread of v1. Returns the archive and its address.
+fn archive() -> (Arc<archive::Archive>, String) {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder
         .write_all(&thread())
         .expect("memory takes the thread");
     let body = encoder.finish().expect("memory takes the thread");
-    let (_, base) = archive::start(Reply::Thread {
+    let (served, base) = archive::start(Reply::Thread {
         body,
         etag: Some("\"v1\""),
         last_modified: None,
         conditional: true,
     });
-    base
+    (served, base)
 }
 
 /// A repository with the series on `b4/probe`: the cover letter, then a patch for each of
@@ -159,7 +160,7 @@ fn review(
 
 #[test]
 fn the_review_of_the_version_sent_is_placed_on_the_branch() -> Result<(), Error> {
-    let base = archive();
+    let (_, base) = archive();
     let repo = repo(1);
     let state = tempfile::tempdir().expect("a place for the state");
     let store = Store::open(state.path())?;
@@ -246,7 +247,7 @@ fn the_review_of_the_version_sent_is_placed_on_the_branch() -> Result<(), Error>
 
 #[test]
 fn a_comment_on_a_patch_that_is_gone_stands_at_the_top_of_the_series() -> Result<(), Error> {
-    let base = archive();
+    let (_, base) = archive();
     let repo = repo(0);
     let review = review(&repo, &base, None, 1)?;
     assert_eq!(
@@ -275,7 +276,7 @@ fn a_comment_on_a_patch_that_is_gone_stands_at_the_top_of_the_series() -> Result
 
 #[test]
 fn a_version_the_thread_does_not_hold_is_refused() -> Result<(), Error> {
-    let base = archive();
+    let (_, base) = archive();
     let repo = repo(1);
     let refused = review(&repo, &base, None, 2).expect_err("the thread holds v1 only");
     assert_eq!(
@@ -311,7 +312,7 @@ fn a_version_the_cover_letter_does_not_remember_has_no_thread() -> Result<(), Er
 
 #[test]
 fn a_series_whose_patches_are_not_known_gets_no_review_placed() -> Result<(), Error> {
-    let base = archive();
+    let (_, base) = archive();
     let repo = Repo::new();
     repo.write("a.c", BEFORE);
     repo.git(&["add", "."]);
@@ -335,5 +336,64 @@ fn a_series_whose_patches_are_not_known_gets_no_review_placed() -> Result<(), Er
         refused.to_string(),
         "b4/probe: its patches are not known: b4 does not say where the series starts"
     );
+    Ok(())
+}
+
+/// b4 keeps the Message-ID as mail writes it. The thread is asked for by the bare identifier,
+/// as `open` asks: the one copy serves both, and the archive's word on it holds for both.
+#[test]
+fn a_thread_the_letter_remembers_within_angle_brackets_is_asked_for_by_its_bare_identifier()
+-> Result<(), Error> {
+    let (served, base) = archive();
+    let repo = repo(1);
+    let git = repo.opened();
+    let workspace = local::find(&git)?;
+    let [series] = &workspace.series[..] else {
+        panic!("the repository holds one series");
+    };
+    let mut where_at = series.thread_of(1)?;
+    assert_eq!(where_at.msgid.as_str(), PATCH);
+    where_at.base_url = base.clone();
+    assert_eq!(
+        where_at.thread_url(),
+        format!("{base}/all/{PATCH}/t.mbox.gz")
+    );
+
+    let held = tempfile::tempdir().expect("a cache directory");
+    let cache = Cache::new(held.path(), Store::open(held.path())?);
+    let client = LoreClient::new();
+    let opened = || {
+        review::review(
+            series,
+            1,
+            &where_at,
+            &Sources {
+                git: &git,
+                client: &client,
+                cache: Some(&cache),
+                store: None,
+                revalidate: Revalidate::WhenStale,
+            },
+            &mut |_| {},
+        )
+    };
+
+    let first = opened()?;
+    assert_eq!(served.seen().len(), 1);
+    assert_eq!(served.seen()[0].path, format!("/all/{PATCH}/t.mbox.gz"));
+
+    // Opened again while the archive's word is fresh: from the copy, with nothing asked.
+    let again = opened()?;
+    assert_eq!(
+        (
+            first.thread.comments[0].text.as_str(),
+            again.thread.comments[0].text.as_str()
+        ),
+        (
+            "Please check the return value.",
+            "Please check the return value."
+        )
+    );
+    assert_eq!(served.seen().len(), 1, "the archive is asked once");
     Ok(())
 }

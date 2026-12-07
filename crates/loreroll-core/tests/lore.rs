@@ -19,6 +19,7 @@ use loreroll_core::lore::{
 };
 use loreroll_core::model::{AnchorConfidence, AnchorReason, AnchorTarget, ThreadOrigin};
 use loreroll_core::store::Store;
+use sha2::{Digest, Sha256};
 
 const PATCH: &str = "p1@example.org";
 const REPLY: &str = "r1@example.org";
@@ -458,6 +459,101 @@ fn a_damaged_cache_file_only_means_more_work() {
         ]
     );
     assert_eq!(opened.placed().2, "Needs a comment.");
+}
+
+/// Puts each of the two files the cache keeps of `kind` where the other was.
+#[allow(clippy::expect_used)]
+fn swapped(cache: &Cache, kind: &str) {
+    let files = cached(cache, kind);
+    let [first, second] = &files[..] else {
+        panic!("the cache keeps two of {kind}");
+    };
+    let (first, second) = (
+        std::fs::read(first).expect("the file is read"),
+        std::fs::read(second).expect("the file is read"),
+    );
+    std::fs::write(&files[0], second).expect("the file is put");
+    std::fs::write(&files[1], first).expect("the file is put");
+}
+
+#[test]
+fn a_parse_that_is_of_another_thread_is_not_given_for_the_thread_asked_for() {
+    // Two instances, each holding a thread of its own under the same Message-ID.
+    let (first, first_base) = archive::start(thread("First comment.", Some(V1), true));
+    let (second, second_base) = archive::start(thread("Second comment.", Some(V1), true));
+    let (_dir, cache) = cache();
+    let client = LoreClient::new();
+    open(
+        &client,
+        &first_base,
+        Some(&cache),
+        PATCH,
+        Revalidate::WhenStale,
+    )
+    .expect("the thread loads");
+    open(
+        &client,
+        &second_base,
+        Some(&cache),
+        PATCH,
+        Revalidate::WhenStale,
+    )
+    .expect("the thread loads");
+    assert_eq!((first.seen().len(), second.seen().len()), (1, 1));
+
+    // The parses of the two threads change places: each is made again from its own mail.
+    swapped(&cache, "parsed");
+    for (base, archive, comment) in [
+        (&first_base, &first, "First comment."),
+        (&second_base, &second, "Second comment."),
+    ] {
+        let opened = open(&client, base, Some(&cache), PATCH, Revalidate::WhenStale)
+            .expect("the thread loads");
+        assert_eq!(opened.placed().2, comment);
+        assert_eq!(
+            opened.stages,
+            [Stage::UpToDate, Stage::Decoding, Stage::Placing]
+        );
+        assert_eq!(archive.seen().len(), 1, "the archive is not asked again");
+    }
+
+    // An index that says of a parse what is not so.
+    swapped(&cache, "parsed");
+    let key: String = state(&cache)
+        .query_row(
+            "SELECT key FROM thread WHERE base_url = ?1",
+            [first_base.as_str()],
+            |row| row.get(0),
+        )
+        .expect("the first thread is kept");
+    let parse = cached(&cache, "parsed")
+        .into_iter()
+        .find(|path| path.to_string_lossy().ends_with(&format!("{key}.bin")))
+        .expect("its parse is kept");
+    let said = format!(
+        "{:x}",
+        Sha256::digest(std::fs::read(&parse).expect("the parse is read"))
+    );
+    state(&cache)
+        .execute(
+            "UPDATE thread SET parse_sha256 = ?1 WHERE key = ?2",
+            [said.as_str(), key.as_str()],
+        )
+        .expect("the index is made to say so");
+    let opened = open(
+        &client,
+        &first_base,
+        Some(&cache),
+        PATCH,
+        Revalidate::WhenStale,
+    )
+    .expect("the thread loads");
+    assert_eq!(opened.placed().2, "First comment.");
+    assert_eq!(
+        opened.stages,
+        [Stage::UpToDate, Stage::Decoding, Stage::Placing]
+    );
+    assert_eq!(first.seen().len(), 1, "the archive is not asked again");
 }
 
 #[test]

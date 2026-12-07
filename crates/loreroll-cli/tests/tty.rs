@@ -1609,23 +1609,21 @@ fn a_state_file_that_cannot_be_opened_is_said_before_the_terminal_is_taken() {
 /// The program with these arguments on a terminal nothing else uses, started in `dir` with
 /// nothing of the test's own environment but `env`.
 #[allow(clippy::expect_used)]
-fn asked_in(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Session {
+fn asked_in(dir: &Path, args: &[&str], env: &[(&str, String)]) -> Session {
     let env: Vec<(String, String)> = env
         .iter()
-        .map(|(name, value)| (String::from(*name), String::from(*value)))
+        .map(|(name, value)| (String::from(*name), value.clone()))
         .collect();
     Session::started(args, None, Some((dir, &env)))
 }
 
-#[test]
-fn sending_is_asked_of_the_terminal_first_and_b4_asks_once_more() {
-    if !repository::has(&["b4", "--version"]) {
-        eprintln!("b4 is not installed here: nothing to ask of it");
-        return;
-    }
+/// A repository whose series has somewhere to go, so that b4 comes to its own question, with
+/// what a session of the command line's `send` needs around it: the repository, a home, a
+/// directory for what is written out, and the environment of the session.
+#[allow(clippy::expect_used)]
+fn about_to_send() -> (TempDir, TempDir, TempDir, Vec<(&'static str, String)>) {
     let repo = repository::repo(repository::COVER_UNSENT, true);
     repository::checkout(repo.path(), "b4/probe");
-    // The series has somewhere to go, so that b4 comes to its own question.
     let configured = Command::new("git")
         .args([
             "config",
@@ -1640,28 +1638,40 @@ fn sending_is_asked_of_the_terminal_first_and_b4_asks_once_more() {
     assert!(configured.success());
     let home = tempfile::tempdir().expect("a home");
     let scratch = tempfile::tempdir().expect("a directory for what is written out");
-    let surroundings = [
+    let surroundings = vec![
         ("HOME", home.path().display().to_string()),
         ("TMPDIR", scratch.path().display().to_string()),
         ("GIT_CONFIG_GLOBAL", String::from("/dev/null")),
         ("GIT_CONFIG_NOSYSTEM", String::from("1")),
     ];
-    let surroundings = surroundings
-        .iter()
-        .map(|(name, value)| (*name, value.as_str()))
-        .collect::<Vec<_>>();
-    let tags = || {
-        let output = Command::new("git")
-            .args(["tag", "-l"])
-            .current_dir(repo.path())
-            .output()
-            .expect("git runs");
-        assert!(output.status.success());
-        output.stdout
-    };
-    let asking = |session: &Session| {
-        session.shows("Send? [y/N] ") && session.shows("b4 send --reflect --no-sign")
-    };
+    (repo, home, scratch, surroundings)
+}
+
+/// The tags of the repository: one for each version b4 sent.
+#[allow(clippy::expect_used)]
+fn versions_sent(repo: &Path) -> Vec<u8> {
+    let output = Command::new("git")
+        .args(["tag", "-l"])
+        .current_dir(repo)
+        .output()
+        .expect("git runs");
+    assert!(output.status.success());
+    output.stdout
+}
+
+/// Whether the command has written the series out, spelled the command, and asks whether to
+/// send.
+fn asks_whether_to_send(session: &Session) -> bool {
+    session.shows("Send? [y/N] ") && session.shows("b4 send --reflect --no-sign")
+}
+
+#[test]
+fn sending_is_asked_of_the_terminal_first_and_b4_asks_once_more() {
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let (repo, _home, scratch, surroundings) = about_to_send();
 
     // Answered no: nothing was sent, and b4 was not asked anything.
     let mut session = asked_in(
@@ -1670,7 +1680,7 @@ fn sending_is_asked_of_the_terminal_first_and_b4_asks_once_more() {
         &surroundings,
     );
     assert!(
-        asking(&session),
+        asks_whether_to_send(&session),
         "the terminal is asked first, the command spelled:\n{}",
         screen(&session)
     );
@@ -1683,7 +1693,7 @@ fn sending_is_asked_of_the_terminal_first_and_b4_asks_once_more() {
         ended.shown
     );
     assert!(ended.terminal_is_as_it_was);
-    assert!(tags().is_empty());
+    assert!(versions_sent(repo.path()).is_empty());
     assert!(
         nothing_left(&scratch),
         "what was written out goes with the command that wrote it"
@@ -1695,7 +1705,7 @@ fn sending_is_asked_of_the_terminal_first_and_b4_asks_once_more() {
         &["send", "--reflect", "--no-sign"],
         &surroundings,
     );
-    assert!(asking(&session), "{}", screen(&session));
+    assert!(asks_whether_to_send(&session), "{}", screen(&session));
     session.press(b"y\n");
     assert!(
         session.shows("Ctrl-C to abort"),
@@ -1709,7 +1719,7 @@ fn sending_is_asked_of_the_terminal_first_and_b4_asks_once_more() {
     // went with it.
     assert_eq!(ended.code, 130, "{}", ended.shown);
     assert!(ended.terminal_is_as_it_was);
-    assert!(tags().is_empty(), "no version was sent");
+    assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
     assert!(
         nothing_left(&scratch),
         "what was written out goes with the command, cut short as it was"
@@ -1721,14 +1731,87 @@ fn sending_is_asked_of_the_terminal_first_and_b4_asks_once_more() {
         &["send", "--reflect", "--no-sign"],
         &surroundings,
     );
-    assert!(asking(&session), "{}", screen(&session));
+    assert!(asks_whether_to_send(&session), "{}", screen(&session));
     session.press(b"\x03");
     let ended = session.end("");
     assert_eq!(ended.code, 130, "{}", ended.shown);
     assert!(ended.terminal_is_as_it_was);
-    assert!(tags().is_empty(), "no version was sent");
+    assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
     assert!(
         nothing_left(&scratch),
         "what was written out goes with the command, cut short as it was"
+    );
+}
+
+#[test]
+fn nothing_is_sent_for_a_series_that_moved_on_while_the_question_stood() {
+    if !repository::has(&["b4", "--version"]) {
+        eprintln!("b4 is not installed here: nothing to ask of it");
+        return;
+    }
+    let (repo, _home, scratch, surroundings) = about_to_send();
+    let outside = |args: &[&str]| {
+        let said = Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(
+            said.status.success(),
+            "git {} was refused: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&said.stderr)
+        );
+    };
+    let refused = |session: Session, why: &str| {
+        let ended = session.end(&format!("nothing was sent: {why}"));
+        assert_eq!(ended.code, 1, "{}", ended.shown);
+        assert!(
+            !ended.shown.contains("Ctrl-C to abort"),
+            "b4 was asked to send nothing:\n{}",
+            ended.shown
+        );
+        assert!(ended.terminal_is_as_it_was);
+        assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
+        assert!(
+            nothing_left(&scratch),
+            "what was written out goes with the command that wrote it"
+        );
+    };
+
+    // A commit lands on the branch while the question stands, as from another terminal.
+    let mut session = asked_in(
+        repo.path(),
+        &["send", "--reflect", "--no-sign"],
+        &surroundings,
+    );
+    assert!(asks_whether_to_send(&session), "{}", screen(&session));
+    outside(&[
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "probe: one more thing",
+    ]);
+    session.press(b"y\n");
+    refused(
+        session,
+        "the series changed since b4 wrote the messages out",
+    );
+
+    // A change is left in the work tree while the question stands.
+    let mut session = asked_in(
+        repo.path(),
+        &["send", "--reflect", "--no-sign"],
+        &surroundings,
+    );
+    assert!(asks_whether_to_send(&session), "{}", screen(&session));
+    std::fs::write(repo.path().join("a.c"), "changed, not committed\n").expect("a.c is changed");
+    session.press(b"y\n");
+    refused(
+        session,
+        "the work tree of `b4/probe` has changes not committed since b4 wrote the messages out",
     );
 }

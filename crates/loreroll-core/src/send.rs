@@ -220,6 +220,57 @@ fn sending_from(series: &Series) -> Result<&Path, Refusal> {
     series.worktree.as_deref().ok_or(Refusal::UncheckedOut)
 }
 
+/// Where a series stands: the commit its branch is at, and the work tree b4 sends it from. b4
+/// sends the series as the repository holds it then, so nothing is to go out that was not
+/// written out for the series standing so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Standing {
+    branch: String,
+    /// `None` when the branch is in the repository no longer.
+    tip: Option<String>,
+    worktree: PathBuf,
+}
+
+impl Standing {
+    /// Where `series` stands now. `Err` as [`preview`] and [`step`] refuse the series: no
+    /// work tree has its branch, or that one has changes not committed.
+    pub fn of(git: &Git, series: &Series) -> Result<Self, Refusal> {
+        Ok(Self {
+            branch: series.branch.clone(),
+            worktree: sending_from(series)?.to_path_buf(),
+            tip: git.tip_of(&series.branch)?,
+        })
+    }
+
+    /// Whether the series stands so still: the branch at the same commit, and its work tree
+    /// without changes not committed. `Err` says what moved, or why it could not be told.
+    pub fn stands(&self, git: &Git) -> Result<(), String> {
+        match git.tip_of(&self.branch) {
+            Ok(tip) if tip == self.tip => {}
+            Ok(Some(_)) => {
+                return Err(String::from(
+                    "the series changed since b4 wrote the messages out",
+                ));
+            }
+            Ok(None) => {
+                return Err(format!(
+                    "the branch `{}` is in the repository no longer",
+                    self.branch
+                ));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+        match git.dirty(&self.worktree) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(format!(
+                "the work tree of `{}` has changes not committed since b4 wrote the messages out",
+                self.branch
+            )),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {

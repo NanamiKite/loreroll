@@ -703,6 +703,7 @@ impl Job {
                 revalidate,
             } => Message::Read(Box::new(Read {
                 branch: series.branch.clone(),
+                tip: series.tip.clone(),
                 version,
                 result: caught("the review", || {
                     Git::at(&dir).and_then(|git| {
@@ -862,6 +863,7 @@ fn survey(
             let version = series.last_sent()?;
             Some(Read {
                 branch: series.branch.clone(),
+                tip: series.tip.clone(),
                 version,
                 result: read(&git, series, version, client, cache, revalidate, report)
                     .map_err(|error| error.to_string()),
@@ -1240,13 +1242,14 @@ impl App {
             return Ok(());
         };
         let (workspace, reads) = surveyed;
-        for read in reads {
-            bench.read(read);
-        }
         self.remark = bench
             .adopt(workspace)
             .err()
             .map(|asked| format!("no series b4 prep manages is on a branch named `{asked}`"));
+        // What came of each series is kept against the series as the survey found it.
+        for read in reads {
+            bench.read(read);
+        }
         // The panel over the page says what the series is now, and goes with the series gone.
         let shown = bench.current();
         let gone = self
@@ -2537,6 +2540,7 @@ mod tests {
                 let version = series.last_sent()?;
                 Some(Read {
                     branch: series.branch.clone(),
+                    tip: series.tip.clone(),
                     version,
                     result: Ok(review(&series.branch, version, None)),
                 })
@@ -2750,6 +2754,81 @@ mod tests {
     }
 
     #[test]
+    fn a_review_of_an_earlier_version_is_read_again_once_the_branch_moved_on() {
+        let (mut app, given) = workbench(vec![series("b4/probe", &[1, 2])], None);
+        // The version before the last one is shown, its review placed on the branch as it
+        // stood.
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('['))), Action::None);
+        assert!(
+            matches!(given.try_recv(), Ok(Job::Review { version: 1, .. })),
+            "the review of the version before is asked for"
+        );
+        let (tx, rx) = mpsc::channel();
+        tx.send(Message::Read(Box::new(Read {
+            branch: String::from("b4/probe"),
+            tip: String::from("tip"),
+            version: 1,
+            result: Ok(review("b4/probe", 1, None)),
+        })))
+        .expect("the review arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert_eq!(app.sheet.review_of, Some(1));
+
+        // The branch moved on, and the series were read again. What was placed on the branch
+        // as it stood is not shown: the version shown is asked for again, for the branch as it
+        // stands.
+        let mut moved = series("b4/probe", &[1, 2, 3]);
+        moved.tip = String::from("tip-2");
+        let reads = vec![Read {
+            branch: String::from("b4/probe"),
+            tip: String::from("tip-2"),
+            version: 3,
+            result: Ok(review("b4/probe", 3, None)),
+        }];
+        tx.send(Message::Surveyed(Box::new(Ok((
+            workspace(vec![moved], "/repo"),
+            reads,
+        )))))
+        .expect("the series arrive");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert_eq!(note(&app), "reading the review of v1 of b4/probe…");
+        assert!(
+            matches!(
+                given.try_recv(),
+                Ok(Job::Review { dir, series, version: 1, .. })
+                    if dir == Path::new("/repo") && series.tip == "tip-2"
+            ),
+            "the review is read again for the branch as it stands"
+        );
+
+        // What comes of the branch as it stood is not shown.
+        tx.send(Message::Read(Box::new(Read {
+            branch: String::from("b4/probe"),
+            tip: String::from("tip"),
+            version: 1,
+            result: Ok(review("b4/probe", 1, None)),
+        })))
+        .expect("the review arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert_eq!(
+            note(&app),
+            "reading the review of v1 of b4/probe…",
+            "it is still to be read"
+        );
+
+        tx.send(Message::Read(Box::new(Read {
+            branch: String::from("b4/probe"),
+            tip: String::from("tip-2"),
+            version: 1,
+            result: Ok(review("b4/probe", 1, None)),
+        })))
+        .expect("the review arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert_eq!(app.sheet.review_of, Some(1));
+        assert!(!app.is_waiting());
+    }
+
+    #[test]
     fn the_workbench_opens_on_the_version_sent_last_and_asks_for_the_ones_before_it() {
         let (mut app, given) = workbench(vec![series("b4/probe", &[1, 2])], None);
         assert_eq!(
@@ -2778,6 +2857,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send(Message::Read(Box::new(Read {
             branch: String::from("b4/probe"),
+            tip: String::from("tip"),
             version: 1,
             result: Ok(review("b4/probe", 1, None)),
         })))
@@ -2872,6 +2952,7 @@ mod tests {
             workspace(vec![series("b4/probe", &[1])], "/repo"),
             vec![Read {
                 branch: String::from("b4/probe"),
+                tip: String::from("tip"),
                 version: 1,
                 result: Err(String::from("the archive could not be reached")),
             }],
@@ -3541,6 +3622,7 @@ mod tests {
         ]);
         let reads = vec![Read {
             branch: String::from("b4/probe"),
+            tip: lettered.tip.clone(),
             version: 1,
             result: Ok(review("b4/probe", 1, None)),
         }];

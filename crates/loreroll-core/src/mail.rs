@@ -236,7 +236,6 @@ impl Authors {
 struct Limited<R> {
     inner: R,
     remaining: u64,
-    exhausted: bool,
 }
 
 impl<R: BufRead> Limited<R> {
@@ -244,7 +243,6 @@ impl<R: BufRead> Limited<R> {
         Self {
             inner,
             remaining: limit,
-            exhausted: false,
         }
     }
 }
@@ -261,15 +259,18 @@ impl<R: BufRead> Read for Limited<R> {
 
 impl<R: BufRead> BufRead for Limited<R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        if self.exhausted && self.remaining == 0 {
+        let buf = self.inner.fill_buf()?;
+        let room = usize::try_from(self.remaining).unwrap_or(usize::MAX);
+        // The limit may end exactly where a chunk of the reader does. Whether more follows
+        // is for the reader to say: an empty slice would be taken for the end of the thread,
+        // and the thread cut short given for a whole one.
+        if buf.len() <= room {
+            return Ok(buf);
+        }
+        if room == 0 {
             return Err(io::Error::other(LimitExceeded));
         }
-        let buf = self.inner.fill_buf()?;
-        let len = buf.len().min(self.remaining as usize);
-        if len < buf.len() {
-            self.exhausted = true;
-        }
-        Ok(&buf[..len])
+        Ok(&buf[..room])
     }
 
     fn consume(&mut self, len: usize) {
@@ -367,6 +368,126 @@ mod tests {
         assert!(parse_mbox_within(mbox.as_bytes(), len).is_ok());
         assert!(matches!(
             parse_mbox_within(mbox.as_bytes(), len - 1),
+            Err(Error::TooLarge { .. })
+        ));
+    }
+
+    /// A reader that gives its bytes in chunks of at most `size`, as a pipe does.
+    struct Chunked {
+        bytes: Vec<u8>,
+        size: usize,
+        at: usize,
+    }
+
+    impl Chunked {
+        fn new(bytes: &[u8], size: usize) -> Self {
+            Self {
+                bytes: bytes.to_vec(),
+                size,
+                at: 0,
+            }
+        }
+    }
+
+    impl Read for Chunked {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let available = self.fill_buf()?;
+            let len = available.len().min(buf.len());
+            buf[..len].copy_from_slice(&available[..len]);
+            self.consume(len);
+            Ok(len)
+        }
+    }
+
+    impl BufRead for Chunked {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            let end = (self.at + self.size).min(self.bytes.len());
+            Ok(&self.bytes[self.at..end])
+        }
+
+        fn consume(&mut self, len: usize) {
+            self.at += len;
+        }
+    }
+
+    /// A reader with no buffer of its own, so that a `BufReader` over it fills its own.
+    struct Plain(std::io::Cursor<Vec<u8>>);
+
+    impl Read for Plain {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    /// Reads `reader` to its end as anything that reads a `BufRead` does: an empty buffer is
+    /// the end.
+    fn read_to_end(mut reader: impl BufRead) -> io::Result<u64> {
+        let mut total = 0;
+        loop {
+            let len = reader.fill_buf()?.len();
+            if len == 0 {
+                return Ok(total);
+            }
+            reader.consume(len);
+            total += len as u64;
+        }
+    }
+
+    /// Whether `reader` refuses to go on past its limit.
+    fn refused_for_limit(reader: impl BufRead) -> bool {
+        matches!(
+            read_to_end(reader),
+            Err(error) if error.get_ref().is_some_and(|inner| inner.is::<LimitExceeded>())
+        )
+    }
+
+    #[test]
+    fn a_limit_met_exactly_where_a_chunk_of_the_reader_ends_is_no_end_of_the_thread() {
+        let mbox = "From a Thu Jan  1 00:00:00 1970\nSubject: s\n\nbody\n";
+        let whole = mbox.len() as u64;
+        // The limit is met to the byte where a chunk ends, and more follows: an empty
+        // buffer would be taken for the end of the thread.
+        for size in [1, 7, whole as usize] {
+            let reader = Limited::new(Chunked::new(format!("{mbox}\n").as_bytes(), size), whole);
+            assert!(refused_for_limit(reader), "in chunks of {size}");
+        }
+        // Nothing follows where the limit is met: that is the end.
+        for size in [1, 7, whole as usize] {
+            let reader = Limited::new(Chunked::new(mbox.as_bytes(), size), whole);
+            assert!(
+                matches!(read_to_end(reader), Ok(read) if read == whole),
+                "in chunks of {size}: the thread ends where its limit is"
+            );
+        }
+    }
+
+    #[test]
+    fn a_thread_that_goes_past_the_buffer_of_a_buffered_reader_is_refused_where_the_buffer_ends() {
+        use std::io::{BufReader, Cursor};
+
+        // A mail as long as the buffer a `BufReader` reads into, to the byte.
+        const ROOM: usize = 8 * 1024;
+        let mut mail = String::from("From a Thu Jan  1 00:00:00 1970\nSubject: s\n\n");
+        while mail.len() < ROOM - 1 {
+            mail.push('x');
+        }
+        mail.push('\n');
+        let buffered = |bytes: &[u8]| BufReader::new(Plain(Cursor::new(bytes.to_vec())));
+        assert_eq!(buffered(mail.as_bytes()).capacity(), ROOM);
+        let reader = Limited::new(buffered(mail.as_bytes()), ROOM as u64);
+        assert!(
+            matches!(read_to_end(reader), Ok(read) if read == ROOM as u64),
+            "a thread that ends where its limit and the buffer do is whole"
+        );
+
+        // One byte more than the buffer holds comes in the chunk after it.
+        let more = format!("{mail}\n");
+        assert!(refused_for_limit(Limited::new(
+            buffered(more.as_bytes()),
+            ROOM as u64
+        )));
+        assert!(matches!(
+            parse_mbox_within(buffered(more.as_bytes()), ROOM as u64),
             Err(Error::TooLarge { .. })
         ));
     }

@@ -175,8 +175,10 @@ impl PatchPlace {
 /// 1. The same patch-id: the patch is the one that was sent.
 /// 2. The same title, or else the same files changed, more than any other pair: the patch
 ///    changed since it was sent.
-/// 3. Otherwise by place in the series, and only where the series kept as many patches and no
-///    title pairs a leftover with another place's patch. What is left after that is gone.
+///
+/// A patch that shares neither with any local patch is gone, whatever its place in the
+/// series: a place says of two patches no more than that both have one, and the comments of
+/// the old one would stand on the new one as if they were about it.
 fn match_patches(
     sent: &[PatchSnapshot],
     sent_ids: &[Option<String>],
@@ -228,24 +230,6 @@ fn match_patches(
             changed: true,
         });
         taken[j] = true;
-    }
-
-    // By place only where the titles left alone pair no patch with another place's.
-    if sent.len() == local.len() {
-        let crossed = (0..sent.len()).any(|i| {
-            found[i].is_none()
-                && (0..local.len()).any(|j| !taken[j] && j != i && titles[i] == now_titles[j])
-        });
-        if !crossed {
-            for i in 0..sent.len() {
-                if found[i].is_none() && !taken[i] {
-                    found[i] = Some(Found {
-                        local: i,
-                        changed: true,
-                    });
-                }
-            }
-        }
     }
 
     (0..sent.len())
@@ -1098,35 +1082,62 @@ diff --git a/f.c b/f.c
     }
 
     #[test]
-    fn what_is_left_is_paired_by_place_only_where_nothing_says_otherwise() {
+    fn a_patch_that_shares_its_id_its_title_and_its_files_with_none_is_gone() {
         let for_file = |patch_no: u16, subject: &str, path: &str| {
             was(patch_no, subject, &format!("Body.\n\n{}", change(path)))
         };
-
-        // As many patches as before, and the titles pair none of them differently.
         let sent = series(vec![
             for_file(1, "a: one", "x.c"),
             for_file(2, "b: two", "y.c"),
         ]);
+
+        // As many patches as before. A place in the series says of two patches no more than
+        // that both have one: what was said of the old ones is not hung on the new ones.
         let local = [
             now("c0", "x: nine", &[], &change("p.c"), "n0"),
             now("c1", "y: eight", &[], &change("q.c"), "n1"),
         ];
+        let projection = projected(
+            &sent,
+            &["s1", "s2"],
+            &local,
+            &[
+                comment(Anchor::patch(0, 2, PatchFallback::TopPosting)),
+                on_line(1, "x.c", 2),
+            ],
+        );
+        assert_eq!(
+            projection.patches,
+            [
+                PatchPlace::Gone { patch_no: 1 },
+                PatchPlace::Gone { patch_no: 2 },
+            ]
+        );
+        assert_eq!(
+            shown(&projection),
+            [
+                (Place::Patch { local: None }, Some(Outdated::PatchGone)),
+                (Place::Patch { local: None }, Some(Outdated::PatchGone)),
+            ]
+        );
+
+        // One of them is still known by its title: the other is gone all the same.
+        let local = [
+            now("c0", "b: two", &[], &change("q.c"), "n0"),
+            now("c1", "y: eight", &[], &change("p.c"), "n1"),
+        ];
         assert_eq!(
             projected(&sent, &["s1", "s2"], &local, &[]).patches,
             [
-                PatchPlace::Changed {
-                    patch_no: 1,
-                    local: 0,
-                },
+                PatchPlace::Gone { patch_no: 1 },
                 PatchPlace::Changed {
                     patch_no: 2,
-                    local: 1,
+                    local: 0,
                 },
             ]
         );
 
-        // A title pairs a leftover with another place's patch.
+        // A title two of them share names neither.
         let sent = series(vec![
             for_file(1, "a: one", "x.c"),
             for_file(2, "a: one", "y.c"),

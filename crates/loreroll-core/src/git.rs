@@ -189,6 +189,20 @@ impl Git {
         }
     }
 
+    /// The commit the branch `branch` is at in the repository, as it holds it now. `None`
+    /// when there is no such branch.
+    pub fn tip_of(&self, branch: &str) -> Result<Option<String>, Error> {
+        let at = format!("refs/heads/{branch}");
+        // Asked of a branch that is not there, git says nothing and ends with 1.
+        match self.output(&["rev-parse", "--verify", "--quiet", &at, "--"]) {
+            Ok(tip) => Ok(Some(text(tip).trim_end().to_string())),
+            Err(Error::Command {
+                status: Some(1), ..
+            }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The branches of the repository.
     pub(crate) fn branches(&self) -> Result<Vec<Branch>, Error> {
         const ASKED: &str = "git for-each-ref --format=%(refname)%00%(objectname)%00%(committerdate:unix) refs/heads/";

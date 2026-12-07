@@ -99,6 +99,8 @@ pub(super) struct Flight {
     /// What b4 wrote instead of sending, or why it refused: `None` until b4 answered, and
     /// once the series changed since.
     written: Option<Result<Written, String>>,
+    /// The tip of the series b4 wrote the messages out for: they stand for it alone.
+    written_for: Option<String>,
     /// b4 is being asked to write them out.
     writing: bool,
     /// Whether b4 signs the messages.
@@ -128,6 +130,7 @@ impl Flight {
             wants: Vec::new(),
             collected: None,
             written: None,
+            written_for: None,
             writing: false,
             sign: Sign::AsConfigured,
             opened: None,
@@ -141,8 +144,17 @@ impl Flight {
     }
 
     /// Takes what the series is now: whom its letter names, and what b4 says it wants. What
-    /// was marked stays so by who was marked: one the letter names anew is kept.
+    /// was marked stays so by who was marked: one the letter names anew is kept. What b4
+    /// wrote out stood for the series as it was when it was asked: of another one it stands
+    /// for nothing, and is asked for again.
     pub fn adopt(&mut self, series: &Series) {
+        if self
+            .written_for
+            .as_ref()
+            .is_some_and(|tip| *tip != series.tip)
+        {
+            self.stale();
+        }
         self.version = series.cover.tracking.series.revision;
         let before = std::mem::take(&mut self.recipients);
         self.recipients = cover::recipients(series);
@@ -298,16 +310,24 @@ impl Flight {
     /// before, and is asked for again where the tab is entered.
     pub fn stale(&mut self) {
         self.written = None;
+        self.written_for = None;
         self.writing = false;
     }
 
-    /// b4's answer about what would go out: the messages, or why b4 wrote none.
-    pub fn wrote(&mut self, result: Result<Written, String>) {
+    /// b4's answer about what would go out, written for the series at `tip` when b4 was
+    /// asked: the messages, or why b4 wrote none.
+    pub fn wrote(&mut self, tip: String, result: Result<Written, String>) {
+        self.written_for = Some(tip);
         self.written = Some(result);
         self.writing = false;
         self.mark = 0;
         self.top = 0;
         self.remark = None;
+    }
+
+    /// Whether what was written out stands for the series at `tip`.
+    pub fn stands_for(&self, tip: &str) -> bool {
+        self.is_written_out() && self.written_for.as_deref() == Some(tip)
     }
 
     /// What b4 said of collecting into the letter.
@@ -808,7 +828,12 @@ Success: 1, Warning: 1, Error: 1
         flight.collected(String::from("+ To: Series List <series@example.org>"));
         assert!(text_of(&flight).contains("\n\n+ To: Series List <series@example.org>"));
 
-        flight.wrote(Err(String::from("`b4 send -o …` in /repo: exited with status 1: CRITICAL: Error signing: no key configured")));
+        flight.wrote(
+            String::from("tip"),
+            Err(String::from(
+                "`b4 send -o …` in /repo: exited with status 1: CRITICAL: Error signing: no key configured",
+            )),
+        );
         flight.step_tab(true);
         let text = text_of(&flight);
         assert!(
@@ -816,17 +841,20 @@ Success: 1, Warning: 1, Error: 1
                 && text.contains("S has b4 not sign: for a person who has no key to sign with."),
             "{text}"
         );
-        flight.wrote(Ok(Written {
-            messages: vec![Whole {
-                of: Outgoing {
-                    name: String::from("0000-cover-letter.patch.eml"),
-                    subject: String::from("[PATCH v2 0/1] probe: a series"),
-                    to: vec![String::from("List <list@example.org>")],
-                    cc: Vec::new(),
-                },
-                text: String::from("From: Probe <probe@example.org>\n\nnothing"),
-            }],
-        }));
+        flight.wrote(
+            String::from("tip"),
+            Ok(Written {
+                messages: vec![Whole {
+                    of: Outgoing {
+                        name: String::from("0000-cover-letter.patch.eml"),
+                        subject: String::from("[PATCH v2 0/1] probe: a series"),
+                        to: vec![String::from("List <list@example.org>")],
+                        cc: Vec::new(),
+                    },
+                    text: String::from("From: Probe <probe@example.org>\n\nnothing"),
+                }],
+            }),
+        );
         let text = text_of(&flight);
         assert!(
             text.contains(concat!(
@@ -933,9 +961,12 @@ Success: 1, Warning: 1, Error: 1
             !flight.step_tab(false) && !flight.step_tab(true),
             "b4 is writing"
         );
-        flight.wrote(Ok(Written {
-            messages: Vec::new(),
-        }));
+        flight.wrote(
+            String::from("tip"),
+            Ok(Written {
+                messages: Vec::new(),
+            }),
+        );
         assert!(
             !flight.step_tab(true) && !flight.step_tab(true),
             "what was written out is there, and a walk round asks for nothing"
@@ -945,5 +976,34 @@ Success: 1, Warning: 1, Error: 1
             flight.step_tab(true),
             "asked for again once the series changed"
         );
+    }
+
+    #[test]
+    fn what_was_written_out_stands_for_the_series_it_was_written_for() {
+        let mut flight = flight();
+        flight.asking_to_write();
+        flight.wrote(
+            String::from("tip"),
+            Ok(Written {
+                messages: Vec::new(),
+            }),
+        );
+        assert!(
+            flight.stands_for("tip"),
+            "for the series as b4 was asked of it"
+        );
+        assert!(!flight.stands_for("another tip"), "for no other");
+
+        // The series as it was, taken in again: the messages stand.
+        let same = crate::tui::bench::series("b4/probe", &[1]);
+        flight.adopt(&same);
+        assert!(flight.is_written_out());
+        // Another: they stand for nothing, and are asked for again where the tab is entered.
+        let mut other = crate::tui::bench::series("b4/probe", &[1]);
+        other.tip = String::from("another tip");
+        flight.adopt(&other);
+        assert!(!flight.is_written_out());
+        assert!(!flight.stands_for("another tip"));
+        assert!(!flight.step_tab(true) && flight.step_tab(true));
     }
 }

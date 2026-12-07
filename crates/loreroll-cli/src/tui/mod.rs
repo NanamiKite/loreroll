@@ -578,6 +578,8 @@ struct Carried {
 /// What b4 wrote instead of sending, as the worker brings it in.
 struct Wrote {
     branch: String,
+    /// The tip of the series as it was when b4 was asked: the messages stand for it alone.
+    tip: String,
     /// The messages, or why b4 wrote none.
     result: Result<Written, String>,
 }
@@ -773,6 +775,13 @@ impl Job {
             })),
             Job::WriteOut { dir, series, sign } => Message::Wrote(Box::new(Wrote {
                 branch: series.branch.clone(),
+                // The series as the repository holds it while b4 is asked, whatever the page
+                // was told of it last: the messages stand for that one.
+                tip: Git::at(&dir)
+                    .and_then(|git| git.tip_of(&series.branch))
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| series.tip.clone()),
                 result: tried("what would go out", || {
                     let git = Git::at(&dir).map_err(in_words)?;
                     let preview = send::preview(&git, &series, sign)?;
@@ -1677,7 +1686,7 @@ impl App {
             .as_mut()
             .filter(|flight| flight.branch == answer.branch)
         {
-            flight.wrote(answer.result);
+            flight.wrote(answer.tip, answer.result);
         }
     }
 
@@ -1745,6 +1754,41 @@ impl App {
         self.write_out();
     }
 
+    /// Whether the messages b4 wrote out stand for the series as the repository holds it now.
+    /// `Err` says why not, or why it could not be told.
+    fn stands(&self, dir: &Path, branch: &str) -> Result<(), String> {
+        let tip = Git::at(dir)
+            .and_then(|git| git.tip_of(branch))
+            .map_err(|error| error.to_string())?;
+        let Some(tip) = tip else {
+            return Err(format!(
+                "the branch `{branch}` is in the repository no longer"
+            ));
+        };
+        if self
+            .flight
+            .as_ref()
+            .is_some_and(|flight| flight.stands_for(&tip))
+        {
+            return Ok(());
+        }
+        Err(String::from(
+            "the series changed since b4 wrote the messages out",
+        ))
+    }
+
+    /// Has the messages written out again, for the series as the repository holds it now,
+    /// saying why over the tab: nothing goes out that was not looked over.
+    fn write_out_again(&mut self, why: String) {
+        self.says(format!(
+            "{why}: they are written out again before anything is asked."
+        ));
+        if let Some(flight) = &mut self.flight {
+            flight.stale();
+        }
+        self.write_out();
+    }
+
     /// Asks, over the tab, whether what would go out goes out. Nothing is sent that was not
     /// written out and looked over first.
     fn ask_to_send(&mut self) {
@@ -1752,7 +1796,7 @@ impl App {
             self.says(String::from(BUSY));
             return;
         }
-        let Some((_, series, sign, written)) = self.held().and_then(|(dir, series)| {
+        let Some((dir, series, sign, written)) = self.held().and_then(|(dir, series)| {
             self.flight
                 .as_ref()
                 .map(|flight| (dir, series, flight.sign(), flight.is_written_out()))
@@ -1763,6 +1807,12 @@ impl App {
             self.says(String::from(
                 "b4 has not written the messages out, and nothing is sent unseen: r asks b4 again.",
             ));
+            return;
+        }
+        // The messages were looked over for one series, and go out for it alone: one the
+        // repository holds otherwise now has them written out again first.
+        if let Err(why) = self.stands(&dir, &series.branch) {
+            self.write_out_again(why);
             return;
         }
         let steps = (
@@ -2136,9 +2186,18 @@ fn confirming(app: &mut App, key: KeyCode) -> Action {
             let Some((step, whom)) = flight.said_yes() else {
                 return Action::None;
             };
-            let Some((dir, _)) = app.held() else {
+            let Some((dir, series)) = app.held() else {
                 return Action::None;
             };
+            // What was looked over goes out for the series it was written out for, as the
+            // repository holds it now, and for no other.
+            if let Err(why) = app.stands(&dir, &series.branch) {
+                if let Some(flight) = &mut app.flight {
+                    flight.confirm = None;
+                }
+                app.write_out_again(why);
+                return Action::None;
+            }
             return match Git::at(&dir) {
                 Ok(git) => {
                     app.after = Some(After::Sent { whom });
@@ -3253,9 +3312,45 @@ mod tests {
         dir
     }
 
-    /// The workbench's series, checked out in `root`.
+    /// What git says of `args` in the repository of the test's own, as the test's own person.
+    fn said_in(root: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Probe",
+                "-c",
+                "user.email=probe@example.org",
+            ])
+            .args(args)
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("text")
+    }
+
+    /// The workbench's series, checked out in `root`, its tip a commit the repository there
+    /// holds on its branch.
     fn checked_out(root: &Path) -> Series {
+        said_in(
+            root,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "probe: add a variable",
+            ],
+        );
+        said_in(root, &["branch", "-q", "-M", "b4/probe"]);
         let mut held = series("b4/probe", &[1]);
+        held.tip = said_in(root, &["rev-parse", "HEAD"]).trim_end().to_string();
         held.worktree = Some(root.to_path_buf());
         held
     }
@@ -3511,11 +3606,14 @@ mod tests {
     fn nothing_is_sent_unseen_and_then_only_what_is_marked_under_a_second_yes() {
         let repo = repository();
         let root = repo.path().to_path_buf();
-        let (mut app, given) = at(root.clone(), checked_out(&root));
+        let series = checked_out(&root);
+        let tip = series.tip.clone();
+        let (mut app, given) = at(root.clone(), series);
         let (tx, rx) = mpsc::channel();
         let wrote = |result: Result<Written, &str>| {
             Message::Wrote(Box::new(Wrote {
                 branch: String::from("b4/probe"),
+                tip: tip.clone(),
                 result: result.map_err(str::to_string),
             }))
         };
@@ -3642,6 +3740,131 @@ mod tests {
             matches!(given.try_recv(), Ok(Job::Survey { .. })),
             "b4 tagged what it sent: read again"
         );
+    }
+
+    #[test]
+    fn what_was_looked_over_goes_out_for_the_series_it_was_written_out_for_and_for_no_other() {
+        let repo = repository();
+        let root = repo.path().to_path_buf();
+        let series = checked_out(&root);
+        let tip = series.tip.clone();
+        let (mut app, given) = at(root.clone(), series);
+        let (tx, rx) = mpsc::channel();
+        let wrote = |tip: &str| {
+            Message::Wrote(Box::new(Wrote {
+                branch: String::from("b4/probe"),
+                tip: String::from(tip),
+                result: Ok(Written {
+                    messages: vec![Whole {
+                        of: Outgoing {
+                            name: String::from("0001-probe-add-a-variable.eml"),
+                            subject: String::from("[PATCH] probe: add a variable"),
+                            to: vec![String::from("List <list@example.org>")],
+                            cc: Vec::new(),
+                        },
+                        text: String::from("From: Probe <probe@example.org>\n\nnothing"),
+                    }],
+                }),
+            }))
+        };
+        let amend = |subject: &str| {
+            said_in(
+                &root,
+                &["commit", "-q", "--allow-empty", "--amend", "-m", subject],
+            );
+        };
+        let tip_now = || {
+            said_in(&root, &["rev-parse", "HEAD"])
+                .trim_end()
+                .to_string()
+        };
+        on_key(&mut app, pressed(KeyCode::Char('p')));
+        assert!(matches!(given.try_recv(), Ok(Job::Check { .. })));
+        on_key(&mut app, pressed(KeyCode::Tab));
+        on_key(&mut app, pressed(KeyCode::Tab));
+        assert!(matches!(given.try_recv(), Ok(Job::WriteOut { .. })));
+
+        // b4 answers of the patches while the messages are still to be written: that job is
+        // out still, and the session waits for it.
+        tx.send(checked(Ok(Checks::default())))
+            .expect("the answer arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert!(app.waits_for_b4(), "b4 is still writing the messages out");
+        assert!(
+            app.busy()
+                .is_some_and(|what| what.starts_with("having b4 write the messages out")),
+            "{}",
+            app.busy().unwrap_or_default()
+        );
+
+        // b4 wrote them out for the series as the repository holds it. It is changed
+        // meanwhile, as another terminal would: what was looked over is not what would go
+        // out, so it is written out again, and nothing is asked.
+        tx.send(wrote(&tip)).expect("the answer arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        assert!(!app.waits_for_b4(), "b4 is done writing");
+        amend("probe: add a variable, again");
+        on_key(&mut app, pressed(KeyCode::Char('s')));
+        assert!(
+            app.flight
+                .as_ref()
+                .is_some_and(|panel| panel.confirm.is_none()),
+            "nothing is asked"
+        );
+        assert_eq!(
+            remark(&app).as_deref(),
+            Some(
+                "the series changed since b4 wrote the messages out: they are written out \
+                 again before anything is asked."
+            )
+        );
+        assert!(
+            matches!(given.try_recv(), Ok(Job::WriteOut { dir, .. }) if dir == root),
+            "written out again"
+        );
+
+        // Written out for the series as it is, though the page was told of no change: asked,
+        // and one yes noted. The series changing while the box is up is answered the same
+        // way on the second.
+        tx.send(wrote(&tip_now())).expect("the answer arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        on_key(&mut app, pressed(KeyCode::Char('s')));
+        assert!(
+            app.flight
+                .as_ref()
+                .is_some_and(|panel| panel.confirm.is_some()),
+            "asked"
+        );
+        on_key(&mut app, pressed(KeyCode::Char('y')));
+        amend("probe: add a variable, once more");
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('y'))), Action::None);
+        assert!(
+            app.flight
+                .as_ref()
+                .is_some_and(|panel| panel.confirm.is_none() && !panel.is_written_out()),
+            "the box is gone, and nothing was sent"
+        );
+        assert!(
+            remark(&app).is_some_and(|why| why.starts_with("the series changed since")),
+            "{}",
+            remark(&app).unwrap_or_default()
+        );
+        assert!(
+            matches!(given.try_recv(), Ok(Job::WriteOut { dir, .. }) if dir == root),
+            "written out again"
+        );
+
+        // With the series as it was written out for, the second yes has b4 send from the
+        // terminal.
+        tx.send(wrote(&tip_now())).expect("the answer arrives");
+        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
+        on_key(&mut app, pressed(KeyCode::Char('s')));
+        on_key(&mut app, pressed(KeyCode::Char('y')));
+        let Action::Before(before) = on_key(&mut app, pressed(KeyCode::Char('y'))) else {
+            panic!("the second yes sends what is under the mark");
+        };
+        assert!(before.sends);
+        assert_eq!(before.step.argv, ["b4", "send", "--reflect"]);
     }
 
     #[test]

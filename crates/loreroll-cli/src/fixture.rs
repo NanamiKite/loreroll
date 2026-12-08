@@ -73,7 +73,7 @@ pub fn thread() -> AnchoredThread {
         reply(
             "r1@example.org",
             "p1@example.org",
-            &text(&["> +\t\treturn ret;", "> +\t}", "", "Needs a comment."]),
+            &text(&["> +\t\treturn ret;", "", "Needs a comment."]),
         ),
         reply(
             "r2@example.org",

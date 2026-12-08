@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use crate::Error;
 use crate::diff::parse_patch;
-use crate::mail::Mail;
+use crate::mail::{Mail, clean_msgid};
 use crate::model::{DiffLineId, MsgId, PatchSnapshot, SeriesSnapshot};
 
 /// Every mail of a thread, with the reply structure its headers describe.
@@ -55,17 +55,38 @@ pub struct PatchTag {
 
 impl Thread {
     pub fn new(mails: Vec<Mail>) -> Result<Self, Error> {
-        let Some(first) = mails.first() else {
+        // Cross-posted threads in a multi-list inbox carry duplicate copies of the same mail
+        // (often with a list footer added on the second copy); keep the first occurrence after
+        // normalizing Message-IDs so each reply anchors once.
+        let mut unique = Vec::with_capacity(mails.len());
+        let mut positions = HashMap::with_capacity(mails.len());
+        for mut mail in mails {
+            if let Some(cleaned) = clean_msgid(mail.msgid.as_str()) {
+                mail.msgid = cleaned;
+            }
+            if let Some(ref mut parent) = mail.in_reply_to
+                && let Some(cleaned) = clean_msgid(parent.as_str())
+            {
+                *parent = cleaned;
+            }
+            for reference in &mut mail.references {
+                if let Some(cleaned) = clean_msgid(reference.as_str()) {
+                    *reference = cleaned;
+                }
+            }
+            if positions.contains_key(&mail.msgid) {
+                continue;
+            }
+            let pos = unique.len();
+            positions.insert(mail.msgid.clone(), pos);
+            unique.push(mail);
+        }
+        let Some(first) = unique.first() else {
             return Err(Error::EmptyThread);
         };
-        let positions = mails
-            .iter()
-            .enumerate()
-            .map(|(pos, mail)| (mail.msgid.clone(), pos))
-            .collect();
         Ok(Self {
             root: first.msgid.clone(),
-            mails,
+            mails: unique,
             positions,
             parents: OnceLock::new(),
         })
@@ -640,5 +661,32 @@ mod tests {
             Thread::new(vec![mail("c", None, "[PATCH 0/1] s", 1, ""), orphan]).expect("thread");
         assert_eq!(thread.parent(1), Some(0));
         assert_eq!(thread.parent(0), None);
+    }
+
+    #[test]
+    fn duplicate_message_ids_keep_the_first_copy_after_normalizing_brackets() {
+        let first = mail(" <dup@example.org> ", None, "[PATCH 0/1] s", 1, "first");
+        let second = mail("dup@example.org", None, "[PATCH 0/1] s", 1, "second");
+        let reply_a = mail(
+            "<r@example.org>",
+            Some("<dup@example.org>"),
+            "Re: s",
+            2,
+            "ok",
+        );
+        let reply_b = mail(
+            "r@example.org",
+            Some("dup@example.org"),
+            "Re: s",
+            2,
+            "ok + footer",
+        );
+        let thread = Thread::new(vec![first, reply_a, second, reply_b]).expect("thread");
+        assert_eq!(thread.mails.len(), 2);
+        assert_eq!(thread.root.as_str(), "dup@example.org");
+        assert_eq!(thread.mails[0].body[0].text, "first");
+        assert_eq!(thread.mails[1].msgid.as_str(), "r@example.org");
+        assert_eq!(thread.mails[1].body[0].text, "ok");
+        assert_eq!(thread.parent(1), Some(0));
     }
 }

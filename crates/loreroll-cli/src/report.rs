@@ -853,7 +853,7 @@ mod tests {
             status.json().expect("JSON"),
             r#"{
   "schema_version": 2,
-  "engine_revision": 2,
+  "engine_revision": 3,
   "root": "/home/probe/w",
   "current": "main",
   "series": [

@@ -79,6 +79,8 @@ pub enum PatchFallback {
     QuoteNotFound,
     /// The quoted text occurs in several places and nothing tells them apart.
     AmbiguousQuote,
+    /// The quote covers a whole hunk or more than four lines at once.
+    QuotedBlock,
 }
 
 impl Anchor {
@@ -90,18 +92,6 @@ impl Anchor {
             line,
             AnchorConfidence::High,
             AnchorReason::UniqueQuote,
-        )
-    }
-
-    /// A line named by the quoted lines together: each of them has several places, the run
-    /// of them has only one.
-    pub fn confirmed_line(series: u16, patch_no: u16, line: PatchLine) -> Self {
-        Self::at_line(
-            series,
-            patch_no,
-            line,
-            AnchorConfidence::High,
-            AnchorReason::ResolvedByContext,
         )
     }
 
@@ -140,12 +130,26 @@ impl Anchor {
         }
     }
 
+    /// The quote covers a whole hunk or more than four lines in one file.
+    pub fn quoted_file(series: u16, patch_no: u16, path: impl Into<String>) -> Self {
+        Self {
+            target: AnchorTarget::File {
+                series,
+                patch_no,
+                path: path.into(),
+            },
+            confidence: AnchorConfidence::Medium,
+            reason: AnchorReason::QuotedBlock,
+        }
+    }
+
     /// Top of the patch: nothing in the comment says which line it is about.
     pub fn patch(series: u16, patch_no: u16, fallback: PatchFallback) -> Self {
         let reason = match fallback {
             PatchFallback::TopPosting => AnchorReason::TopPosting,
             PatchFallback::QuoteNotFound => AnchorReason::QuoteNotFound,
             PatchFallback::AmbiguousQuote => AnchorReason::AmbiguousQuote,
+            PatchFallback::QuotedBlock => AnchorReason::QuotedBlock,
         };
         Self {
             target: AnchorTarget::Patch { series, patch_no },
@@ -276,14 +280,16 @@ pub enum AnchorConfidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnchorReason {
-    /// The quoted text occurs once in the whole patch.
+    /// The last quoted line itself occurs once in the patch.
     UniqueQuote,
-    /// Review order, the hunk under discussion, or several ambiguous lines together settled it.
+    /// Review order, the hunk under discussion, or neighbouring quoted lines settled it.
     ResolvedByContext,
     /// Inherited from the comment being replied to.
     ReplyToComment,
     /// The quote ends in a `[...]` marker.
     ContextTruncated,
+    /// The quote covers a whole hunk or more than four lines at once.
+    QuotedBlock,
     /// The quoted text occurs in several places, all within one file.
     SameFileAmbiguity,
     /// The comment has no quoted text above it.

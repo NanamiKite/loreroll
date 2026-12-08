@@ -342,6 +342,11 @@ fn constructors_pair_confidence_with_target() {
             AnchorReason::SameFileAmbiguity,
         ),
         (
+            Anchor::quoted_file(0, 1, "a.c"),
+            AnchorConfidence::Medium,
+            AnchorReason::QuotedBlock,
+        ),
+        (
             Anchor::patch(0, 1, PatchFallback::TopPosting),
             AnchorConfidence::Low,
             AnchorReason::TopPosting,
@@ -355,6 +360,11 @@ fn constructors_pair_confidence_with_target() {
             Anchor::patch(0, 1, PatchFallback::AmbiguousQuote),
             AnchorConfidence::Low,
             AnchorReason::AmbiguousQuote,
+        ),
+        (
+            Anchor::patch(0, 1, PatchFallback::QuotedBlock),
+            AnchorConfidence::Low,
+            AnchorReason::QuotedBlock,
         ),
         (
             Anchor::series(None),

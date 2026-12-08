@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::diff::{quoted_file, quoted_files, quoted_hunk};
+use crate::diff::{is_diff_meta, quoted_file, quoted_files, quoted_hunk};
 use crate::mail::{BodyLine, Mail};
 use crate::model::{
     Anchor, AnchoredComment, AnchoredThread, DiffLineId, LineKind, MessageSection, MsgId,
@@ -21,6 +21,9 @@ use crate::text;
 
 /// Diff lines a lockstep walk may step over, in each direction.
 const MAX_SKIPS: u8 = 2;
+/// Maximum uninterrupted quoted code lines treated as a pinpoint line reference.
+/// Longer unsplit blocks fall back to the file or patch rather than landing on the last line.
+const MAX_INLINE_QUOTE_LINES: usize = 4;
 /// Lines shorter than this name no earlier comment: every reviewer writes "Thanks,".
 const MIN_PROSE_LEN: usize = 12;
 /// Only a long line is looked for inside a comment, for clients that rewrap what they quote.
@@ -341,7 +344,7 @@ fn read_quote(quoted: &[String]) -> (Vec<QuoteLine>, Vec<(usize, Lock)>) {
             Some(b'-') => (Some(LineKind::Removed), &raw[1..]),
             _ => (None, raw),
         };
-        let role = if text::is_attribution(raw) || text::is_header(raw) {
+        let role = if text::is_attribution(raw) || text::is_header(raw) || is_diff_meta(raw) {
             Role::Skip
         } else if let Some(lock) = read_lock(raw) {
             headers.push((at, lock));
@@ -431,20 +434,13 @@ struct MailState {
 enum Found {
     Line {
         id: u32,
-        /// What makes the place the only one the quote fits. `None` when nothing does and
-        /// review order or the quoted header settled it instead.
-        certain: Option<Certainty>,
+        /// Position in the quote of the line the comment lands on.
+        anchor_at: usize,
+        /// Whether the anchored line itself has a single place in the scope.
+        unique: bool,
     },
     /// Several places match equally well: none of them may be picked.
     Tied(Vec<u32>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Certainty {
-    /// A line of the quote has this one place in the scope.
-    Line,
-    /// Every line of a run has several places; the run of them has one.
-    Run,
 }
 
 struct Review<'a> {
@@ -475,7 +471,7 @@ impl Review<'_> {
             .take(MAX_QUOTED_COMMENTS)
             .collect();
         let foreign = self.foreign_lines(mail, &lineage);
-        let segments = segments(mail);
+        let segments = segments(mail, &foreign);
         let last_text = segments.iter().rposition(|segment| has_text(&segment.run));
         let mut state = MailState::default();
         let mut quoted: Vec<String> = Vec::new();
@@ -601,13 +597,20 @@ impl Review<'_> {
             };
             let elsewhere = !matches!(scope, Scope::Patch(..)) && bound.is_some();
             return match self.locate(&lines, &headers, at, scope, state) {
-                Found::Line { id, certain } => {
+                Found::Line {
+                    id,
+                    anchor_at,
+                    unique,
+                } => {
                     state.cursor = Some(id);
                     state.last = Some(self.spot(id));
-                    let truncated = lines[at + 1..]
+                    if self.is_whole_block(&lines, anchor_at, id) {
+                        return self.block_anchor(&lines, &headers, id, scope, binding);
+                    }
+                    let truncated = lines[anchor_at + 1..]
                         .iter()
                         .any(|line| line.role == Role::Omission);
-                    self.line_anchor(id, certain.filter(|_| !elsewhere), truncated)
+                    self.line_anchor(id, unique && !elsewhere, truncated)
                 }
                 Found::Tied(ids) => self.tied_anchor(&ids, series, binding),
             };
@@ -649,22 +652,19 @@ impl Review<'_> {
         };
         // A comment follows its quote, so it sits under the last line of code the quote ends
         // with. Each place that line has gets the weight of the whole quote as seen from
-        // there, and what makes it the only place the quote fits.
-        let mut places: Vec<(u32, f32, Option<Certainty>)> = Vec::with_capacity(starts.len());
-        // How often one run of lines was found in the scope. A line with very many places
-        // gives a run for each of them, and runs of the same text are found as often.
-        let mut counted: Option<(Vec<String>, usize)> = None;
+        // there, and whether the anchored line itself is unique in the scope.
+        let mut places: Vec<(u32, usize, f32, bool)> = Vec::with_capacity(starts.len());
         for &start in starts {
             let (hits, score) = self.lockstep(lines, &evidence, tail, start);
-            let anchor = last_code_hit(&hits, lines).unwrap_or(start);
-            let certain = self.is_certain(&hits, lines, scope, &evidence, &mut counted);
-            places.push((anchor, score, certain));
+            let (anchor_at, anchor) = last_code_hit(&hits, lines).unwrap_or((tail, start));
+            let unique = self.is_unique_tail(&hits, lines, anchor_at, &evidence);
+            places.push((anchor, anchor_at, score, unique));
         }
-        let best = places.iter().map(|place| place.1).fold(0.0_f32, f32::max);
-        let mut leaders: Vec<(u32, Option<Certainty>)> = places
+        let best = places.iter().map(|place| place.2).fold(0.0_f32, f32::max);
+        let mut leaders: Vec<(u32, usize, bool)> = places
             .iter()
-            .filter(|place| place.1 >= best - 1e-6)
-            .map(|place| (place.0, place.2))
+            .filter(|place| place.2 >= best - 1e-6)
+            .map(|place| (place.0, place.1, place.3))
             .collect();
         let settled = leaders.len() > 1 && self.settle(&mut leaders, state);
         if leaders.len() != 1 {
@@ -672,7 +672,8 @@ impl Review<'_> {
         }
         Found::Line {
             id: leaders[0].0,
-            certain: leaders[0].1.filter(|_| !settled),
+            anchor_at: leaders[0].1,
+            unique: leaders[0].2 && !settled,
         }
     }
 
@@ -720,16 +721,21 @@ impl Review<'_> {
         (hits, score)
     }
 
-    /// What makes this the only place in the scope where the lines that meet the series one
-    /// for one, up to the anchor, could stand.
-    fn is_certain(
+    /// Whether the anchored last line itself has a single place in the scope, without
+    /// borrowing uniqueness from any earlier line of the quote.
+    fn is_unique_tail(
         &self,
         hits: &[(usize, u32)],
         lines: &[QuoteLine],
-        scope: Scope,
+        anchor_at: usize,
         evidence: &[Evidence],
-        counted: &mut Option<(Vec<String>, usize)>,
-    ) -> Option<Certainty> {
+    ) -> bool {
+        if lines[anchor_at + 1..]
+            .iter()
+            .any(|line| line.role == Role::Code)
+        {
+            return false;
+        }
         let end = hits.len() - 1;
         let mut start = end;
         while start > 0 && meets_line_for_line(hits[start - 1], hits[start]) {
@@ -737,82 +743,28 @@ impl Review<'_> {
         }
         let run = &hits[start..=end];
         // Code right above the run that met nothing says the quote, as quoted, is not what
-        // stands here: its lines may lie in another patch. The run may then settle the place
-        // among others, but makes it no surer.
+        // stands here: its lines may lie in another patch.
         if run[0].0 > 0 && lines[run[0].0 - 1].role == Role::Code {
-            return None;
+            return false;
         }
-        if run.iter().any(|&(at, _)| evidence[at].unique) {
-            return Some(Certainty::Line);
-        }
-        let voters = run
-            .iter()
-            .filter(|&&(at, _)| evidence[at].votes && !lines[at].tail)
-            .count();
-        if voters < 2 {
-            return None;
-        }
-        let needle = self.needle(run);
-        let times = match counted {
-            Some((seen, times)) if *seen == needle => *times,
-            _ => {
-                let times = self.occurrences(run, lines, scope);
-                *counted = Some((needle, times));
-                times
-            }
-        };
-        (times == 1).then_some(Certainty::Run)
-    }
-
-    /// The text of the lines the run matched, in order.
-    fn needle(&self, run: &[(usize, u32)]) -> Vec<String> {
-        (run[0].1..=run[run.len() - 1].1)
-            .map(|id| self.index.lines[id as usize].text.clone())
-            .collect()
-    }
-
-    /// How often the series shows, one for one, the lines the run matched.
-    fn occurrences(&self, run: &[(usize, u32)], lines: &[QuoteLine], scope: Scope) -> usize {
-        let first = run[0].1;
-        let Some(voter) = run.iter().position(|&(at, _)| votes_alone(&lines[at])) else {
-            return 0;
-        };
-        let (voter_at, voter_id) = run[voter];
-        let needle = self.needle(run);
-        let (lo, hi) = self.index.range(scope);
-        self.index
-            .postings(&lines[voter_at].text, scope)
-            .iter()
-            .filter(|&&id| {
-                id.checked_sub(voter_id - first).is_some_and(|start| {
-                    // The whole run has to stand inside the scope: one that runs off its end
-                    // is not there.
-                    (lo..hi).contains(&start)
-                        && u64::from(start) + needle.len() as u64 <= u64::from(hi)
-                        && needle
-                            .iter()
-                            .enumerate()
-                            .all(|(k, text)| self.index.lines[start as usize + k].text == *text)
-                })
-            })
-            .count()
+        evidence[anchor_at].unique
     }
 
     /// Breaks a tie with what the mail settled before: successive comments tend to stay in one
     /// hunk, and reviewers work down the patch.
-    fn settle(&self, leaders: &mut Vec<(u32, Option<Certainty>)>, state: &MailState) -> bool {
-        let near_last = |near: fn(Spot, Spot) -> bool| -> Option<(u32, Option<Certainty>)> {
+    fn settle(&self, leaders: &mut Vec<(u32, usize, bool)>, state: &MailState) -> bool {
+        let near_last = |near: fn(Spot, Spot) -> bool| -> Option<(u32, usize, bool)> {
             let last = state.last?;
             only(
                 leaders
                     .iter()
                     .copied()
-                    .filter(|&(id, _)| near(self.spot(id), last)),
+                    .filter(|&(id, _, _)| near(self.spot(id), last)),
             )
         };
         let after_cursor = || {
             let cursor = state.cursor?;
-            only(leaders.iter().copied().filter(|&(id, _)| id >= cursor))
+            only(leaders.iter().copied().filter(|&(id, _, _)| id >= cursor))
         };
         let winner = near_last(same_hunk)
             .or_else(|| near_last(same_file))
@@ -860,7 +812,6 @@ impl Review<'_> {
             return Evidence {
                 weight: 0.0,
                 unique: false,
-                votes: false,
             };
         }
         let found = self.candidates(line, scope).len();
@@ -872,7 +823,6 @@ impl Review<'_> {
         Evidence {
             weight,
             unique: !line.tail && found == 1,
-            votes: true,
         }
     }
 
@@ -929,7 +879,7 @@ impl Review<'_> {
         }
     }
 
-    fn line_anchor(&self, id: u32, certain: Option<Certainty>, truncated: bool) -> Anchor {
+    fn line_anchor(&self, id: u32, unique: bool, truncated: bool) -> Anchor {
         let placed = &self.index.lines[id as usize];
         let patch = &self.series[placed.series as usize].patches[placed.patch as usize];
         let line = match placed.place {
@@ -943,11 +893,114 @@ impl Review<'_> {
         if truncated {
             return Anchor::truncated_line(series, patch_no, line);
         }
-        match certain {
-            Some(Certainty::Line) => Anchor::high_line(series, patch_no, line),
-            Some(Certainty::Run) => Anchor::confirmed_line(series, patch_no, line),
-            None => Anchor::medium_line(series, patch_no, line),
+        if unique {
+            Anchor::high_line(series, patch_no, line)
+        } else {
+            Anchor::medium_line(series, patch_no, line)
         }
+    }
+
+    /// Whether the quote covers a whole hunk or more than [`MAX_INLINE_QUOTE_LINES`]
+    /// uninterrupted lines, so the comment belongs to the block rather than to its last line.
+    fn is_whole_block(&self, lines: &[QuoteLine], anchor_at: usize, id: u32) -> bool {
+        let after_omission = lines[..=anchor_at]
+            .iter()
+            .rposition(|line| line.role == Role::Omission)
+            .map_or(0, |at| at + 1);
+        let before_trailing_omission = lines[anchor_at + 1..]
+            .iter()
+            .position(|line| line.role == Role::Omission)
+            .map_or(lines.len(), |offset| anchor_at + 1 + offset);
+        let unsplit_code = lines[after_omission..before_trailing_omission]
+            .iter()
+            .filter(|line| line.role == Role::Code)
+            .count();
+        if unsplit_code > MAX_INLINE_QUOTE_LINES {
+            return true;
+        }
+        if unsplit_code <= 1 {
+            return false;
+        }
+        let placed = &self.index.lines[id as usize];
+        let Place::Diff { file, hunk, line } = placed.place else {
+            return false;
+        };
+        let patch = &self.series[placed.series as usize].patches[placed.patch as usize];
+        let hunk_len = patch.files[file as usize].hunks[hunk as usize].lines.len();
+        let hunk_start = id - line;
+        let total_code = lines.iter().filter(|l| l.role == Role::Code).count();
+        let mut hunk_non_blank = 0usize;
+        let mut covered = 0usize;
+        for offset in 0..hunk_len {
+            let hid = hunk_start + offset as u32;
+            if self.index.lines[hid as usize].text.is_empty() {
+                continue;
+            }
+            hunk_non_blank += 1;
+            if lines
+                .iter()
+                .any(|quoted| quoted.role == Role::Code && self.fits(hid, quoted))
+            {
+                covered += 1;
+            }
+        }
+        let covered = covered.min(total_code);
+        hunk_non_blank >= MAX_INLINE_QUOTE_LINES && covered * 3 >= hunk_non_blank * 2
+    }
+
+    /// Places a whole-block quote on its file when it stays within one file, or at the top of
+    /// the patch when it spans files or quotes the commit message.
+    fn block_anchor(
+        &self,
+        lines: &[QuoteLine],
+        headers: &[(usize, Lock)],
+        id: u32,
+        scope: Scope,
+        binding: Binding,
+    ) -> Anchor {
+        let placed = &self.index.lines[id as usize];
+        let Place::Diff { file, .. } = placed.place else {
+            return self.general(binding, PatchFallback::QuotedBlock);
+        };
+        let patch = &self.series[placed.series as usize].patches[placed.patch as usize];
+        let diff = &patch.files[file as usize];
+        let matches_file = |lock: &Lock| {
+            let names = |wanted: &Option<String>| {
+                wanted.as_ref().is_some_and(|wanted| {
+                    diff.path == *wanted || diff.old_path.as_ref() == Some(wanted)
+                })
+            };
+            names(&lock.old) || names(&lock.new)
+        };
+        let file_headers: Vec<(usize, &Lock)> = headers
+            .iter()
+            .filter(|(_, lock)| lock.old.is_some() || lock.new.is_some())
+            .map(|(at, lock)| (*at, lock))
+            .collect();
+        let header_elsewhere = file_headers.iter().any(|(_, lock)| !matches_file(lock));
+        let before_first_file = file_headers.first().is_some_and(|&(first_at, _)| {
+            headers
+                .iter()
+                .any(|(at, lock)| *at < first_at && lock.hunk.is_some())
+                || lines[..first_at].iter().any(|line| line.role == Role::Code)
+        });
+        let same_file = |cid: u32| {
+            let other = &self.index.lines[cid as usize];
+            other.series == placed.series
+                && other.patch == placed.patch
+                && matches!(other.place, Place::Diff { file: f, .. } if f == file)
+        };
+        let code_elsewhere = lines.iter().any(|line| {
+            if line.role != Role::Code || line.bare {
+                return false;
+            }
+            let cands = self.candidates(line, scope);
+            !cands.is_empty() && !cands.iter().any(|&cid| same_file(cid))
+        });
+        if header_elsewhere || before_first_file || code_elsewhere {
+            return self.general(binding, PatchFallback::QuotedBlock);
+        }
+        Anchor::quoted_file(placed.series as u16, patch.patch_no, diff.path.clone())
     }
 
     /// A block that fits several places names at least their file, when they share one.
@@ -1017,16 +1070,14 @@ struct Evidence {
     weight: f32,
     /// The line has one place in the scope.
     unique: bool,
-    /// Whether the line may tip the scale on its own.
-    votes: bool,
 }
 
 /// The last line of code the walk confirmed, past the blank lines that may end the quote.
-fn last_code_hit(hits: &[(usize, u32)], lines: &[QuoteLine]) -> Option<u32> {
+fn last_code_hit(hits: &[(usize, u32)], lines: &[QuoteLine]) -> Option<(usize, u32)> {
     hits.iter()
         .rev()
         .find(|&&(at, _)| lines[at].role == Role::Code)
-        .map(|&(_, id)| id)
+        .copied()
 }
 
 fn same_hunk(a: Spot, b: Spot) -> bool {
@@ -1050,10 +1101,6 @@ fn same_patch(a: Spot, b: Spot) -> bool {
     (a.series, a.patch) == (b.series, b.patch)
 }
 
-fn votes_alone(line: &QuoteLine) -> bool {
-    !line.bare && !line.tail && !line.text.is_empty()
-}
-
 fn meets_line_for_line(below: (usize, u32), above: (usize, u32)) -> bool {
     above.0 == below.0 + 1 && above.1 == below.1 + 1
 }
@@ -1073,7 +1120,8 @@ struct Segment {
     run: Vec<String>,
 }
 
-fn segments(mail: &Mail) -> Vec<Segment> {
+fn segments(mail: &Mail, foreign: &HashSet<String>) -> Vec<Segment> {
+    let attributions = attribution_mask(&mail.body, foreign);
     let mut segments = vec![Segment::default()];
     let mut in_signature = false;
     for (at, item) in mail.body.iter().enumerate() {
@@ -1104,7 +1152,7 @@ fn segments(mail: &Mail) -> Vec<Segment> {
             segments[last].quoted.push(line.to_string());
             continue;
         }
-        if is_machinery(&mail.body, at) {
+        if attributions[at] || is_machinery(&mail.body, at) {
             // An attribution or a pasted header opens the mail quoted below it, so the text
             // in front of it is a comment of its own.
             if has_text(&segments[segments.len() - 1].run) {
@@ -1118,12 +1166,126 @@ fn segments(mail: &Mail) -> Vec<Segment> {
     segments
 }
 
-/// Lines without a quote marker that belong to the quoted mail just the same: attributions, and
-/// the `From:`/`Date:`/`Subject:` block some clients paste. One header-shaped line can be prose,
-/// so it takes a second one next to it.
+/// Marks single-line and wrapped attributions standing directly above a quoted block (with at
+/// most one blank line between them). Prose with no quoted block beneath it stays untouched.
+fn attribution_mask(body: &[BodyLine], foreign: &HashSet<String>) -> Vec<bool> {
+    let mut mask = vec![false; body.len()];
+    for at in 0..body.len() {
+        let starts_quote = if body[at].depth > 0 {
+            at == 0 || body[at - 1].depth == 0
+        } else {
+            (at == 0 || !is_foreign_line(&body[at - 1], foreign))
+                && starts_borrowed_quote(&body[at..], foreign)
+        };
+        if starts_quote {
+            mark_attribution_above(body, at, &mut mask);
+        }
+    }
+    mask
+}
+
+fn mark_attribution_above(body: &[BodyLine], quote_at: usize, mask: &mut [bool]) {
+    let Some(mut end) = quote_at.checked_sub(1) else {
+        return;
+    };
+    if body[end].depth == 0 && body[end].text.trim().is_empty() {
+        let Some(above) = end.checked_sub(1) else {
+            return;
+        };
+        end = above;
+    }
+    let usable = |idx: usize, mask: &[bool]| -> bool {
+        let item = &body[idx];
+        if item.depth != 0 || mask[idx] {
+            return false;
+        }
+        let line = item.text.trim();
+        !line.is_empty()
+            && !text::is_signature(line)
+            && !text::is_omission(line)
+            && !text::is_rule(line)
+            && !text::is_forward_marker(line)
+            && !text::is_header(line)
+    };
+    if !usable(end, mask) {
+        return;
+    }
+    let last = body[end].text.trim();
+    if !(last.ends_with(':') || last.ends_with('：')) {
+        return;
+    }
+    let joined = |start: usize| -> String {
+        body[start..=end]
+            .iter()
+            .map(|item| item.text.trim())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if text::is_attribution_span(last) {
+        let mut start = end;
+        if start > 0 && usable(start - 1, mask) {
+            let prev = &body[start - 1].text;
+            let pull_prev = if text::attribution_starts_incomplete(last) {
+                text::is_attribution_opener(prev) || text::is_name_lead(prev)
+            } else {
+                !text::has_date_or_time(last) && text::is_attribution_opener(prev)
+            };
+            if pull_prev && text::is_attribution_span(&joined(start - 1)) {
+                start -= 1;
+            }
+        }
+        for slot in &mut mask[start..=end] {
+            *slot = true;
+        }
+        return;
+    }
+    for len in 2..=3 {
+        let Some(mut start) = (end + 1).checked_sub(len) else {
+            break;
+        };
+        let all_usable = (start..=end).all(|idx| usable(idx, mask))
+            && (start..end).all(|idx| !text::ends_like_sentence(&body[idx].text));
+        if !all_usable {
+            break;
+        }
+        let candidate = joined(start);
+        if text::is_attribution_span(&candidate) {
+            if len == 2
+                && !text::has_date_or_time(&candidate)
+                && start > 0
+                && usable(start - 1, mask)
+                && text::is_attribution_opener(&body[start - 1].text)
+                && text::is_attribution_span(&joined(start - 1))
+            {
+                start -= 1;
+            }
+            for slot in &mut mask[start..=end] {
+                *slot = true;
+            }
+            return;
+        }
+    }
+}
+
+fn is_foreign_line(item: &BodyLine, foreign: &HashSet<String>) -> bool {
+    item.depth == 0
+        && !item.text.trim().is_empty()
+        && foreign.contains(&text::normalize(&item.text))
+}
+
+fn starts_borrowed_quote(rest: &[BodyLine], foreign: &HashSet<String>) -> bool {
+    rest.iter()
+        .take_while(|item| is_foreign_line(item, foreign))
+        .count()
+        >= 2
+}
+
+/// Lines without a quote marker that belong to the quoted mail just the same: forward
+/// separators, horizontal rules, and the `From:`/`Date:`/`Subject:` block some clients paste.
+/// One header-shaped line can be prose, so it takes a second one next to it.
 fn is_machinery(body: &[BodyLine], at: usize) -> bool {
     let line = &body[at].text;
-    if text::is_attribution(line) || text::is_rule(line) {
+    if text::is_forward_marker(line) || text::is_rule(line) {
         return true;
     }
     if !text::is_header(line) {

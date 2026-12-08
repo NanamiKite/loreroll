@@ -538,6 +538,7 @@ fn reason(reason: AnchorReason) -> &'static str {
         AnchorReason::ResolvedByContext => "placed by context",
         AnchorReason::ReplyToComment => "reply to a comment",
         AnchorReason::ContextTruncated => "quote cut with [...]",
+        AnchorReason::QuotedBlock => "quoted block",
         AnchorReason::SameFileAmbiguity => "several matching lines in this file",
         AnchorReason::TopPosting => "no quoted line",
         AnchorReason::QuoteNotFound => "quote not found in the patch",

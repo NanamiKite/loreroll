@@ -373,11 +373,11 @@ The reason says why:
 
 | `reason` | The card says | Because |
 |---|---|---|
-| `unique_quote` | unique quote | the quoted text occurs once in the whole patch |
-| `resolved_by_context` | placed by context | review order, the hunk under discussion, or several ambiguous lines taken together, settled it |
+| `unique_quote` | unique quote | the last quoted line itself occurs once in the patch |
+| `resolved_by_context` | placed by context | review order, the hunk under discussion, or neighbouring quoted lines settled it |
 | `context_truncated` | quote cut with `[...]` | the quote ends in a `[...]` marker, so the comment may be about text that was cut |
+| `quoted_block` | quoted block | the quote covers a whole hunk or more than four lines at once |
 | `same_file_ambiguity` | several matching lines in this file | the quoted text occurs several times, in one file only |
-| `reply_to_comment` | reply to a comment | it answers an earlier comment, and sits where that one sits |
 | `top_posting` | no quoted line | the comment has no quoted text above it |
 | `quote_not_found` | quote not found in the patch | the quoted text matches nothing in the patch |
 | `ambiguous_quote` | several matching lines | the quoted text occurs in several places, in more than one file |
@@ -403,7 +403,7 @@ In the workbench a comment that cannot stand where it was sent is counted as out
 ```json
 {
   "schema_version": 2,
-  "engine_revision": 2,
+  "engine_revision": 3,
   "loaded": { "error": null },
   "thread": {
     "origin": { "lore": { "base_url": "https://lore.kernel.org", "inbox": "all", "msgid": "<message-id>" } },

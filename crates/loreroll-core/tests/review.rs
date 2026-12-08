@@ -310,9 +310,13 @@ fn inline_replies_land_under_their_quote() {
                 "Wording: \"half-initialised\" reads better."
             ),
             at(
-                line(&thread, FROB, LineKind::Added, "\t}", 0),
-                C::High,
-                R::UniqueQuote,
+                AnchorTarget::File {
+                    series: 0,
+                    patch_no: 1,
+                    path: FROB.to_string(),
+                },
+                C::Medium,
+                R::QuotedBlock,
                 "Shouldn't this be dev_warn()?"
             ),
         ]
@@ -347,20 +351,24 @@ fn a_nested_discussion_follows_the_comment_it_answers() {
             ]),
         ),
     ]);
-    let dev_warn = line(&thread, FROB, LineKind::Added, "\t}", 0);
+    let dev_warn = AnchorTarget::File {
+        series: 0,
+        patch_no: 1,
+        path: FROB.to_string(),
+    };
     assert_eq!(
         placed(&thread, "r2@example.org"),
         [
             at(
                 dev_warn,
-                C::High,
+                C::Medium,
                 R::ReplyToComment,
                 "It has to be dev_err(): the device is unusable afterwards."
             ),
             at(
                 line(&thread, FROB, LineKind::Context, "}", 1),
-                C::High,
-                R::UniqueQuote,
+                C::Medium,
+                R::ResolvedByContext,
                 "Unlock after power off, please."
             ),
         ]
@@ -496,8 +504,8 @@ fn a_dropped_marker_or_a_dropped_line_costs_only_what_they_hide() {
         [
             at(
                 line(&thread, FROB, LineKind::Added, "\t}", 0),
-                C::High,
-                R::UniqueQuote,
+                C::Medium,
+                R::ResolvedByContext,
                 "A block like this needs a comment."
             ),
             at(
@@ -654,7 +662,7 @@ fn a_line_with_several_places_names_no_line_until_its_neighbours_settle_it() {
         placed(&thread, "a3@example.org"),
         [at(
             line(&thread, SYSFS, LineKind::Added, "\treturn ret;", 0),
-            C::High,
+            C::Medium,
             R::ResolvedByContext,
             "Where is ret set?"
         )]
@@ -876,8 +884,8 @@ fn a_quote_whose_client_dropped_the_markers_is_still_a_quote() {
         placed(&thread, "r13@example.org"),
         [at(
             line(&thread, FROB, LineKind::Added, "\t}", 0),
-            C::High,
-            R::UniqueQuote,
+            C::Medium,
+            R::ResolvedByContext,
             "Please handle the error."
         )]
     );

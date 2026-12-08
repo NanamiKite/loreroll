@@ -234,6 +234,33 @@ pub(crate) fn quoted_hunk(line: &str) -> Option<(u32, u32, u32, u32)> {
     ))
 }
 
+/// Git diff metadata lines between `diff --git` and the hunk header that are not patch content.
+pub(crate) fn is_diff_meta(line: &str) -> bool {
+    if let Some(rest) = line.strip_prefix("index ") {
+        let range = rest.split_whitespace().next().unwrap_or("");
+        if let Some((old, new)) = range.split_once("..") {
+            return old.len() >= 4
+                && new.len() >= 4
+                && old.chars().all(|c| c.is_ascii_hexdigit())
+                && new.chars().all(|c| c.is_ascii_hexdigit());
+        }
+    }
+    [
+        "new file mode ",
+        "deleted file mode ",
+        "old mode ",
+        "new mode ",
+        "similarity index ",
+        "dissimilarity index ",
+        "rename from ",
+        "rename to ",
+        "copy from ",
+        "copy to ",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+}
+
 /// The files of a diff: its lines only, with no prose before them.
 pub fn parse_diff(lines: &[&str], next_id: &mut DiffLineId) -> Vec<DiffFile> {
     let mut files = Vec::new();

@@ -610,11 +610,11 @@ mod tests {
             Row::Top(4),
             "the comment on the series is listed first"
         );
-        let line = row_of(&view, Row::Diff(0, 0, 5));
+        let line = row_of(&view, Row::Diff(0, 0, 4));
         assert_eq!(
             &rows[line + 1..line + 3],
             &[Row::Card(0), Row::Card(1)],
-            "the comment on the closing brace and the reply to it follow that line"
+            "the comment on the return line and the reply to it follow that line"
         );
         let end = row_of(&view, Row::Diff(0, 1, 4));
         assert_eq!(

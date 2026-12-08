@@ -277,7 +277,13 @@ impl Review {
                     line_no: *line_no,
                 },
             ),
-            Place::File { local, path } => Anchor::file(series, number(*local), path.clone()),
+            Place::File { local, path } => {
+                if was.anchor.reason() == AnchorReason::QuotedBlock {
+                    Anchor::quoted_file(series, number(*local), path.clone())
+                } else {
+                    Anchor::file(series, number(*local), path.clone())
+                }
+            }
             // A comment that stood at the top of a patch stands at the top of what is left
             // of it.
             Place::Patch { local: Some(local) } => {
@@ -296,6 +302,7 @@ fn fallback(reason: AnchorReason) -> PatchFallback {
     match reason {
         AnchorReason::TopPosting => PatchFallback::TopPosting,
         AnchorReason::AmbiguousQuote => PatchFallback::AmbiguousQuote,
+        AnchorReason::QuotedBlock => PatchFallback::QuotedBlock,
         _ => PatchFallback::QuoteNotFound,
     }
 }

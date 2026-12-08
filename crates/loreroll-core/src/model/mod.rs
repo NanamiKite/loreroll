@@ -25,6 +25,29 @@ impl fmt::Display for MsgId {
     }
 }
 
+/// Stable identity of one review comment segment within a mail, derived from its cleaned
+/// Message-ID, normalized comment text and quoted context, and per-mail duplicate ordinal.
+/// Independent of where the anchor or projection engine places the comment.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CommentKey(Box<str>);
+
+impl CommentKey {
+    pub fn new(key: impl Into<Box<str>>) -> Self {
+        Self(key.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for CommentKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// 0-based ordinal over every diff line of a thread, in document order: series by ascending
 /// version, then patches, files, hunks and lines. Two threads built from the same input give
 /// every line the same id.

@@ -27,7 +27,7 @@
 use std::fmt;
 
 pub const SCHEMA_VERSION: u16 = 2;
-pub const ENGINE_REVISION: u32 = 4;
+pub const ENGINE_REVISION: u32 = 5;
 
 /// Largest thread accepted once decompressed, in bytes.
 pub const MAX_THREAD_BYTES: u64 = 64 * 1024 * 1024;

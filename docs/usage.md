@@ -250,7 +250,7 @@ Pressing `Enter` on a message in the Preview tab displays the full `.eml` messag
 Every successful `--json` command prints one JSON object containing:
 
 - `schema_version`: `2` — increments on breaking JSON shape changes (changes within a version are strictly additive).
-- `engine_revision`: `4` — increments when parsing or anchoring output changes for identical input (also keys cached parses).
+- `engine_revision`: `5` — increments when parsing or anchoring output changes for identical input (also keys cached parses).
 
 Optional fields are always present with explicit `null` when absent. DEL (`0x7F`) and C1 control characters (`U+0080`–`U+009F`) are escaped as `\u00xx` so untrusted mail bytes cannot inject terminal escape sequences.
 
@@ -259,7 +259,7 @@ Optional fields are always present with explicit `null` when absent. DEL (`0x7F`
 ```json
 {
   "schema_version": 2,
-  "engine_revision": 4,
+  "engine_revision": 5,
   "loaded": { "error": null },
   "thread": {
     "origin": { "lore": { "base_url": "https://lore.kernel.org", "inbox": "all", "msgid": "<msgid>" } },
@@ -308,6 +308,8 @@ Optional fields are always present with explicit `null` when absent. DEL (`0x7F`
     "comments": [
       {
         "msgid": "<reply-msgid>",
+        "segment": 0,
+        "comment_key": "<reply-msgid>#<16-hex>#0",
         "in_reply_to": "<parent-msgid>",
         "author": "Reviewer <rev@example.org>",
         "date": 1772449200,
@@ -340,7 +342,7 @@ Optional fields are always present with explicit `null` when absent. DEL (`0x7F`
 ```json
 {
   "schema_version": 2,
-  "engine_revision": 4,
+  "engine_revision": 5,
   "root": "/path/to/repo",
   "current": "master",
   "series": [
@@ -378,7 +380,25 @@ Optional fields are always present with explicit `null` when absent. DEL (`0x7F`
       },
       "refused": null,
       "sent": 1,
-      "review": { "version": 1, "msgid": "<cover-msgid>", "comments": 3, "ticked": 1, "outdated": 1, "trailers": { "Signed-off-by": 1 } },
+      "review": {
+        "version": 1,
+        "msgid": "<cover-msgid>",
+        "comments": 3,
+        "ticked": 1,
+        "outdated": 1,
+        "trailers": { "Signed-off-by": 1 },
+        "items": [
+          {
+            "comment_key": "<reply-msgid>#<16-hex>#0",
+            "msgid": "<reply-msgid>",
+            "segment": 0,
+            "author": "Reviewer <rev@example.org>",
+            "ticked": true,
+            "place": { "line": { "local": 0, "path": "drivers/frob.c", "line": 4 } },
+            "outdated": null
+          }
+        ]
+      },
       "unreviewed": null,
       "notice": null
     }
@@ -396,7 +416,7 @@ On failure (exit `1`), nothing is written to stdout; one error line is written t
 ```json
 {
   "schema_version": 2,
-  "engine_revision": 4,
+  "engine_revision": 5,
   "branch": "b4/probe",
   "version": 1,
   "msgid": "p1@example.org",
@@ -413,7 +433,7 @@ On failure (exit `1`), nothing is written to stdout; one error line is written t
 ```json
 {
   "schema_version": 2,
-  "engine_revision": 4,
+  "engine_revision": 5,
   "branch": "b4/probe",
   "version": 1,
   "checked": {
@@ -440,7 +460,7 @@ On failure (exit `1`), nothing is written to stdout; one error line is written t
 ```json
 {
   "schema_version": 2,
-  "engine_revision": 4,
+  "engine_revision": 5,
   "branch": "b4/probe",
   "version": 1,
   "recipients": [
@@ -482,7 +502,7 @@ On failure (exit `1`), nothing is written to stdout; one error line is written t
 ```json
 {
   "schema_version": 2,
-  "engine_revision": 4,
+  "engine_revision": 5,
   "branch": "b4/probe",
   "version": 1,
   "sign": "not",
@@ -531,6 +551,6 @@ On failure (exit `1`), nothing is written to stdout; one error line is written t
 | Path (Linux default) | Contents | Effect of deleting |
 |---|---|---|
 | `$XDG_CACHE_HOME/loreroll` (`~/.cache/loreroll`, overridable via `--cache-dir`) | `mbox/<key>.mbox.gz` (raw archive blobs) and `parsed/<key>.bin` (`postcard`-encoded `AnchoredThread` snapshots verified by `SCHEMA_VERSION`, `ENGINE_REVISION`, and SHA-256 of both blob and parse). Keys are validated 32-char hex digests; downloads stage on the same filesystem and abandoned temp files older than 10 minutes are pruned. Missing or damaged files degrade cleanly to cache misses. | Completely lossless; threads re-fetch and re-parse on demand. |
-| `$XDG_STATE_HOME/loreroll/loreroll.db` (`~/.local/state/loreroll/loreroll.db`) | SQLite database (`WAL` mode, 5 s busy timeout, `PRAGMA user_version = 2`) with four tables: `thread` (ETag, `Last-Modified`, `fetched_at`, SHA-256 metadata), `msgid` (Message-ID to thread key index), `pause` (per-instance backoff deadlines), and `checked` (personal `[x]` checklist ticks keyed by `(change-id or branch, version, msgid)`). | Index metadata rebuilds automatically; personal `[x]` ticks (and active backoff records) are lost. |
+| `$XDG_STATE_HOME/loreroll/loreroll.db` (`~/.local/state/loreroll/loreroll.db`) | SQLite database (`WAL` mode, 5 s busy timeout, `PRAGMA user_version = 3`) with five tables: `thread` (ETag, `Last-Modified`, `fetched_at`, SHA-256 metadata), `msgid` (Message-ID to thread key index), `pause` (per-instance backoff deadlines), `checked` (personal `[x]` checklist ticks keyed by `(change-id or branch, version, comment_key)`), and `checked_legacy` (read-only fallback for pre-v3 whole-mail ticks expanded on first toggle). | Index metadata rebuilds automatically; personal `[x]` ticks (and active backoff records) are lost. |
 
 Commands that never touch the cache or state file: `open --file`, `open -`, `check`, `edit-cover`, `preview`, `--help`, and `--version`.

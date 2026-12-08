@@ -9,7 +9,7 @@ use loreroll_core::checks::{Checks, Counted, Finding, Verdict};
 use loreroll_core::cover::{self, Recipient, Tag};
 use loreroll_core::local::{LocalPatch, Series};
 use loreroll_core::model::{ActionPlan, ActionStep, AnchoredThread, MsgId};
-use loreroll_core::review::{Review, Summary};
+use loreroll_core::review::{CommentStatus, Review, Summary};
 use loreroll_core::send::{self, Sign};
 use loreroll_core::{ENGINE_REVISION, Error, SCHEMA_VERSION};
 
@@ -215,19 +215,20 @@ impl<'a> Status<'a> {
             match (found.sent, &found.review) {
                 (None, _) => lines.push(String::from("  not sent yet")),
                 (Some(_), Some(review)) => {
-                    let mut said = vec![plural(review.comments, "comment", "comments")];
-                    if review.ticked > 0 {
-                        said.push(format!("{} ticked", review.ticked));
+                    let summary = &review.summary;
+                    let mut said = vec![plural(summary.comments, "comment", "comments")];
+                    if summary.ticked > 0 {
+                        said.push(format!("{} ticked", summary.ticked));
                     }
-                    if review.outdated > 0 {
-                        said.push(format!("{} outdated", review.outdated));
+                    if summary.outdated > 0 {
+                        said.push(format!("{} outdated", summary.outdated));
                     }
-                    for (tag, of) in &review.trailers {
+                    for (tag, of) in &summary.trailers {
                         said.push(format!("{tag}: {of}"));
                     }
                     lines.push(format!(
                         "  review of v{}: {}",
-                        review.version,
+                        summary.version,
                         said.join(", ")
                     ));
                 }
@@ -285,11 +286,19 @@ pub struct Found<'a> {
     pub sent: Option<u32>,
     /// What the review of that version comes to: `None` when none was sent or it could not
     /// be read, which `unreviewed` says why.
-    pub review: Option<Summary>,
+    pub review: Option<ReviewReport>,
     pub unreviewed: Option<&'a str>,
     /// Why the thread the review was read from is not the archive's latest word, when it is
     /// not.
     pub notice: Option<&'a str>,
+}
+
+/// Aggregate review summary plus additive per-comment segment status for `status --json`.
+#[derive(Serialize)]
+pub struct ReviewReport {
+    #[serde(flatten)]
+    pub summary: Summary,
+    pub items: Vec<CommentStatus>,
 }
 
 impl<'a> Found<'a> {
@@ -318,7 +327,10 @@ impl<'a> Found<'a> {
             b4: series.said.as_ref(),
             refused: series.unsaid.as_deref(),
             sent: read.sent,
-            review: read.review.as_ref().map(Review::summary),
+            review: read.review.as_ref().map(|review| ReviewReport {
+                summary: review.summary(),
+                items: review.items(),
+            }),
             unreviewed: read.unreviewed.as_deref(),
             notice: read
                 .review
@@ -857,7 +869,7 @@ mod tests {
             status.json().expect("JSON"),
             r#"{
   "schema_version": 2,
-  "engine_revision": 4,
+  "engine_revision": 5,
   "root": "/home/probe/w",
   "current": "main",
   "series": [
@@ -902,16 +914,19 @@ mod tests {
     fn the_status_is_lines_that_say_what_each_series_comes_to() {
         let mut reviewed = found("b4/probe", vec![patch("0123456789abcdef", "probe: one")]);
         reviewed.sent = Some(2);
-        reviewed.review = Some(Summary {
-            version: 2,
-            msgid: MsgId::new("cover-v2@example.org"),
-            comments: 5,
-            ticked: 1,
-            outdated: 2,
-            trailers: BTreeMap::from([
-                (String::from("Fixes"), 1),
-                (String::from("Reviewed-by"), 2),
-            ]),
+        reviewed.review = Some(ReviewReport {
+            summary: Summary {
+                version: 2,
+                msgid: MsgId::new("cover-v2@example.org"),
+                comments: 5,
+                ticked: 1,
+                outdated: 2,
+                trailers: BTreeMap::from([
+                    (String::from("Fixes"), 1),
+                    (String::from("Reviewed-by"), 2),
+                ]),
+            },
+            items: Vec::new(),
         });
         let mut unread = found("b4/other", vec![]);
         unread.sent = Some(1);

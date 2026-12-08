@@ -8,7 +8,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use loreroll_core::local::LocalPatch;
 use loreroll_core::local::{Series, Workspace};
-use loreroll_core::model::MsgId;
+use loreroll_core::model::{CommentKey, MsgId};
 #[cfg(test)]
 use loreroll_core::project::Outdated;
 use loreroll_core::review::Review;
@@ -226,9 +226,8 @@ impl Bench {
                 .comments
                 .iter()
                 .map(|placed| {
-                    review
-                        .ticked
-                        .contains(&review.thread.comments[placed.comment].msgid)
+                    let comment = &review.thread.comments[placed.comment];
+                    review.ticked.contains(&comment.comment_key, &comment.msgid)
                 })
                 .collect(),
             outdated: review
@@ -240,10 +239,15 @@ impl Bench {
         }
     }
 
-    /// Ticks the comment `msgid` made on `version` of the series shown, or unticks it, and
-    /// says whether it is ticked now. `Err` leaves the page as it was: when the state file is
-    /// closed, or the review is no longer held.
-    pub fn toggle(&mut self, version: u32, msgid: &MsgId) -> Result<bool, String> {
+    /// Ticks the comment segment `key` (carried by `msgid`) made on `version` of the series
+    /// shown, or unticks it, and says whether it is ticked now. `Err` leaves the page as it
+    /// was: when the state file is closed, or the review is no longer held.
+    pub fn toggle(
+        &mut self,
+        version: u32,
+        key: &CommentKey,
+        msgid: &MsgId,
+    ) -> Result<bool, String> {
         let series = &self.series[self.current];
         let store = self.store.as_ref().ok_or_else(|| String::from(NO_STORE))?;
         let place = self.place(series, version);
@@ -254,15 +258,19 @@ impl Bench {
         let Some(review) = review else {
             return Err(String::from("the review is no longer held"));
         };
-        let now = !review.ticked.contains(msgid);
+        let now = !review.ticked.contains(key, msgid);
+        let siblings: Vec<CommentKey> = review
+            .projection
+            .comments
+            .iter()
+            .map(|placed| &review.thread.comments[placed.comment])
+            .filter(|comment| comment.msgid == *msgid)
+            .map(|comment| comment.comment_key.clone())
+            .collect();
         store
-            .set_ticked(series.key(), version, msgid, now)
+            .set_ticked(series.key(), version, key, msgid, &siblings, now)
             .map_err(|error| error.to_string())?;
-        if now {
-            review.ticked.insert(msgid.clone());
-        } else {
-            review.ticked.remove(msgid);
-        }
+        review.ticked.apply(key, msgid, &siblings, now);
         Ok(now)
     }
 }
@@ -361,7 +369,6 @@ pub(super) fn review(branch: &str, version: u32, outdated: Option<Outdated>) -> 
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     /// The workbench on a repository whose series are `series`.
     fn holding(series: Vec<Series>, store: Option<Arc<Store>>) -> Bench {
@@ -394,10 +401,14 @@ mod tests {
 
     /// The first comment of the thread of a review, and the review of `version` holding it,
     /// placed on the branch as it stood at `tip`.
-    fn with_comment(branch: &str, version: u32, tip: &str) -> (MsgId, Read) {
+    fn with_comment(branch: &str, version: u32, tip: &str) -> (CommentKey, MsgId, Read) {
         let review = review(branch, version, None);
-        let msgid = review.thread.comments[0].msgid.clone();
-        (msgid, read(branch, version, tip, Ok(review)))
+        let first = &review.thread.comments[0];
+        (
+            first.comment_key.clone(),
+            first.msgid.clone(),
+            read(branch, version, tip, Ok(review)),
+        )
     }
 
     #[test]
@@ -435,7 +446,7 @@ mod tests {
         );
 
         assert!(bench.step_version(true));
-        bench.read(with_comment("b4/probe", 2, "tip").1);
+        bench.read(with_comment("b4/probe", 2, "tip").2);
         assert!(matches!(bench.page(), Page::Review(review) if review.version == 2));
         assert_eq!(
             bench.wanted(),
@@ -515,7 +526,7 @@ mod tests {
     fn a_tick_is_kept_under_the_series_and_turns_back_when_asked_again() {
         let state = tempfile::tempdir().expect("a place for the state");
         let store = Store::open(state.path()).expect("the state file opens");
-        let (msgid, read) = with_comment("b4/probe", 1, "tip");
+        let (comment_key, msgid, read) = with_comment("b4/probe", 1, "tip");
         let mut bench = holding(vec![series("b4/probe", &[1])], Some(Arc::new(store)));
         bench.read(read);
         let key = bench
@@ -524,31 +535,105 @@ mod tests {
             .key()
             .to_string();
 
-        assert_eq!(bench.toggle(1, &msgid), Ok(true));
+        assert_eq!(bench.toggle(1, &comment_key, &msgid), Ok(true));
         let kept = Store::open(state.path()).expect("the state file opens");
         assert!(
             kept.ticked(&key, 1)
                 .expect("the ticks are read")
-                .contains(&msgid)
+                .contains(&comment_key, &msgid)
         );
         let Page::Review(review) = bench.page() else {
             panic!("the review is in memory");
         };
         assert!(bench.sheet(review).ticked[0], "the page shows the tick");
 
-        assert_eq!(bench.toggle(1, &msgid), Ok(false));
+        assert_eq!(bench.toggle(1, &comment_key, &msgid), Ok(false));
         let kept = Store::open(state.path()).expect("the state file opens");
         assert!(kept.ticked(&key, 1).expect("the ticks are read").is_empty());
 
         // Without a state file nothing can be ticked, and the page is left as it was.
-        let (msgid, read) = with_comment("b4/probe", 1, "tip");
+        let (comment_key, msgid, read) = with_comment("b4/probe", 1, "tip");
         let mut bench = holding(vec![series("b4/probe", &[1])], None);
         bench.read(read);
-        assert_eq!(bench.toggle(1, &msgid), Err(String::from(NO_STORE)));
+        assert_eq!(
+            bench.toggle(1, &comment_key, &msgid),
+            Err(String::from(NO_STORE))
+        );
         let Page::Review(review) = bench.page() else {
             panic!("the review is in memory");
         };
-        assert_eq!(review.ticked, BTreeSet::new());
+        assert!(review.ticked.is_empty());
+    }
+
+    #[test]
+    fn multi_segment_mail_ticks_independently_across_summary_sheet_and_version_switch() {
+        let state = tempfile::tempdir().expect("a place for the state");
+        let store = Store::open(state.path()).expect("the state file opens");
+        // Build two versions where v1 has two segments from the exact same mail (`msgid`).
+        let mut rev1 = review("b4/probe", 1, None);
+        let second = {
+            let mut dup = rev1.thread.comments[0].clone();
+            dup.segment = 1;
+            dup.comment_key = CommentKey::new(format!("{}#second#0", dup.msgid));
+            dup.text = String::from("Second remark in the same mail.");
+            dup
+        };
+        rev1.thread.comments.truncate(1);
+        rev1.thread.comments.push(second);
+        rev1.projection.comments = vec![
+            loreroll_core::project::Placed {
+                comment: 0,
+                place: loreroll_core::project::Place::Patch { local: Some(0) },
+                outdated: None,
+            },
+            loreroll_core::project::Placed {
+                comment: 1,
+                place: loreroll_core::project::Place::Patch { local: Some(0) },
+                outdated: None,
+            },
+        ];
+        let k0 = rev1.thread.comments[0].comment_key.clone();
+        let k1 = rev1.thread.comments[1].comment_key.clone();
+        let mail = rev1.thread.comments[0].msgid.clone();
+        assert_eq!(rev1.thread.comments[1].msgid, mail);
+
+        let rev2 = review("b4/probe", 2, None);
+        let mut bench = holding(vec![series("b4/probe", &[1, 2])], Some(Arc::new(store)));
+        bench.read(read("b4/probe", 2, "tip", Ok(rev2)));
+        assert!(bench.step_version(false));
+        bench.read(read("b4/probe", 1, "tip", Ok(rev1)));
+
+        // Tick only segment 1 of the shared mail.
+        assert_eq!(bench.toggle(1, &k1, &mail), Ok(true));
+        let Page::Review(r1) = bench.page() else {
+            panic!("v1 is shown");
+        };
+        assert_eq!(r1.summary().comments, 2);
+        assert_eq!(r1.summary().ticked, 1);
+        assert_eq!(bench.sheet(r1).ticked, vec![false, true]);
+        assert_eq!(
+            r1.items()
+                .iter()
+                .map(|i| (i.segment, i.ticked))
+                .collect::<Vec<_>>(),
+            vec![(0, false), (1, true)]
+        );
+
+        // Switch to v2 and back to v1: v2 is unaffected, v1 sheet rebuilds cleanly.
+        assert!(bench.step_version(true));
+        let Page::Review(r2) = bench.page() else {
+            panic!("v2 is shown");
+        };
+        assert_eq!(r2.summary().ticked, 0);
+        assert!(bench.sheet(r2).ticked.iter().all(|t| !t));
+
+        assert!(bench.step_version(false));
+        let Page::Review(r1_again) = bench.page() else {
+            panic!("v1 is shown again");
+        };
+        assert_eq!(bench.sheet(r1_again).ticked, vec![false, true]);
+        assert!(!r1_again.ticked.contains(&k0, &mail));
+        assert!(r1_again.ticked.contains(&k1, &mail));
     }
 
     #[test]
@@ -557,7 +642,7 @@ mod tests {
         // The version before the last one is shown, its review placed on the branch as it
         // stood.
         assert!(bench.step_version(false));
-        let (_, read) = with_comment("b4/probe", 1, "tip");
+        let (_, _, read) = with_comment("b4/probe", 1, "tip");
         bench.read(read);
         assert!(matches!(bench.page(), Page::Review(review) if review.version == 1));
 
@@ -566,7 +651,7 @@ mod tests {
         let mut moved = series("b4/probe", &[1, 2]);
         moved.tip = String::from("tip-2");
         assert_eq!(bench.adopt(workspace(vec![moved], "/repo")), Ok(()));
-        let (_, read) = with_comment("b4/probe", 2, "tip-2");
+        let (_, _, read) = with_comment("b4/probe", 2, "tip-2");
         bench.read(read);
         assert_eq!(
             bench.page(),
@@ -580,11 +665,11 @@ mod tests {
         );
 
         // What comes of the branch as it stood, now that it moved on, is not kept.
-        let (_, late) = with_comment("b4/probe", 1, "tip");
+        let (_, _, late) = with_comment("b4/probe", 1, "tip");
         bench.read(late);
         assert_eq!(bench.page(), Page::Coming { version: 1 });
 
-        let (_, read) = with_comment("b4/probe", 1, "tip-2");
+        let (_, _, read) = with_comment("b4/probe", 1, "tip-2");
         bench.read(read);
         assert!(matches!(bench.page(), Page::Review(review) if review.version == 1));
         assert_eq!(bench.wanted(), None);

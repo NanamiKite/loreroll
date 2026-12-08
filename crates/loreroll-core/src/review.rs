@@ -1,12 +1,11 @@
 //! A series as its branch holds it, with the review of one sent version placed on it, and
 //! the trailers the review collected, for b4 to add.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
-
-use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::action::execute;
 use crate::b4::{Collected, Refusal};
@@ -14,11 +13,11 @@ use crate::git::Git;
 use crate::local::{LocalPatch, Series, patches};
 use crate::lore::{Cache, LoreClient, Revalidate, Stage, load};
 use crate::model::{
-    Anchor, AnchorReason, AnchoredComment, AnchoredThread, LoreLocator, MsgId, PatchFallback,
-    PatchLine, PatchSnapshot, SeriesSnapshot, ThreadOrigin,
+    Anchor, AnchorReason, AnchoredComment, AnchoredThread, CommentKey, LoreLocator, MsgId,
+    PatchFallback, PatchLine, PatchSnapshot, SeriesSnapshot, ThreadOrigin,
 };
-use crate::project::{Place, Placed, Projection, on_series, patch_ids, project};
-use crate::store::Store;
+use crate::project::{Outdated, Place, Placed, Projection, on_series, patch_ids, project};
+use crate::store::{Store, Ticks};
 use crate::{Error, explain_io};
 
 /// A series as its branch holds it, with the review of one sent version placed on it.
@@ -38,9 +37,8 @@ pub struct Review {
     pub thread: AnchoredThread,
     /// Where each of its comments stands on the branch.
     pub projection: Projection,
-    /// The comments that are ticked as seen to, by Message-ID.
-    pub ticked: BTreeSet<MsgId>,
-    /// Why the thread is not the archive's latest word, when it is not.
+    /// The comments that are ticked as seen to, per comment segment (with pre-v3 legacy fallback).
+    pub ticked: Ticks,
     pub notice: Option<String>,
 }
 
@@ -58,6 +56,18 @@ pub struct Summary {
     pub outdated: usize,
     /// Per tag, how many different trailers the version collected.
     pub trailers: BTreeMap<String, usize>,
+}
+
+/// Per-comment segment status projected onto the current local branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentStatus {
+    pub comment_key: CommentKey,
+    pub msgid: MsgId,
+    pub segment: usize,
+    pub author: Arc<str>,
+    pub ticked: bool,
+    pub place: Place,
+    pub outdated: Option<Outdated>,
 }
 
 /// What a review is read with.
@@ -121,7 +131,7 @@ pub fn review(
     let projection = project(sent, &ids, &local, comments);
     let ticked = match sources.store {
         Some(store) => store.ticked(series.key(), version)?,
-        None => BTreeSet::new(),
+        None => Ticks::default(),
     };
     Ok(Review {
         subject: series.subject().to_string(),
@@ -166,8 +176,8 @@ impl Review {
         let ticked = comments
             .iter()
             .filter(|placed| {
-                self.ticked
-                    .contains(&self.thread.comments[placed.comment].msgid)
+                let comment = &self.thread.comments[placed.comment];
+                self.ticked.contains(&comment.comment_key, &comment.msgid)
             })
             .count();
         let outdated = comments
@@ -188,6 +198,27 @@ impl Review {
                 .map(|(tag, values)| (tag, values.len()))
                 .collect(),
         }
+    }
+
+    /// Every review comment segment of this version with its current tick state and local
+    /// projection place, in thread order.
+    pub fn items(&self) -> Vec<CommentStatus> {
+        self.projection
+            .comments
+            .iter()
+            .map(|placed| {
+                let comment = &self.thread.comments[placed.comment];
+                CommentStatus {
+                    comment_key: comment.comment_key.clone(),
+                    msgid: comment.msgid.clone(),
+                    segment: comment.segment,
+                    author: comment.author.clone(),
+                    ticked: self.ticked.contains(&comment.comment_key, &comment.msgid),
+                    place: placed.place.clone(),
+                    outdated: placed.outdated,
+                }
+            })
+            .collect()
     }
 
     /// The series as the branch holds it, with the comments of the version standing where they

@@ -1507,8 +1507,9 @@ impl App {
         let Mode::Bench(bench) = &mut self.mode else {
             return;
         };
-        let msgid = &thread.comments[comment].msgid;
-        match bench.toggle(version, msgid) {
+        let key = thread.comments[comment].comment_key.clone();
+        let msgid = thread.comments[comment].msgid.clone();
+        match bench.toggle(version, &key, &msgid) {
             Ok(now) => {
                 self.sheet.ticked[comment] = now;
                 self.remark = Some(if now {
@@ -3704,9 +3705,9 @@ mod tests {
         let (mut app, _) = workbench(vec![series("b4/probe", &[1])], Some(Arc::new(store)));
         assert_eq!(on_key(&mut app, pressed(KeyCode::Char('n'))), Action::None);
         let comment = selected(&app).comment().expect("the mark is on a comment");
-        let msgid = review("b4/probe", 1, None).thread.comments[comment]
-            .msgid
-            .clone();
+        let sample = review("b4/probe", 1, None);
+        let comment_key = sample.thread.comments[comment].comment_key.clone();
+        let msgid = sample.thread.comments[comment].msgid.clone();
         let key = series("b4/probe", &[1]).key().to_string();
 
         assert_eq!(on_key(&mut app, pressed(KeyCode::Char('x'))), Action::None);
@@ -3716,7 +3717,7 @@ mod tests {
         assert!(
             kept.ticked(&key, 1)
                 .expect("the ticks are read")
-                .contains(&msgid),
+                .contains(&comment_key, &msgid),
             "the tick is kept under the series"
         );
 

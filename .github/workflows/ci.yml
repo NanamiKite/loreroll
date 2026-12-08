@@ -13,10 +13,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install git and b4
+      - name: Install b4 (>= 0.14) and git-filter-repo
         run: |
           sudo apt-get update
-          sudo apt-get install -y b4 git-filter-repo
+          sudo apt-get install -y git-filter-repo pipx
+          pipx install 'b4>=0.14'
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/b4" --version
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

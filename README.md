@@ -44,7 +44,7 @@ Plain-text output from `loreroll open -` on a single-patch thread (diff line num
 
 ## Install
 
-Requires `git` and [`b4`](https://b4.docs.kernel.org/). Applying collected trailers or rewriting cover letters also requires `git-filter-repo`, as `b4` does.
+Requires `git` and [`b4`](https://b4.docs.kernel.org/) (`0.14` or newer). Applying collected trailers or rewriting cover letters also requires `git-filter-repo`, as `b4` does.
 
 **Prebuilt binaries** (published on [GitHub Releases](https://github.com/NanamiKite/loreroll/releases) for Linux `x86_64` / `aarch64` and macOS `aarch64`):
 

@@ -1,5 +1,10 @@
 # loreroll
 
+[![CI](https://github.com/NanamiKite/loreroll/actions/workflows/ci.yml/badge.svg)](https://github.com/NanamiKite/loreroll/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/NanamiKite/loreroll)](https://github.com/NanamiKite/loreroll/releases)
+[![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
+[![Rust 1.98+](https://img.shields.io/badge/rust-1.98%2B-orange.svg)](Cargo.toml)
+
 A companion to `b4` for mailing-list contributors that turns `lore.kernel.org` review threads into code-anchored reroll checklists.
 
 [Install](#install) · [Quick start](#quick-start) · [b4 and loreroll](#b4-and-loreroll) · [Documentation](#documentation) · [Development](#development) · [Issues](https://github.com/NanamiKite/loreroll/issues)

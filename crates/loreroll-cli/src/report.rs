@@ -303,7 +303,9 @@ pub struct ReviewReport {
 
 impl<'a> Found<'a> {
     /// The series with what was read of it. `root` is the work tree loreroll was started in.
-    pub fn of(series: &'a Series, read: &'a Read, root: &Path) -> Self {
+    /// `include_items` builds per-comment status entries for `--json` output and skips them on
+    /// the plain-text path where only aggregate summary counts are rendered.
+    pub fn of(series: &'a Series, read: &'a Read, root: &Path, include_items: bool) -> Self {
         let tracking = &series.cover.tracking.series;
         Self {
             branch: &series.branch,
@@ -329,7 +331,11 @@ impl<'a> Found<'a> {
             sent: read.sent,
             review: read.review.as_ref().map(|review| ReviewReport {
                 summary: review.summary(),
-                items: review.items(),
+                items: if include_items {
+                    review.items()
+                } else {
+                    Vec::new()
+                },
             }),
             unreviewed: read.unreviewed.as_deref(),
             notice: read

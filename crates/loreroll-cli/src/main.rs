@@ -212,7 +212,7 @@ fn show_status(asked: Status) -> ExitCode {
         .series
         .iter()
         .zip(&survey.read)
-        .map(|(series, read)| report::Found::of(series, read, &survey.workspace.root))
+        .map(|(series, read)| report::Found::of(series, read, &survey.workspace.root, asked.json))
         .collect();
     let unreadable = survey
         .workspace

@@ -92,21 +92,26 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// The first `width` cells of `text`, whole cells alone.
+fn leading(text: &str, width: usize) -> Cow<'_, str> {
+    let text = expand(text);
+    let mut used = 0;
+    let cut = text.char_indices().find_map(|(at, c)| {
+        used += cells(c);
+        (used > width).then_some(at)
+    });
+    match cut {
+        Some(at) => Cow::Owned(text[..at].to_owned()),
+        None => text,
+    }
+}
+
 /// The first `width` cells of `text`, ending in an ellipsis when something was left out.
 pub fn cut<'a>(text: &'a str, width: usize) -> Cow<'a, str> {
     if width_of(text) <= width {
         return Cow::Borrowed(text);
     }
-    let mut kept = String::new();
-    let mut used = 0;
-    for c in expand(text).chars() {
-        let cell = cells(c);
-        if used + cell + 1 > width {
-            break;
-        }
-        kept.push(c);
-        used += cell;
-    }
+    let mut kept = leading(text, width.saturating_sub(1)).into_owned();
     kept.push('…');
     Cow::Owned(kept)
 }
@@ -452,6 +457,61 @@ fn fit<'a>(spans: Vec<Span<'a>>, width: usize) -> Vec<Span<'a>> {
     kept
 }
 
+/// The spans as far as `width` cells reach, and no further: where the line is cut through
+/// one, it is cut, and nothing stands in for what is left out.
+fn as_far<'a>(spans: Vec<Span<'a>>, width: usize) -> Vec<Span<'a>> {
+    let mut used = 0;
+    let mut kept = Vec::with_capacity(spans.len());
+    for mut span in spans {
+        let cells = width_of(span.content.as_ref());
+        if used + cells > width {
+            span.content = leading(&span.content, width.saturating_sub(used))
+                .into_owned()
+                .into();
+            if !span.content.is_empty() {
+                kept.push(span);
+            }
+            break;
+        }
+        used += cells;
+        kept.push(span);
+    }
+    kept
+}
+
+/// Of the words among the spans, those that fit whole in `width` cells: how many, against
+/// how many there are altogether, and where the last of them ends, in cells from the left.
+/// The end is that of a word, and never of a separator on its own: none is left hanging
+/// after a cut.
+fn whole_words(spans: &[Span<'_>], width: usize) -> (usize, usize, usize) {
+    let said: String = spans.iter().map(|span| span.content.as_ref()).collect();
+    let text: String = expand(&said)
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    let separator = |token: &str| token.chars().all(|c| " ·|—–,;:".contains(c));
+    let all = text.split_whitespace().count();
+    let mut at = 0;
+    let (mut words, mut end) = (0, 0);
+    for token in text.split(' ') {
+        if token.is_empty() {
+            at += 1;
+            continue;
+        }
+        let cells = width_of(token);
+        if at + cells > width {
+            break;
+        }
+        at += cells;
+        words += 1;
+        if !separator(token) {
+            end = at;
+        }
+        at += 1;
+    }
+    (words, all, end)
+}
+
 /// Why a comment cannot stand where it was sent, for the head of its card.
 fn gone(outdated: Outdated) -> &'static str {
     match outdated {
@@ -679,14 +739,14 @@ pub fn status<'t>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gives {
     /// The left one, cut a cell short of the right, which stays whole: the line under the
-    /// page keeps what it says of the keys, and of why nothing was done.
+    /// page keeps what it says of what the program is doing, and of why nothing was done.
     Left,
     /// The right one, as far as the left leaves room.
     Right,
 }
 
 /// One line of a bar: `left` from the left edge, `right` from the right. Where the two
-/// meet, `gives` says which is cut, ending in an ellipsis.
+/// meet, `gives` says which gives way.
 pub fn bar<'t>(
     width: u16,
     mut left: Vec<Span<'t>>,
@@ -712,52 +772,65 @@ pub fn bar<'t>(
             left.push(Span::styled(cut(&text, room).into_owned(), style));
             Line::from(left)
         }
-        // The two sides meet: the left one is cut a cell short of the right one, and not
-        // past a separator into what it left room for. One with no room for its first three
-        // words is left out altogether — `lor…` says nothing. A right one the line does not
-        // hold loses what it says last, a hint at a time, and is cut only where one hint is
-        // longer than the line.
+        // The two sides meet: the left one goes as far as its last whole word that has
+        // room, a cell short of the right one — what is left out is whole words, and no
+        // separator is left hanging after them. One with no room for its first three words
+        // is left out altogether: `lor…` says nothing. A right one as long as the line is
+        // cut itself.
         Gives::Left => {
             if taken >= width {
-                if let [hint] = right.as_slice() {
-                    let mut hints: Vec<&str> = hint.content.split(" · ").collect();
-                    while hints.len() > 1 && width_of(&hints.join(" · ")) > width {
-                        hints.pop();
-                    }
-                    if width_of(&hints.join(" · ")) <= width {
-                        return Line::from(vec![Span::styled(hints.join(" · "), hint.style)]);
-                    }
-                }
                 return Line::from(fit(right, width));
             }
             let room = width - taken - 1;
-            let said: String = left.iter().map(|span| span.content.as_ref()).collect();
-            let least = said
-                .split_whitespace()
-                .take(3)
-                .map(width_of)
-                .sum::<usize>()
-                .saturating_add(3);
-            let mut line = if room < least {
+            let (words, all, end) = whole_words(&left, room);
+            let mut line = if words < 3.min(all) {
                 Vec::new()
             } else {
-                fit(left, room)
+                as_far(left, end)
             };
-            if let Some(last) = line.last_mut()
-                && last.content.ends_with(" · ")
-            {
-                last.content = Cow::Owned(
-                    last.content
-                        .strip_suffix(" · ")
-                        .unwrap_or(&last.content)
-                        .to_owned(),
-                );
-            }
             line.push(" ".repeat(width - taken - spanned_width(&line)).into());
             line.extend(right);
             Line::from(line)
         }
     }
+}
+
+/// The action bar under the status line: what the keys of the mode are, each as `said` names
+/// it — `p before sending` —, in the order the mode lists them, on one line where they fit
+/// and on two where they do not. Where two lines do not hold them all, what is not `kept` —
+/// no yes, no no, no way out and no list of commands — is left out first.
+pub fn actions(width: usize, said: &[(&str, bool)], style: Style) -> Vec<Line<'static>> {
+    /// The texts as lines at most `width` cells wide, each text whole on one of them.
+    fn lines(width: usize, texts: &[&str]) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut line = String::from(" ");
+        for text in texts {
+            if width_of(&line) + 3 + width_of(text) > width && line != " " {
+                lines.push(std::mem::take(&mut line));
+                line.push(' ');
+            } else if line != " " {
+                line.push_str(" · ");
+            }
+            line.push_str(text);
+        }
+        lines.push(line);
+        lines
+    }
+    let texts = |kept: bool| -> Vec<&str> {
+        said.iter()
+            .filter(|(_, keeps)| !kept || *keeps)
+            .map(|(text, _)| *text)
+            .collect()
+    };
+    let mut shown = lines(width, &texts(false));
+    if shown.len() > 2 {
+        shown = lines(width, &texts(true));
+    }
+    shown.truncate(2);
+    shown
+        .into_iter()
+        .map(|line| Line::from(vec![Span::styled(line, style)]))
+        .collect()
 }
 
 /// Every patch of the newest series as plain text, cards open: what the column shows, for a
@@ -1034,47 +1107,48 @@ mod tests {
     #[test]
     fn the_status_counts_comments_by_how_sure_their_places_are() {
         let thread = fixture::thread();
-        let status = status(&thread, &Sheet::default(), vec!["? for keys".into()], 80).to_string();
+        let doing = "checking the patches with b4…";
+        let status = status(&thread, &Sheet::default(), vec![doing.into()], 80).to_string();
         assert_eq!(status.chars().count(), 80);
         assert!(
             status.starts_with(" loreroll · 5 comments · 2 high · 1 medium · 2 low"),
             "{status}"
         );
-        assert!(status.ends_with("? for keys"), "{status}");
+        assert!(status.ends_with(doing), "{status}");
     }
 
     #[test]
-    fn a_narrow_line_under_the_page_keeps_whole_what_it_says_of_the_keys() {
+    fn a_narrow_line_under_the_page_keeps_whole_what_it_says_of_what_is_being_done() {
         let thread = fixture::thread();
-        let said = "Esc n q send nothing";
+        let said = "wait for b4's answer";
         let line = status(&thread, &Sheet::default(), vec![said.into()], 40).to_string();
         assert_eq!(width_of(&line), 40, "{line}");
         assert!(
             line.starts_with(" loreroll · 5") && line.ends_with(&format!(" {said}")),
-            "the counts give way, and not what the keys are: {line}"
+            "the counts give way, and not what the program is doing: {line}"
         );
 
         // Cut where one of its parts ends, the counts leave no separator hanging.
         let line = status(&thread, &Sheet::default(), vec![said.into()], 55).to_string();
         assert_eq!(
             line,
-            " loreroll · 5 comments · 2 high    Esc n q send nothing"
+            " loreroll · 5 comments · 2 high    wait for b4's answer"
         );
 
         // A right side as long as the line is cut itself, and is still read as far as that.
         let line = bar(
             12,
             vec![" loreroll".into()],
-            vec!["y once more sends it".into()],
+            vec!["series moved on".into()],
             Gives::Left,
         )
         .to_string();
-        assert_eq!(line, "y once more…");
+        assert_eq!(line, "series move…");
     }
 
     #[test]
     fn a_left_side_with_no_room_for_more_than_its_name_is_left_out() {
-        let said = "y says yes · Esc n q send nothing";
+        let said = "nothing was sent: b4 was not asked";
         let line = |width: u16| {
             bar(
                 width,
@@ -1084,24 +1158,56 @@ mod tests {
             )
             .to_string()
         };
-        // The program, its mark and one word: kept, with a cell between the two sides.
-        assert_eq!(line(54), format!(" loreroll · b4/probe {said}"));
+        // The program, its series and a cell: kept, with the cell between the two sides.
+        assert_eq!(line(55), format!(" loreroll · b4/probe {said}"));
         // A cell less, and the left side would be the program's name cut: it is left out.
-        assert_eq!(line(53), format!("{said:>53}"));
-        // A right side too long for the line loses what it says last, whole; one hint longer
-        // than the line is cut.
-        let right = |width: u16| {
-            bar(
-                width,
-                vec![" loreroll".into()],
-                vec!["y once more sends it · Esc n q send nothing · Tab moves".into()],
-                Gives::Left,
-            )
-            .to_string()
+        assert_eq!(line(54), format!("{said:>54}"));
+        // A right side as long as the line is cut where it can still be read to.
+        let line = bar(20, vec![" loreroll".into()], vec![said.into()], Gives::Left).to_string();
+        assert_eq!(line, "nothing was sent: b…");
+    }
+
+    #[test]
+    fn the_action_bar_says_the_keys_on_one_line_or_two_and_keeps_a_yes_a_no_a_way_out_and_the_commands()
+     {
+        let page = [
+            ("p before sending", false),
+            ("T trailers", false),
+            ("? commands", true),
+            ("q quit", true),
+        ];
+        let text = |width: usize, said: &[(&str, bool)]| {
+            actions(width, said, Style::new())
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
         };
-        assert_eq!(right(50), "y once more sends it · Esc n q send nothing");
-        assert_eq!(right(20), "y once more sends it");
-        assert_eq!(right(12), "y once more…");
+        assert_eq!(
+            text(52, &page),
+            [" p before sending · T trailers · ? commands · q quit"]
+        );
+        // One cell less: what is said last goes on a second line.
+        assert_eq!(
+            text(51, &page),
+            [" p before sending · T trailers · ? commands", " q quit"]
+        );
+
+        // Where two lines do not hold everything, only what is kept is said.
+        let asking = [
+            ("y continue", true),
+            ("Tab change target", false),
+            ("c copy command", false),
+            ("Esc cancel", true),
+            ("? commands", true),
+        ];
+        assert_eq!(
+            text(30, &asking),
+            [" y continue · Esc cancel", " ? commands"]
+        );
+        // Where even that is more than two lines say, two lines are said and no more.
+        assert_eq!(text(10, &asking).len(), 2);
+        // A mode that says nothing of its keys has a line that says nothing.
+        assert_eq!(text(60, &[]), [" "]);
     }
 
     #[test]

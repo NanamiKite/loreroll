@@ -850,6 +850,8 @@ diff --git a/f.c b/f.c
     fn comment(anchor: Anchor) -> AnchoredComment {
         AnchoredComment {
             msgid: MsgId::new("reply"),
+            segment: 0,
+            comment_key: crate::model::CommentKey::new("reply#0000000000000000#0"),
             in_reply_to: None,
             author: Arc::from("Reviewer"),
             date: None,

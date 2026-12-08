@@ -496,6 +496,18 @@ fn the_status_tells_of_each_series_and_of_the_review_of_what_it_sent() {
         ),
         (Some(1), Some(PATCH), Some(1), Some(0), Some(0))
     );
+    let items = review["items"].as_array().expect("review items");
+    assert_eq!(items.len(), 1, "{probe}");
+    assert_eq!(items[0]["msgid"].as_str(), Some("r1@example.org"));
+    assert_eq!(items[0]["segment"].as_u64(), Some(0));
+    assert_eq!(items[0]["ticked"].as_bool(), Some(false));
+    assert!(
+        items[0]["comment_key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("r1@example.org#"))
+    );
+    assert!(items[0]["place"].is_object(), "{probe}");
+    assert!(items[0]["outdated"].is_null(), "{probe}");
     // b4 was asked, and either what it said or why it said nothing is told of.
     assert_ne!(
         probe["b4"].is_object(),

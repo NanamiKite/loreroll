@@ -7,21 +7,65 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 
 use crate::Error;
-use crate::model::{LoreLocator, MsgId};
+use crate::model::{CommentKey, LoreLocator, MsgId};
 use crate::{ENGINE_REVISION, SCHEMA_VERSION};
 
 /// Name of the file in the state directory.
 pub const FILE: &str = "loreroll.db";
-/// The layout of the file, as `PRAGMA user_version` keeps it. The layout before said of a
-/// kept parse only which mail it was made of, not whether the file is that parse: nothing
-/// kept then is said to be one this build reads, so the mail of each thread is decoded once
-/// again.
-const LAYOUT: i64 = 2;
+/// The layout of the file, as `PRAGMA user_version` keeps it.
+/// - v1: initial tables.
+/// - v2: `thread.parse_sha256`.
+/// - v3: per-comment `checked(series, version, comment_key, msgid)` with read-only fallback
+///   table `checked_legacy(series, version, msgid)` for pre-v3 whole-mail ticks.
+const LAYOUT: i64 = 3;
 /// How long a caller waits for another process that is writing to the file.
 const WAIT: Duration = Duration::from_secs(5);
 
+/// The comments of one sent version that are ticked as seen to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ticks {
+    /// Individually ticked comment segments.
+    pub comments: BTreeSet<CommentKey>,
+    /// Pre-v3 whole-mail ticks that have not yet been expanded into per-comment rows on toggle.
+    pub legacy: BTreeSet<MsgId>,
+}
+
+impl Ticks {
+    /// Whether the comment segment `(key, msgid)` is currently ticked.
+    pub fn contains(&self, key: &CommentKey, msgid: &MsgId) -> bool {
+        self.comments.contains(key) || self.legacy.contains(msgid)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.comments.is_empty() && self.legacy.is_empty()
+    }
+
+    /// Applies a single-segment toggle in memory with the same semantics as [`Store::set_ticked`]:
+    /// if `msgid` was held as a legacy whole-mail tick, its sibling segments are expanded first.
+    pub fn apply(
+        &mut self,
+        key: &CommentKey,
+        msgid: &MsgId,
+        siblings: &[CommentKey],
+        ticked: bool,
+    ) {
+        if self.legacy.remove(msgid) {
+            for sibling in siblings {
+                if sibling != key {
+                    self.comments.insert(sibling.clone());
+                }
+            }
+        }
+        if ticked {
+            self.comments.insert(key.clone());
+        } else {
+            self.comments.remove(key);
+        }
+    }
+}
 /// The tables of the file, as [`LAYOUT`] lays them out.
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS thread (
@@ -46,6 +90,14 @@ CREATE TABLE IF NOT EXISTS msgid (
     PRIMARY KEY (base_url, inbox, msgid)
 );
 CREATE TABLE IF NOT EXISTS checked (
+    series TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    comment_key TEXT NOT NULL,
+    msgid TEXT NOT NULL,
+    PRIMARY KEY (series, version, comment_key)
+);
+CREATE INDEX IF NOT EXISTS checked_msgid ON checked (series, version, msgid);
+CREATE TABLE IF NOT EXISTS checked_legacy (
     series TEXT NOT NULL,
     version INTEGER NOT NULL,
     msgid TEXT NOT NULL,
@@ -92,7 +144,11 @@ impl Store {
         // to say it is laid out, and has it not. The column is looked for, then, whatever the
         // version says.
         let laid_out = version == LAYOUT
-            && has_column(&connection, "parse_sha256")
+            && has_column(&connection, "thread", "parse_sha256")
+                .map_err(|error| refused(&path, &error.to_string()))?
+            && has_column(&connection, "checked", "comment_key")
+                .map_err(|error| refused(&path, &error.to_string()))?
+            && table_exists(&connection, "checked_legacy")
                 .map_err(|error| refused(&path, &error.to_string()))?;
         if !laid_out {
             lay_out(&mut connection, &path)?;
@@ -121,40 +177,89 @@ impl Store {
 
     /// The comments of version `version` of a series that are ticked. A tick is not carried
     /// from one version to the next: what was said of v2 says nothing of v3.
-    pub fn ticked(&self, series: &str, version: u32) -> Result<BTreeSet<MsgId>, Error> {
+    pub fn ticked(&self, series: &str, version: u32) -> Result<Ticks, Error> {
         self.said(|connection| {
-            let mut query = connection
-                .prepare_cached("SELECT msgid FROM checked WHERE series = ?1 AND version = ?2")?;
-            let msgids = query
+            let mut query = connection.prepare_cached(
+                "SELECT comment_key FROM checked WHERE series = ?1 AND version = ?2",
+            )?;
+            let comments = query
+                .query_map(params![series, version], |row| {
+                    row.get::<_, String>(0).map(CommentKey::new)
+                })?
+                .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+            // Legacy rows act as a read-only fallback only while no per-comment row exists for
+            // the same mail.
+            let mut legacy_query = connection.prepare_cached(
+                "SELECT msgid FROM checked_legacy
+                 WHERE series = ?1 AND version = ?2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM checked
+                       WHERE checked.series = checked_legacy.series
+                         AND checked.version = checked_legacy.version
+                         AND checked.msgid = checked_legacy.msgid
+                   )",
+            )?;
+            let legacy = legacy_query
                 .query_map(params![series, version], |row| {
                     row.get::<_, String>(0).map(MsgId::new)
                 })?
                 .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-            Ok(msgids)
+            Ok(Ticks { comments, legacy })
         })
     }
 
-    /// Ticks the comment `msgid` made on version `version` of a series, or unticks it.
+    /// Ticks or unticks comment segment `key` (carried by `msgid`) on version `version` of a
+    /// series. If `msgid` was previously stored as a pre-v3 whole-mail tick, all `siblings` of
+    /// that mail are atomically expanded into `checked` and the legacy row is removed.
     pub fn set_ticked(
         &self,
         series: &str,
         version: u32,
+        key: &CommentKey,
         msgid: &MsgId,
+        siblings: &[CommentKey],
         ticked: bool,
     ) -> Result<(), Error> {
         self.written(|connection| {
+            let work = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let deleted_legacy = work.execute(
+                "DELETE FROM checked_legacy WHERE series = ?1 AND version = ?2 AND msgid = ?3",
+                params![series, version, msgid.as_str()],
+            )?;
+            if deleted_legacy > 0 {
+                let already_expanded: bool = work
+                    .query_row(
+                        "SELECT 1 FROM checked WHERE series = ?1 AND version = ?2 AND msgid = ?3 LIMIT 1",
+                        params![series, version, msgid.as_str()],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !already_expanded {
+                    for sibling in siblings {
+                        if sibling != key {
+                            work.execute(
+                                "INSERT OR IGNORE INTO checked (series, version, comment_key, msgid)
+                                 VALUES (?1, ?2, ?3, ?4)",
+                                params![series, version, sibling.as_str(), msgid.as_str()],
+                            )?;
+                        }
+                    }
+                }
+            }
             if ticked {
-                connection.execute(
-                    "INSERT OR IGNORE INTO checked (series, version, msgid) VALUES (?1, ?2, ?3)",
-                    params![series, version, msgid.as_str()],
+                work.execute(
+                    "INSERT OR REPLACE INTO checked (series, version, comment_key, msgid)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![series, version, key.as_str(), msgid.as_str()],
                 )?;
             } else {
-                connection.execute(
-                    "DELETE FROM checked WHERE series = ?1 AND version = ?2 AND msgid = ?3",
-                    params![series, version, msgid.as_str()],
+                work.execute(
+                    "DELETE FROM checked WHERE series = ?1 AND version = ?2 AND comment_key = ?3",
+                    params![series, version, key.as_str()],
                 )?;
             }
-            Ok(())
+            work.commit()
         })
     }
 
@@ -403,8 +508,25 @@ fn lay_out(connection: &mut Connection, path: &Path) -> Result<(), Error> {
     if version > LAYOUT {
         return Err(unknown(path, version));
     }
+    // Preserve pre-v3 whole-mail ticks under `checked_legacy` before creating the new
+    // `checked(series, version, comment_key, msgid)` table.
+    if table_exists(&work, "checked").map_err(sqlite)?
+        && !has_column(&work, "checked", "comment_key").map_err(sqlite)?
+    {
+        if table_exists(&work, "checked_legacy").map_err(sqlite)? {
+            work.execute_batch(
+                "INSERT OR IGNORE INTO checked_legacy (series, version, msgid)
+                 SELECT series, version, msgid FROM checked;
+                 DROP TABLE checked;",
+            )
+            .map_err(sqlite)?;
+        } else {
+            work.execute_batch("ALTER TABLE checked RENAME TO checked_legacy;")
+                .map_err(sqlite)?;
+        }
+    }
     work.execute_batch(TABLES).map_err(sqlite)?;
-    if !has_column(&work, "parse_sha256").map_err(sqlite)? {
+    if !has_column(&work, "thread", "parse_sha256").map_err(sqlite)? {
         work.execute_batch("ALTER TABLE thread ADD COLUMN parse_sha256 TEXT")
             .map_err(sqlite)?;
     }
@@ -413,9 +535,22 @@ fn lay_out(connection: &mut Connection, path: &Path) -> Result<(), Error> {
     work.commit().map_err(sqlite)
 }
 
-/// Whether `thread` has the column `column`: a table that is not there has none.
-fn has_column(connection: &Connection, column: &str) -> rusqlite::Result<bool> {
-    let mut query = connection.prepare("PRAGMA table_info(thread)")?;
+/// Whether `table` exists in `sqlite_master`.
+fn table_exists(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
+    Ok(connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Whether `table` has the column `column`: a table that is not there has none.
+fn has_column(connection: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut query = connection.prepare(&pragma)?;
     let names = query.query_map([], |row| row.get::<_, String>(1))?;
     let names = names.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(names.iter().any(|name| name.as_str() == column))
@@ -518,67 +653,104 @@ mod tests {
 
     const KEY: &str = "0123456789abcdef0123456789abcdef";
 
-    /// The tables as the layout before made them: the same, with `thread` saying of a kept
-    /// parse only which mail it was made of.
-    fn tables_before() -> String {
-        let before = TABLES.replace(
-            "    parsed_schema_version INTEGER,\n    parse_sha256 TEXT\n",
-            "    parsed_schema_version INTEGER\n",
-        );
-        assert_ne!(
-            before, TABLES,
-            "the tables say of the parse's own bytes now"
-        );
-        before
+    /// The tables as layout v1 made them: `thread` without `parse_sha256`, and legacy
+    /// `checked(series, version, msgid)` without `comment_key` or `checked_legacy`.
+    fn tables_v1() -> &'static str {
+        "
+CREATE TABLE IF NOT EXISTS thread (
+    key TEXT PRIMARY KEY,
+    base_url TEXT NOT NULL,
+    inbox TEXT NOT NULL,
+    root_msgid TEXT NOT NULL,
+    etag TEXT,
+    last_modified TEXT,
+    fetched_at INTEGER NOT NULL,
+    blob_sha256 TEXT NOT NULL,
+    parsed_sha256 TEXT,
+    parsed_engine_revision INTEGER,
+    parsed_schema_version INTEGER
+);
+CREATE TABLE IF NOT EXISTS msgid (
+    base_url TEXT NOT NULL,
+    inbox TEXT NOT NULL,
+    msgid TEXT NOT NULL,
+    key TEXT NOT NULL,
+    PRIMARY KEY (base_url, inbox, msgid)
+);
+CREATE TABLE IF NOT EXISTS checked (
+    series TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    msgid TEXT NOT NULL,
+    PRIMARY KEY (series, version, msgid)
+);
+CREATE TABLE IF NOT EXISTS pause (
+    base_url TEXT PRIMARY KEY,
+    status INTEGER NOT NULL,
+    until INTEGER NOT NULL
+);
+"
     }
 
-    /// What the file says of its layout, and whether `thread` has the column saying of a
-    /// parse's own bytes: asked of the file itself, not of what opens it.
-    fn said_of(path: &Path) -> (i64, bool) {
+    /// The tables as layout v2 made them: `thread` has `parse_sha256`, while `checked` is still
+    /// keyed by `(series, version, msgid)`.
+    fn tables_v2() -> String {
+        tables_v1().replace(
+            "    parsed_schema_version INTEGER\n",
+            "    parsed_schema_version INTEGER,\n    parse_sha256 TEXT\n",
+        )
+    }
+
+    /// What the file says of its layout, and whether `thread.parse_sha256` and
+    /// `checked.comment_key` exist: asked of the file itself, not of what opens it.
+    fn said_of(path: &Path) -> (i64, bool, bool) {
         let file = Connection::open(path).expect("the file opens");
         let layout = file
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("the layout is read");
-        let columns = file
-            .prepare("PRAGMA table_info(thread)")
-            .expect("the table is asked of")
-            .query_map([], |row| row.get::<_, String>(1))
-            .expect("the columns are read")
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .expect("the columns are read");
         (
             layout,
-            columns
-                .iter()
-                .any(|column| column.as_str() == "parse_sha256"),
+            has_column(&file, "thread", "parse_sha256").expect("thread columns"),
+            has_column(&file, "checked", "comment_key").expect("checked columns"),
         )
     }
+
     #[test]
-    fn ticks_are_kept_for_one_version_of_a_series_and_past_reopening() {
+    fn ticks_are_kept_per_comment_segment_and_past_reopening() {
         let (dir, store) = opened();
-        let first = MsgId::new("r1@example.org");
-        let second = MsgId::new("r2@example.org");
+        let mail = MsgId::new("r1@example.org");
+        let seg0 = CommentKey::new("r1@example.org#aaaa000000000001#0");
+        let seg1 = CommentKey::new("r1@example.org#bbbb000000000002#0");
+        let seg2 = CommentKey::new("r1@example.org#cccc000000000003#0");
+        let siblings = vec![seg0.clone(), seg1.clone(), seg2.clone()];
+
+        // Tick segment 0 and segment 1 in the same mail, then untick segment 1 alone.
         store
-            .set_ticked("a-series", 2, &first, true)
-            .expect("the tick is kept");
+            .set_ticked("a-series", 2, &seg0, &mail, &siblings, true)
+            .expect("seg0 is ticked");
         store
-            .set_ticked("a-series", 2, &second, true)
-            .expect("the tick is kept");
+            .set_ticked("a-series", 2, &seg1, &mail, &siblings, true)
+            .expect("seg1 is ticked");
         store
-            .set_ticked("a-series", 2, &second, false)
-            .expect("the tick is taken off");
+            .set_ticked("a-series", 2, &seg1, &mail, &siblings, false)
+            .expect("seg1 is unticked");
+
         let ticked =
             |series: &str, version: u32| store.ticked(series, version).expect("the ticks are read");
-        assert_eq!(ticked("a-series", 2), BTreeSet::from([first.clone()]));
+        let v2 = ticked("a-series", 2);
+        assert!(v2.contains(&seg0, &mail));
+        assert!(!v2.contains(&seg1, &mail));
+        assert!(!v2.contains(&seg2, &mail));
+        assert_eq!(v2.comments, BTreeSet::from([seg0.clone()]));
+        assert!(v2.legacy.is_empty());
         // What was said of v2 says nothing of v3, nor of another series.
         assert!(ticked("a-series", 3).is_empty());
         assert!(ticked("another-series", 2).is_empty());
 
         let reopened = Store::open(dir.path()).expect("the state file opens again");
-        assert_eq!(
-            reopened.ticked("a-series", 2).expect("the ticks are read"),
-            BTreeSet::from([first])
-        );
+        let restored = reopened.ticked("a-series", 2).expect("the ticks are read");
+        assert!(restored.contains(&seg0, &mail));
+        assert!(!restored.contains(&seg1, &mail));
+        assert!(!restored.contains(&seg2, &mail));
     }
 
     #[test]
@@ -615,9 +787,8 @@ mod tests {
         let path = dir.path().join(FILE);
         // As the layout before made it: the same tables, saying of a kept parse only which
         // mail it was made of.
-        let before = tables_before();
         let old = Connection::open(&path).expect("the file opens");
-        old.execute_batch(&before).expect("the tables are made");
+        old.execute_batch(tables_v1()).expect("the tables are made");
         old.execute(
             "INSERT INTO thread (key, base_url, inbox, root_msgid, fetched_at, blob_sha256,
                                  parsed_sha256, parsed_engine_revision,
@@ -632,13 +803,18 @@ mod tests {
             [],
         )
         .expect("a tick is kept");
-        old.pragma_update(None, "user_version", LAYOUT - 1)
-            .expect("the file is of the layout before");
+        old.pragma_update(None, "user_version", 1)
+            .expect("the file is of layout v1");
 
         let store = Store::open(dir.path()).expect("the file opens");
 
         let ticked = store.ticked("a-series", 2).expect("the ticks are read");
-        assert_eq!(ticked, BTreeSet::from([MsgId::new("r1@example.org")]));
+        let mail = MsgId::new("r1@example.org");
+        let seg0 = CommentKey::new("r1@example.org#aaaa000000000001#0");
+        let seg1 = CommentKey::new("r1@example.org#bbbb000000000002#0");
+        assert_eq!(ticked.legacy, BTreeSet::from([mail.clone()]));
+        assert!(ticked.contains(&seg0, &mail));
+        assert!(ticked.contains(&seg1, &mail));
         let meta = store.thread(KEY).expect("the thread is still there");
         assert_eq!(meta.blob_sha256, "abc");
         assert_eq!(
@@ -660,10 +836,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("a state directory");
         let path = dir.path().join(FILE);
         let old = Connection::open(&path).expect("the file opens");
-        old.execute_batch(&tables_before())
-            .expect("the tables are made");
-        // Cut off after the column was added and before the layout was said to be this one:
-        // the column is not added a second time.
+        old.execute_batch(tables_v1()).expect("the tables are made");
+        // Cut off after the column was added and before the layout was bumped.
         old.execute_batch("ALTER TABLE thread ADD COLUMN parse_sha256 TEXT")
             .expect("the column is there already");
         old.execute(
@@ -671,15 +845,18 @@ mod tests {
             [],
         )
         .expect("a tick is kept");
-        old.pragma_update(None, "user_version", LAYOUT - 1)
-            .expect("the file says it is of the layout before");
-        assert_eq!(said_of(&path), (LAYOUT - 1, true));
+        old.pragma_update(None, "user_version", 1)
+            .expect("the file says it is of layout v1");
+        assert_eq!(said_of(&path), (1, true, false));
 
         let store = Store::open(dir.path()).expect("the file opens");
 
-        assert_eq!(said_of(&path), (LAYOUT, true));
+        assert_eq!(said_of(&path), (LAYOUT, true, true));
         assert_eq!(
-            store.ticked("a-series", 2).expect("the ticks are read"),
+            store
+                .ticked("a-series", 2)
+                .expect("the ticks are read")
+                .legacy,
             BTreeSet::from([MsgId::new("r1@example.org")])
         );
     }
@@ -689,8 +866,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("a state directory");
         let path = dir.path().join(FILE);
         let old = Connection::open(&path).expect("the file opens");
-        old.execute_batch(&tables_before())
-            .expect("the tables are made, as the layout before made them");
+        old.execute_batch(tables_v1())
+            .expect("the tables are made, as layout v1 made them");
         // Cut off before anything was said of the layout, and from before the pauses were
         // kept: the thread is from before the column was known.
         old.execute_batch("DROP TABLE pause")
@@ -706,14 +883,17 @@ mod tests {
             [],
         )
         .expect("a tick is kept");
-        assert_eq!(said_of(&path), (0, false));
+        assert_eq!(said_of(&path), (0, false, false));
 
         let store = Store::open(dir.path()).expect("the file opens");
 
-        // The column is added, and only then is the file said to be of the layout that has it.
-        assert_eq!(said_of(&path), (LAYOUT, true));
+        // The columns and tables are migrated before user_version is updated.
+        assert_eq!(said_of(&path), (LAYOUT, true, true));
         assert_eq!(
-            store.ticked("a-series", 2).expect("the ticks are read"),
+            store
+                .ticked("a-series", 2)
+                .expect("the ticks are read")
+                .legacy,
             BTreeSet::from([MsgId::new("r1@example.org")])
         );
         assert_eq!(
@@ -739,10 +919,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("a state directory");
         let path = dir.path().join(FILE);
         let old = Connection::open(&path).expect("the file opens");
-        old.execute_batch(&tables_before())
-            .expect("the tables are made, as the layout before made them");
-        // The layout came to be written right after the tables were made, and a thread from
-        // before the column was known stayed as it was: said to be laid out, and has it not.
+        old.execute_batch(tables_v1())
+            .expect("the tables are made, as layout v1 made them");
+        // Version stamped as LAYOUT before columns/tables were migrated.
         old.pragma_update(None, "user_version", LAYOUT)
             .expect("the file says it is laid out");
         old.execute(
@@ -750,13 +929,16 @@ mod tests {
             [],
         )
         .expect("a tick is kept");
-        assert_eq!(said_of(&path), (LAYOUT, false));
+        assert_eq!(said_of(&path), (LAYOUT, false, false));
 
         let store = Store::open(dir.path()).expect("the file opens");
 
-        assert_eq!(said_of(&path), (LAYOUT, true));
+        assert_eq!(said_of(&path), (LAYOUT, true, true));
         assert_eq!(
-            store.ticked("a-series", 2).expect("the ticks are read"),
+            store
+                .ticked("a-series", 2)
+                .expect("the ticks are read")
+                .legacy,
             BTreeSet::from([MsgId::new("r1@example.org")])
         );
         store
@@ -765,14 +947,68 @@ mod tests {
     }
 
     #[test]
+    fn legacy_v2_ticks_cover_all_segments_until_first_toggle_expands_them() {
+        let dir = tempfile::tempdir().expect("a state directory");
+        let path = dir.path().join(FILE);
+        let old = Connection::open(&path).expect("the file opens");
+        old.execute_batch(&tables_v2())
+            .expect("the v2 tables are made");
+        old.execute(
+            "INSERT INTO checked (series, version, msgid) VALUES ('a-series', 1, 'r1@example.org')",
+            [],
+        )
+        .expect("a legacy whole-mail tick is kept");
+        old.pragma_update(None, "user_version", 2)
+            .expect("the file is of layout v2");
+        drop(old);
+
+        let store = Store::open(dir.path()).expect("the file migrates to v3");
+        assert_eq!(said_of(&path), (LAYOUT, true, true));
+
+        let mail = MsgId::new("r1@example.org");
+        let seg0 = CommentKey::new("r1@example.org#1111111111111111#0");
+        let seg1 = CommentKey::new("r1@example.org#2222222222222222#0");
+        let seg2 = CommentKey::new("r1@example.org#3333333333333333#0");
+        let siblings = vec![seg0.clone(), seg1.clone(), seg2.clone()];
+
+        // Before any toggle, legacy whole-mail tick applies to all segments, not just segment 0.
+        let before = store.ticked("a-series", 1).expect("the ticks are read");
+        assert!(before.comments.is_empty());
+        assert!(before.contains(&seg0, &mail));
+        assert!(before.contains(&seg1, &mail));
+        assert!(before.contains(&seg2, &mail));
+
+        // First toggle (unticking seg1) atomically expands seg0 and seg2 into `checked` and
+        // clears the legacy row for `r1@example.org`.
+        store
+            .set_ticked("a-series", 1, &seg1, &mail, &siblings, false)
+            .expect("first toggle expands legacy tick");
+        let after = store.ticked("a-series", 1).expect("the ticks are read");
+        assert!(after.legacy.is_empty());
+        assert!(after.contains(&seg0, &mail));
+        assert!(!after.contains(&seg1, &mail));
+        assert!(after.contains(&seg2, &mail));
+
+        // Persists accurately across reopen, with no legacy row left behind.
+        drop(store);
+        let reopened = Store::open(dir.path()).expect("reopens cleanly");
+        let restored = reopened.ticked("a-series", 1).expect("the ticks are read");
+        assert!(restored.legacy.is_empty());
+        assert_eq!(restored.comments, BTreeSet::from([seg0, seg2]));
+        let legacy_rows: i64 = reopened
+            .said(|conn| conn.query_row("SELECT COUNT(*) FROM checked_legacy", [], |r| r.get(0)))
+            .expect("legacy count");
+        assert_eq!(legacy_rows, 0);
+    }
+
+    #[test]
     fn a_file_laid_out_by_another_process_while_this_one_waited_opens_all_the_same() {
         let dir = tempfile::tempdir().expect("a state directory");
         let path = dir.path().join(FILE);
-        let before = tables_before();
         let old = Connection::open(&path).expect("the file opens");
-        old.execute_batch(&before).expect("the tables are made");
-        old.pragma_update(None, "user_version", LAYOUT - 1)
-            .expect("the file is of the layout before");
+        old.execute_batch(tables_v1()).expect("the tables are made");
+        old.pragma_update(None, "user_version", 1)
+            .expect("the file is of layout v1");
 
         // Another process has the turn and is laying the file out, and is not done with it.
         let mut other = Connection::open(&path).expect("the file opens");
@@ -790,8 +1026,13 @@ mod tests {
         gone.recv().expect("the other is about to open the file");
         let hold = Duration::from_millis(300);
         std::thread::sleep(hold);
-        work.execute_batch("ALTER TABLE thread ADD COLUMN parse_sha256 TEXT")
-            .expect("the other lays it out");
+        work.execute_batch(
+            "ALTER TABLE thread ADD COLUMN parse_sha256 TEXT;
+             ALTER TABLE checked RENAME TO checked_legacy;",
+        )
+        .expect("the other migrates old tables");
+        work.execute_batch(TABLES)
+            .expect("the other creates v3 tables");
         work.pragma_update(None, "user_version", LAYOUT)
             .expect("the other says so");
         work.commit().expect("the other is done");

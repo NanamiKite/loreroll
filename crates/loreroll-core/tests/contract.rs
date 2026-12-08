@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use loreroll_core::model::{
-    Anchor, AnchorConfidence, AnchorReason, AnchoredComment, AnchoredThread, DiffFile, DiffLine,
-    FileStatus, Hunk, LineKind, LoreLocator, MessageSection, MsgId, PatchFallback, PatchLine,
-    PatchSnapshot, SeriesSnapshot, ThreadOrigin, Trailer,
+    Anchor, AnchorConfidence, AnchorReason, AnchoredComment, AnchoredThread, CommentKey, DiffFile,
+    DiffLine, FileStatus, Hunk, LineKind, LoreLocator, MessageSection, MsgId, PatchFallback,
+    PatchLine, PatchSnapshot, SeriesSnapshot, ThreadOrigin, Trailer,
 };
 
 const GOLDEN: &str = r#"{
@@ -91,6 +91,8 @@ const GOLDEN: &str = r#"{
   "comments": [
     {
       "msgid": "87r1@example.org",
+      "segment": 0,
+      "comment_key": "87r1@example.org#0000000000000000#0",
       "in_reply_to": "20261201120000.1234-2-dev@example.org",
       "author": "Rev <rev@example.org>",
       "date": 1798790000,
@@ -110,6 +112,8 @@ const GOLDEN: &str = r#"{
     },
     {
       "msgid": "87r3@example.org",
+      "segment": 0,
+      "comment_key": "87r3@example.org#0000000000000000#0",
       "in_reply_to": "20261201120000.1234-2-dev@example.org",
       "author": "Rev <rev@example.org>",
       "date": 1798790100,
@@ -128,6 +132,8 @@ const GOLDEN: &str = r#"{
     },
     {
       "msgid": "87r0@example.org",
+      "segment": 0,
+      "comment_key": "87r0@example.org#0000000000000000#0",
       "in_reply_to": "20261201120000.1234-1-dev@example.org",
       "author": "Rev <rev@example.org>",
       "date": null,
@@ -164,6 +170,8 @@ fn comment(
 ) -> AnchoredComment {
     AnchoredComment {
         msgid: MsgId::new(msgid),
+        segment: 0,
+        comment_key: CommentKey::new(format!("{msgid}#0000000000000000#0")),
         in_reply_to: in_reply_to.map(MsgId::new),
         author: Arc::from("Rev <rev@example.org>"),
         date,

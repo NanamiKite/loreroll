@@ -747,6 +747,72 @@ fn the_workbench_shows_the_review_of_what_a_series_sent_and_keeps_what_is_ticked
     );
 }
 
+#[test]
+fn ticking_one_segment_of_a_multi_comment_mail_in_the_pty_leaves_siblings_unticked_and_matches_status_json()
+ {
+    let archive = Archive::start(Answer::Thread {
+        body: gzipped(&mbox::multi_comment_thread(
+            "Handle EPROBE_DEFER here.",
+            "Log the error before returning.",
+        )),
+        etag: "\"v1\"",
+    });
+    let repo = repository::repo(repository::COVER_SENT, true);
+    let home = tempfile::tempdir().expect("a home");
+    let home = home.path().to_str().expect("text");
+    let surroundings = surroundings(&archive.base_url, home);
+    let surroundings = surroundings
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect::<Vec<_>>();
+    let mut session = Session::in_dir(repo.path(), &surroundings);
+    assert!(
+        session.shows("EPROBE_DEFER"),
+        "both inline comments appear on screen:\n{}",
+        screen(&session)
+    );
+    // Step to the second comment (segment 1) in the same mail and tick only that segment.
+    session.press(b"n");
+    session.press(b"n");
+    session.press(b"x");
+    assert!(
+        session.shows_all(&["[ ]", "[x]", "1 ticked"]),
+        "one sibling stays [ ] while the ticked segment shows [x] and 1 ticked:\n{}",
+        screen(&session)
+    );
+    session.press(b"q");
+    let ended = session.end(LEAVES_THE_SCREEN);
+    assert_eq!(ended.code, 0);
+    assert!(ended.terminal_is_as_it_was);
+
+    // `status --json` matches the PTY state: 2 items sharing msgid r1@example.org, only segment 1 ticked.
+    let status = Command::new(EXE)
+        .current_dir(repo.path())
+        .env_clear()
+        .env("PATH", std::env::var("PATH").expect("a path"))
+        .envs(surroundings)
+        .args(["status", "--json"])
+        .output()
+        .expect("the status is told");
+    assert!(status.status.success(), "{:?}", status.stderr);
+    let status: serde_json::Value =
+        serde_json::from_slice(&status.stdout).expect("stdout is one JSON document");
+    let review = &status["series"][0]["review"];
+    assert_eq!(review["comments"].as_u64(), Some(2), "{status}");
+    assert_eq!(review["ticked"].as_u64(), Some(1), "{status}");
+    let items = review["items"].as_array().expect("review items array");
+    assert_eq!(items.len(), 2, "{status}");
+    assert_eq!(items[0]["msgid"].as_str(), Some("r1@example.org"));
+    assert_eq!(items[1]["msgid"].as_str(), Some("r1@example.org"));
+    assert_eq!(items[0]["segment"].as_u64(), Some(0));
+    assert_eq!(items[1]["segment"].as_u64(), Some(1));
+    assert_eq!(items[0]["ticked"].as_bool(), Some(false));
+    assert_eq!(items[1]["ticked"].as_bool(), Some(true));
+    assert_ne!(items[0]["comment_key"], items[1]["comment_key"]);
+    assert!(items[0]["place"].is_object() && items[1]["place"].is_object());
+    assert!(items[0]["outdated"].is_null() && items[1]["outdated"].is_null());
+}
+
 /// The trailer the review of v1 collected.
 const REVIEWED: &str = "Reviewed-by: Rev <rev@example.org>";
 

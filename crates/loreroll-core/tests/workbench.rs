@@ -17,7 +17,7 @@ use loreroll_core::Error;
 use loreroll_core::git::TRACKING;
 use loreroll_core::local;
 use loreroll_core::lore::{Cache, LoreClient, Revalidate};
-use loreroll_core::model::{AnchorConfidence, AnchorReason, AnchorTarget, LineKind, MsgId};
+use loreroll_core::model::{AnchorConfidence, AnchorReason, AnchorTarget, LineKind, ThreadOrigin};
 use loreroll_core::project::{Outdated, PatchPlace, Place, Placed};
 use loreroll_core::review::{self, Sources};
 use loreroll_core::store::Store;
@@ -168,7 +168,17 @@ fn the_review_of_the_version_sent_is_placed_on_the_branch() -> Result<(), Error>
     let workspace = local::find(&git)?;
     let series = &workspace.series[0];
     assert_eq!(series.versions(), [1]);
-    store.set_ticked(series.key(), 1, &MsgId::new(COMMENT), true)?;
+    let initial = review(&repo, &base, Some(&store), 1)?;
+    let first_comment = &initial.thread.comments[0];
+    assert_eq!(first_comment.msgid.as_str(), COMMENT);
+    store.set_ticked(
+        series.key(),
+        1,
+        &first_comment.comment_key,
+        &first_comment.msgid,
+        std::slice::from_ref(&first_comment.comment_key),
+        true,
+    )?;
 
     let review = review(&repo, &base, Some(&store), 1)?;
     assert_eq!(
@@ -242,6 +252,138 @@ fn the_review_of_the_version_sent_is_placed_on_the_branch() -> Result<(), Error>
         ),
         (1, PATCH, 1, 1, 0, 0)
     );
+    Ok(())
+}
+
+#[test]
+fn comment_keys_survive_preamble_insertion_and_removal_without_shifting_ticks() -> Result<(), Error>
+{
+    use loreroll_core::anchor::anchor_thread;
+    use loreroll_core::mail::parse_mbox;
+    use loreroll_core::series::Thread;
+
+    let patch = mail(
+        &[
+            ("From", "Dev <dev@example.org>"),
+            ("Subject", "[PATCH] probe: check the return value"),
+            ("Date", "Thu, 01 Jan 1970 00:02:03 +0000"),
+            ("Message-ID", "<p1@example.org>"),
+        ],
+        &text(&[
+            "Check what frob_enable() returns.",
+            "---",
+            " a.c | 4 +++-",
+            "diff --git a/a.c b/a.c",
+            "--- a/a.c",
+            "+++ b/a.c",
+            "@@ -1,2 +1,5 @@",
+            "+\tint ret = frob_enable(f);",
+            "+\tif (ret)",
+            "+\t\treturn ret;",
+            " \treturn 0;",
+            " }",
+        ]),
+    );
+    let build = |reply_lines: &[&str]| {
+        let raw = mbox(&[
+            patch.clone(),
+            mail(
+                &[
+                    ("From", "Rev <rev@example.org>"),
+                    ("Subject", "Re: [PATCH] probe: check the return value"),
+                    ("Date", "Thu, 01 Jan 1970 00:03:00 +0000"),
+                    ("Message-ID", "<r-multi@example.org>"),
+                    ("In-Reply-To", "<p1@example.org>"),
+                ],
+                &text(reply_lines),
+            ),
+        ]);
+        let parsed = parse_mbox(raw.as_bytes()).expect("mbox parses");
+        let thread = Thread::new(parsed).expect("thread builds");
+        anchor_thread(&thread, ThreadOrigin::Stdin)
+    };
+
+    // Baseline: two real inline comments (segments 0 and 1).
+    let base = build(&[
+        "On Thu, Jan 01, 1970 at 12:02:03AM, Dev wrote:",
+        "> +\tint ret = frob_enable(f);",
+        "Handle -EPROBE_DEFER here.",
+        "",
+        "> +\t\treturn ret;",
+        "Also log the error before returning.",
+    ]);
+    assert_eq!(base.comments.len(), 2);
+    assert_eq!((base.comments[0].segment, base.comments[1].segment), (0, 1));
+    assert_ne!(base.comments[0].comment_key, base.comments[1].comment_key);
+
+    // Persist tick on the second real comment only.
+    let state = tempfile::tempdir().expect("state dir");
+    let store = Store::open(state.path())?;
+    let siblings = vec![
+        base.comments[0].comment_key.clone(),
+        base.comments[1].comment_key.clone(),
+    ];
+    store.set_ticked(
+        "series-key",
+        1,
+        &base.comments[1].comment_key,
+        &base.comments[1].msgid,
+        &siblings,
+        true,
+    )?;
+
+    // Insert a preamble paragraph before the quoted inline comments so their segment ordinals
+    // shift from (0, 1) to (1, 2), and append a signature.
+    let shifted = build(&[
+        "Hi Dev, quick note before the inline review.",
+        "",
+        "On Thu, Jan 01, 1970 at 12:02:03AM, Dev wrote:",
+        "> +\tint ret = frob_enable(f);",
+        "Handle -EPROBE_DEFER here.",
+        "",
+        "> +\t\treturn ret;",
+        "Also log the error before returning.",
+        "-- ",
+        "Rev",
+    ]);
+    assert_eq!(shifted.comments.len(), 3);
+    assert_eq!(
+        (
+            shifted.comments[0].segment,
+            shifted.comments[1].segment,
+            shifted.comments[2].segment,
+        ),
+        (0, 1, 2)
+    );
+    assert_eq!(
+        shifted.comments[1].comment_key,
+        base.comments[0].comment_key
+    );
+    assert_eq!(
+        shifted.comments[2].comment_key,
+        base.comments[1].comment_key
+    );
+
+    // Reopen Store: tick stays strictly attached to the second real comment despite ordinal shift.
+    drop(store);
+    let reopened = Store::open(state.path())?;
+    let ticks = reopened.ticked("series-key", 1)?;
+    assert!(!ticks.contains(&shifted.comments[0].comment_key, &shifted.comments[0].msgid));
+    assert!(!ticks.contains(&shifted.comments[1].comment_key, &shifted.comments[1].msgid));
+    assert!(ticks.contains(&shifted.comments[2].comment_key, &shifted.comments[2].msgid));
+
+    // Identical repeated quote+prose in the same mail gets distinct occurrence suffixes (#0, #1).
+    let dup = build(&[
+        "> \treturn 0;",
+        "Nit: drop this.",
+        "",
+        "> \treturn 0;",
+        "Nit: drop this.",
+    ]);
+    assert_eq!(dup.comments.len(), 2);
+    assert_ne!(dup.comments[0].comment_key, dup.comments[1].comment_key);
+    assert!(dup.comments[0].comment_key.as_str().ends_with("#0"));
+    assert!(dup.comments[1].comment_key.as_str().ends_with("#1"));
     Ok(())
 }
 

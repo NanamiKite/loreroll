@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{DiffLineId, LoreLocator, MessageSection, MsgId, SeriesSnapshot, ThreadOrigin};
+use super::{
+    CommentKey, DiffLineId, LoreLocator, MessageSection, MsgId, SeriesSnapshot, ThreadOrigin,
+};
 
 /// A patch thread with every review reply anchored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +33,11 @@ impl AnchoredThread {
 pub struct AnchoredComment {
     /// Mail carrying the comment.
     pub msgid: MsgId,
+    /// 0-based segment ordinal within this mail, in top-to-bottom order.
+    pub segment: usize,
+    /// Stable identity for this comment segment across anchor/projection changes and shifts
+    /// caused by unrelated segments in the same mail.
+    pub comment_key: CommentKey,
     pub in_reply_to: Option<MsgId>,
     pub author: Arc<str>,
     /// `Date` header as unix seconds; absent when it does not parse.

@@ -10,11 +10,13 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
+
 use crate::diff::{is_diff_meta, quoted_file, quoted_files, quoted_hunk};
-use crate::mail::{BodyLine, Mail};
+use crate::mail::{BodyLine, Mail, clean_msgid};
 use crate::model::{
-    Anchor, AnchorTarget, AnchoredComment, AnchoredThread, DiffLineId, LineKind, MessageSection,
-    MsgId, PatchFallback, PatchLine, SeriesSnapshot, ThreadOrigin, Trailer,
+    Anchor, AnchorTarget, AnchoredComment, AnchoredThread, CommentKey, DiffLineId, LineKind,
+    MessageSection, MsgId, PatchFallback, PatchLine, SeriesSnapshot, ThreadOrigin, Trailer,
 };
 use crate::series::{Binding, Subject, Thread, parse_subject};
 use crate::text;
@@ -334,6 +336,39 @@ struct Lock {
     hunk: Option<(u32, u32, u32, u32)>,
 }
 
+/// Content-addressed digest of one comment segment's normalized prose and quoted context.
+/// Deliberately excludes anchor/projection placement and segment ordinal so ticking survives
+/// anchor-engine upgrades and unrelated preamble/signature cleanup in the same mail.
+fn comment_digest(quoted: &[String], body: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"loreroll-comment-v1\0");
+    hasher.update(text::normalize(body).as_bytes());
+    hasher.update(b"\0");
+    let mut first = true;
+    for raw in quoted {
+        let raw = raw.trim_end();
+        if text::is_attribution(raw) || text::is_header(raw) || is_diff_meta(raw) {
+            continue;
+        }
+        let norm = text::normalize(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        if !first {
+            hasher.update(b"\n");
+        }
+        first = false;
+        hasher.update(norm.as_bytes());
+    }
+    let bytes = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &bytes[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 fn read_quote(quoted: &[String]) -> (Vec<QuoteLine>, Vec<(usize, Lock)>) {
     let mut lines = Vec::with_capacity(quoted.len());
     let mut headers = Vec::new();
@@ -480,6 +515,8 @@ impl Review<'_> {
         let mut state = MailState::default();
         let mut quoted: Vec<String> = Vec::new();
         let mut own = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let clean_id = clean_msgid(mail.msgid.as_str()).unwrap_or_else(|| mail.msgid.clone());
         for (n, segment) in segments.into_iter().enumerate() {
             quoted.extend(segment.quoted);
             let mut run = segment.run;
@@ -506,15 +543,24 @@ impl Review<'_> {
             } else {
                 self.place(&quoted, binding, &ancestors, &mut state)
             };
+            let body = comment_text(&run);
+            let segment_no = own.len();
+            let digest = comment_digest(&quoted, &body);
+            let occ = seen.entry(digest.clone()).or_insert(0);
+            let occurrence = *occ;
+            *occ += 1;
+            let comment_key = CommentKey::new(format!("{clean_id}#{digest}#{occurrence}"));
             own.push(self.comments.len());
-            self.texts.push(as_quoted(&comment_text(&run)));
+            self.texts.push(as_quoted(&body));
             self.comments.push(AnchoredComment {
                 msgid: mail.msgid.clone(),
+                segment: segment_no,
+                comment_key,
                 in_reply_to: mail.in_reply_to.clone(),
                 author: mail.from.clone(),
                 date: mail.date,
                 anchor,
-                text: comment_text(&run),
+                text: body,
             });
             quoted.clear();
         }

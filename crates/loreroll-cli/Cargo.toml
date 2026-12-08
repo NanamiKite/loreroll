@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Terminal workbench for patch series archived on public-inbox"
 
 [[bin]]
@@ -28,3 +29,36 @@ tempfile = "3"
 
 [lints]
 workspace = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/loreroll-v{ version }-{ target }.tar.gz"
+bin-dir = "loreroll-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.generate-rpm]
+name = "loreroll"
+assets = [
+  { source = "target/release/loreroll", dest = "/usr/bin/loreroll", mode = "755" },
+  { source = "LICENSE", dest = "/usr/share/licenses/loreroll/LICENSE", mode = "644" },
+  { source = "README.md", dest = "/usr/share/doc/loreroll/README.md", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+git = "*"
+b4 = "*"
+
+[package.metadata.generate-rpm.recommends]
+git-filter-repo = "*"
+[package.metadata.deb]
+name = "loreroll"
+maintainer = "NanamiKite"
+copyright = "2026, NanamiKite"
+license-file = ["../../LICENSE", "0"]
+depends = "$auto, git, b4"
+recommends = "git-filter-repo"
+section = "devel"
+priority = "optional"
+assets = [
+  ["target/release/loreroll", "usr/bin/", "755"],
+  ["../../README.md", "usr/share/doc/loreroll/README.md", "644"],
+]

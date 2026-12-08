@@ -1,0 +1,99 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            linux_pkg: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            linux_pkg: true
+          - os: macos-14
+            target: aarch64-apple-darwin
+            linux_pkg: false
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked -p loreroll-cli
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          VERSION=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="loreroll-cli"))')
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            TAG="v${VERSION}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Package tarball
+        shell: bash
+        run: |
+          mkdir -p dist
+          STAGE="loreroll-${{ steps.meta.outputs.tag }}-${{ matrix.target }}"
+          mkdir -p "dist/${STAGE}"
+          cp target/release/loreroll LICENSE README.md "dist/${STAGE}/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+      - name: Install Linux packagers
+        if: matrix.linux_pkg
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-generate-rpm,cargo-deb
+      - name: Build RPM and DEB packages
+        if: matrix.linux_pkg
+        shell: bash
+        run: |
+          cargo generate-rpm -p crates/loreroll-cli
+          cp target/generate-rpm/*.rpm dist/
+          cargo deb -p loreroll-cli --no-build
+          cp target/debian/*.deb dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

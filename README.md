@@ -44,9 +44,20 @@ Plain-text output from `loreroll open -` on a single-patch thread (diff line num
 
 ## Install
 
-Requires `git`, [`b4`](https://b4.docs.kernel.org/), and Rust `1.98` or newer (`mail-parser` sets the minimum Rust version). Applying collected trailers or rewriting cover letters also requires `git-filter-repo`, as `b4` does.
+Requires `git` and [`b4`](https://b4.docs.kernel.org/). Applying collected trailers or rewriting cover letters also requires `git-filter-repo`, as `b4` does.
 
-Install from source with Cargo:
+**Prebuilt binaries** (published on [GitHub Releases](https://github.com/NanamiKite/loreroll/releases) for Linux `x86_64` / `aarch64` and macOS `aarch64`):
+
+```sh
+# Cross-platform via cargo-binstall or mise
+cargo binstall --git https://github.com/NanamiKite/loreroll loreroll-cli
+mise use -g github:NanamiKite/loreroll
+
+# Fedora / RHEL (.rpm) or Debian / Ubuntu (.deb) from a release tag
+sudo dnf install https://github.com/NanamiKite/loreroll/releases/download/<tag>/loreroll-<version>-1.x86_64.rpm
+```
+
+**From source** (requires Rust `1.98` or newer; `mail-parser` sets the floor):
 
 ```sh
 cargo install --git https://github.com/NanamiKite/loreroll

@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
 use loreroll_core::Error;
@@ -36,7 +36,7 @@ use loreroll_core::model::{
 };
 use loreroll_core::preflight::{self, Fix};
 use loreroll_core::review::{self, Mailbox, Sources};
-use loreroll_core::send::{self, Sign, Standing, Whom};
+use loreroll_core::send::{self, Sign};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::execute;
@@ -44,7 +44,7 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
@@ -54,24 +54,18 @@ use signal_hook::iterator::Signals;
 
 use crate::{Failure, report};
 use bench::{Bench, Page, Read};
-use flight::{Flight, Tab, Whole, Written};
+use flight::{Flight, Tab, Written};
 use render::{Sheet, row_lines};
 use view::View;
 
-/// Whether a step is running before the person — an editor, or b4 asking before anything
-/// leaves. A break typed then is the step's: it was typed to the step, and it ends nothing
-/// here.
+/// Whether a step is running before the person — an editor. A break typed then is the
+/// editor's: it was typed to the editor, and it ends nothing here.
 static WITH_THE_PERSON: AtomicBool = AtomicBool::new(false);
 
 /// How long a look for a key waits while a worker has news to bring.
 const POLL: Duration = Duration::from_millis(50);
 /// The same once nothing is waited for.
 const IDLE_POLL: Duration = Duration::from_millis(500);
-
-/// How long a box that asks whether anything goes out is given to be read before a key is
-/// answered: what was typed ahead of it may still be on its way, and a yes is to answer
-/// what is seen, and not what was typed before it was.
-const LOOK_FIRST: Duration = Duration::from_millis(400);
 
 thread_local! {
     /// Whether this is the thread the terminal was taken on. Only that one gives it back.
@@ -237,23 +231,9 @@ fn shown(
     rx: &Receiver<Message>,
     app: &mut App,
 ) -> Result<Outcome, Failure> {
-    // Whether the box that asks whether anything goes out came anew — it is to be read first
-    // once drawn —, and until when it is left alone.
-    let mut asking = false;
-    let mut look_first_until = None;
     loop {
         let waiting = app.is_waiting();
         let drawn = terminal.draw(|frame| draw(frame, app));
-        // A key that brought another mode ended the answering of what was read with it, and
-        // the mode is drawn before a key more is answered: none answers to a screen the reader
-        // has not seen. Of a box that asks, what was typed ahead is dropped once it is drawn,
-        // and what comes in the next moment with it — it may have been on its way: a yes is
-        // said to what is seen.
-        if asking {
-            keys.drop_typed_ahead();
-            look_first_until = Some(Instant::now() + LOOK_FIRST);
-            asking = false;
-        }
         let came = keys.came(if waiting { POLL } else { IDLE_POLL });
         // What could not be drawn on a terminal that went is no failure to tell of.
         if !matches!(came, Came::Gone) {
@@ -263,16 +243,13 @@ fn shown(
         // says so.
         let ended = match came {
             Came::Gone => Some(Outcome::Signal(SIGHUP)),
-            Came::Said => match answered(app, keys, &mut look_first_until)? {
+            Came::Said => match answered(app, keys)? {
                 Turn::Ended(outcome) => Some(outcome),
                 Turn::Runs(before) => {
                     before_the_person(terminal, keys, app, before)?;
                     None
                 }
-                Turn::Drawn { asking: asks } => {
-                    asking = asks;
-                    None
-                }
+                Turn::Drawn => None,
                 Turn::GoesOn => None,
             },
             Came::Nothing => None,
@@ -287,16 +264,10 @@ fn shown(
 }
 
 /// Answers what crossterm reads of the terminal until a key brings another mode, or nothing
-/// is left: one read holds many keys, a paste. While `look_first_until` no key is answered,
-/// what was typed ahead of the page being dropped — and a key that comes meanwhile keeps it
-/// so, as a key held does. What comes back is what the keys came to: nothing the loop has to
-/// see to, the session ending — on a key, or on the terminal going —, or a step to run
-/// before the person first.
-fn answered(
-    app: &mut App,
-    keys: &Keys,
-    look_first_until: &mut Option<Instant>,
-) -> Result<Turn, Failure> {
+/// is left: one read holds many keys, a paste. What comes back is what the keys came to:
+/// nothing the loop has to see to, the session ending — on a key, or on the terminal going
+/// —, or a step to run before the person first.
+fn answered(app: &mut App, keys: &Keys) -> Result<Turn, Failure> {
     // The terminal is looked at once more before crossterm is asked each time: it may go
     // between the waiting and the asking, and crossterm would go round on it without end.
     // What is left of that is the moment between the looking and crossterm's reading.
@@ -305,15 +276,6 @@ fn answered(
             continue;
         };
         if key.kind == KeyEventKind::Release {
-            continue;
-        }
-        // A key read while the box is given to be read first is dropped with what was typed
-        // ahead of it: it may have been on its way then. One that keeps coming is held, and
-        // the box is read for as long as it comes.
-        if let Some(until) = *look_first_until
-            && Instant::now() < until
-        {
-            *look_first_until = Some(Instant::now() + LOOK_FIRST);
             continue;
         }
         let was = app.input();
@@ -325,11 +287,8 @@ fn answered(
         // A key that brought another mode ends the answering: the page is drawn for
         // that mode before any key more is answered, so that no key is answered by a
         // mode the reader has not seen.
-        let now = app.input();
-        if now != was {
-            return Ok(Turn::Drawn {
-                asking: now.asks_anew(was),
-            });
+        if app.input() != was {
+            return Ok(Turn::Drawn);
         }
     }
     // The same of a terminal that went while its keys were answered.
@@ -347,18 +306,14 @@ enum Turn {
     Ended(Outcome),
     /// A step is to run where the person sees it before the page is drawn again.
     Runs(Before),
-    /// A key brought another mode, and the page is to be drawn for it first. `asking`: that
-    /// mode asks whether anything goes out — the box was entered, or came to its second yes
-    /// —, and is to be read before a key of its own is answered.
-    Drawn {
-        asking: bool,
-    },
+    /// A key brought another mode, and the page is to be drawn for it first.
+    Drawn,
 }
 
-/// Runs the step where the person sees it — an editor, or b4 asking before anything leaves —
-/// and goes on with what follows it before the page is shown again: the terminal is the
-/// person's for as long as the step runs, and what follows it must not be cut short by a
-/// signal that landed meanwhile, which is read only once the page is back.
+/// Runs the step where the person sees it — an editor — and goes on with what follows it
+/// before the page is shown again: the terminal is the person's for as long as the step runs,
+/// and what follows it must not be cut short by a signal that landed meanwhile, which is read
+/// only once the page is back.
 fn before_the_person(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     keys: &Keys,
@@ -376,46 +331,10 @@ fn before_the_person(
         Some(tty) => Stdio::from(tty.try_clone()?),
         None => Stdio::inherit(),
     };
-    let answer = match &before.hand {
-        Hand::Editor => action::in_person(&before.step, &before.env, stdin),
-        Hand::Send { branch } => {
-            let mut said = io::stdout().lock();
-            let _ = writeln!(
-                said,
-                "\nloreroll hands {branch} over to b4, which runs:\n  {}\nb4 is asking below · Ctrl-C belongs to b4",
-                before.step.shown()
-            );
-            let _ = said.flush();
-            drop(said);
-            // What is typed ahead is no answer to the question b4 asks: what the terminal
-            // holds of it is dropped, and b4 reads what is said from here on.
-            keys.drop_what_came();
-            if let Err(why) = stands_still(app) {
-                let mut said = io::stdout().lock();
-                let _ = writeln!(said, "loreroll sends nothing: {why}");
-                let _ = said.flush();
-                drop(said);
-                app.after = None;
-                WITH_THE_PERSON.store(false, Ordering::Relaxed);
-                return back_on_the_page(terminal, keys);
-            }
-            action::send(&before.step, &before.env, stdin)
-        }
-    };
+    let answer = action::in_person(&before.step, &before.env, stdin);
     WITH_THE_PERSON.store(false, Ordering::Relaxed);
     app.came_back(before, answer);
     back_on_the_page(terminal, keys)
-}
-
-/// Looks, where b4 is to be started, once more that what was looked over stands for the
-/// series as the repository holds it now. `Err` says why nothing is sent, and has the
-/// messages written out again.
-fn stands_still(app: &mut App) -> Result<(), String> {
-    let stood = app.stands();
-    if let Err(why) = &stood {
-        app.write_out_again(why.clone());
-    }
-    stood
 }
 
 /// Takes the terminal back for the page once what ran before the person ended: the screen
@@ -583,12 +502,6 @@ impl Keys {
         {
         }
     }
-
-    /// Drops what the terminal holds that was not read yet: typed ahead of what comes to have
-    /// the terminal, it is no answer to it.
-    fn drop_what_came(&self) {
-        let _ = rustix::termios::tcflush(self.terminal(), rustix::termios::QueueSelector::IFlush);
-    }
 }
 
 /// What the worker and the thread that ends the session share about the trailers: the room
@@ -697,9 +610,8 @@ struct Carried {
 /// What b4 wrote instead of sending, as the worker brings it in.
 struct Wrote {
     branch: String,
-    /// Where the series stood while b4 was asked, with the messages, or why b4 wrote none:
-    /// what was written out stands for that one alone.
-    answer: Result<(Standing, Written), String>,
+    /// The messages, or why b4 wrote none.
+    answer: Result<Written, String>,
 }
 
 /// What b4 is asked to do with the cover letter.
@@ -899,14 +811,7 @@ impl Job {
                 answer: tried("what would go out", || {
                     let git = Git::at(&dir).map_err(in_words)?;
                     let preview = send::preview(&git, &series, sign)?;
-                    let mut messages = Vec::with_capacity(preview.messages().len());
-                    for (at, of) in preview.messages().iter().enumerate() {
-                        messages.push(Whole {
-                            of: of.clone(),
-                            text: preview.text(at).map_err(in_words)?.unwrap_or_default(),
-                        });
-                    }
-                    Ok::<_, Refusal>((preview.stood().clone(), Written { messages }))
+                    Written::of(&preview).map_err(in_words)
                 }),
             })),
         };
@@ -1272,8 +1177,8 @@ impl App {
     }
 
     /// What answers the keys now: the commands shown over everything, else what is under
-    /// them. While they are shown no key goes on to what is under them — a box asking
-    /// whether anything goes out included: the keys answered are theirs alone.
+    /// them. While they are shown no key goes on to what is under them: the keys answered are
+    /// theirs alone.
     fn input(&self) -> Input {
         if self.palette.is_some() {
             Input::Palette
@@ -1289,12 +1194,6 @@ impl App {
             return Input::Trailers;
         }
         if let Some(flight) = &self.flight {
-            if let Some(confirm) = &flight.confirm {
-                return Input::Confirm {
-                    again: confirm.again,
-                    whom: confirm.whom,
-                };
-            }
             if flight.is_opened() {
                 return Input::Message;
             }
@@ -1310,7 +1209,6 @@ impl App {
             Input::Page => page_keys(self.is_bench(), self.is_archived()),
             Input::Panel { tab } => panel_keys(tab),
             Input::Message => message_keys(),
-            Input::Confirm { again, whom } => confirm_keys(again, whom),
             Input::Trailers => trailer_keys(
                 self.offer
                     .as_ref()
@@ -1509,15 +1407,6 @@ impl App {
         } else if let Some(series) = shown
             && let Some(flight) = &mut self.flight
         {
-            // What was written out stood for the series as the repository held it when b4 was
-            // asked: taken in again as another one, it stands for nothing, and is asked for
-            // again where the tab is entered.
-            if flight.is_written_out()
-                && let Ok(git) = Git::at(bench.root())
-                && flight.stands(&git).is_err()
-            {
-                flight.stale();
-            }
             flight.adopt(series);
         }
         self.enter();
@@ -2042,75 +1931,15 @@ impl App {
         self.write_out();
     }
 
-    /// Whether the messages b4 wrote out stand for the series shown as the repository holds it
-    /// now, as what says so of a send from the command line: the series at the same commit, in
-    /// the work tree with it checked out still, without changes not committed. `Err` says why
-    /// not, or why it could not be told.
-    fn stands(&self) -> Result<(), String> {
-        let (dir, _) = self
-            .held()
-            .ok_or_else(|| String::from("no series is held to send"))?;
-        let flight = self
-            .flight
-            .as_ref()
-            .ok_or_else(|| String::from("no series is held to send"))?;
-        flight.stands(&Git::at(&dir).map_err(|error| error.to_string())?)
-    }
-
-    /// Has the messages written out again, for the series as the repository holds it now,
-    /// saying why over the tab: nothing goes out that was not looked over.
-    fn write_out_again(&mut self, why: String) {
-        self.says(format!(
-            "{why}: they are written out again before anything is asked."
-        ));
-        if let Some(flight) = &mut self.flight {
-            flight.stale();
-        }
-        self.write_out();
-    }
-
-    /// Whether sending can be asked about: b4 wrote the messages out, and is asked of nothing
-    /// else. Nothing is sent that was not written out and looked over first. `Err` says why
-    /// not.
-    fn send_askable(&self) -> Result<(), String> {
+    /// Whether there is a command to copy: b4 wrote the messages out. `Err` says why not.
+    fn written_out(&self) -> Result<(), String> {
         self.idle()?;
         if self.flight.as_ref().is_some_and(Flight::is_written_out) {
             Ok(())
         } else {
             Err(String::from(
-                "b4 has not written the messages out, and nothing is sent unseen: r asks b4 again.",
+                "b4 has not written the messages out: r asks b4.",
             ))
-        }
-    }
-
-    /// Asks, over the tab, whether what would go out goes out.
-    fn ask_to_send(&mut self) {
-        let Some((_, series, sign)) = self.held().and_then(|(dir, series)| {
-            self.flight
-                .as_ref()
-                .map(|flight| (dir, series, flight.sign()))
-        }) else {
-            return;
-        };
-        // The messages were looked over for one series, and go out for it alone: one the
-        // repository holds otherwise now has them written out again first.
-        if let Err(why) = self.stands() {
-            self.write_out_again(why);
-            return;
-        }
-        let steps = (
-            send::step(&series, Whom::Myself, sign),
-            send::step(&series, Whom::Everyone, sign),
-        );
-        let (to_myself, to_everyone) = match steps {
-            (Ok(to_myself), Ok(to_everyone)) => (to_myself, to_everyone),
-            (Err(why), _) | (_, Err(why)) => {
-                self.says(why.to_string());
-                return;
-            }
-        };
-        if let Some(flight) = &mut self.flight {
-            flight.ask_to_send(to_myself, to_everyone);
         }
     }
 
@@ -2157,11 +1986,7 @@ impl App {
             Ok((fix, env)) => {
                 let open = fix.open.clone();
                 self.after = Some(After::Fix(Box::new(fix)));
-                Action::Before(Before {
-                    step: open,
-                    env,
-                    hand: Hand::Editor,
-                })
+                Action::Before(Before { step: open, env })
             }
             Err(why) => {
                 self.says(why);
@@ -2178,11 +2003,7 @@ impl App {
         match letter_opened(&dir, &series) {
             Ok((step, env)) => {
                 self.after = Some(After::Letter);
-                Action::Before(Before {
-                    step,
-                    env,
-                    hand: Hand::Editor,
-                })
+                Action::Before(Before { step, env })
             }
             Err(why) => {
                 self.says(why);
@@ -2208,20 +2029,6 @@ impl App {
                     flight.remark = Some(match answer {
                         Ok(()) => String::from("the cover letter is as the editor left it."),
                         Err(why) => why,
-                    });
-                }
-            }
-            Some(After::Sent { whom }) => {
-                // b4 tags the version it sent: what the branch says is read again.
-                self.read_again();
-                if let Some(flight) = &mut self.flight {
-                    flight.stale();
-                    flight.remark = Some(match (&answer, whom) {
-                        (Ok(()), Whom::Myself) => String::from("b4 sent the series to you alone."),
-                        (Ok(()), Whom::Everyone) => {
-                            String::from("b4 sent the series to everyone it is addressed to.")
-                        }
-                        (Err(why), _) => why.clone(),
                     });
                 }
             }
@@ -2286,7 +2093,7 @@ impl App {
 enum Action {
     None,
     Quit,
-    /// A step is to run where the person sees it, an editor or b4 asking before it sends.
+    /// A step is to run where the person sees it: an editor.
     Before(Before),
 }
 
@@ -2296,18 +2103,6 @@ struct Before {
     step: ActionStep,
     /// What every program run for the repository finds in its environment.
     env: BTreeMap<OsString, OsString>,
-    /// Who has the terminal, and for what.
-    hand: Hand,
-}
-
-/// Who the terminal is handed to before the page is shown again.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Hand {
-    /// An editor, on a patch or on the cover letter.
-    Editor,
-    /// b4, to send the series on `branch`: it asks once more itself, and what it sends
-    /// cannot be taken back.
-    Send { branch: String },
 }
 
 /// What goes on once the step that ran before the person came back.
@@ -2317,8 +2112,6 @@ enum After {
     Fix(Box<Fix>),
     /// The editor was on the cover letter.
     Letter,
-    /// b4 was let to send the series, to `whom`.
-    Sent { whom: Whom },
 }
 
 /// What answers the keys now. The keys answered, what the action bar says of them and what
@@ -2331,47 +2124,11 @@ enum Input {
     Panel { tab: Tab },
     /// A message as b4 wrote it, over the panel.
     Message,
-    /// The box that asks whether anything goes out: for `whom`, and `again` once yes was
-    /// said already.
-    Confirm { again: bool, whom: Whom },
     /// The box of the trailers the review collected.
     Trailers,
     /// The commands of what is under them, over anything: the mark walks them, Enter does
     /// what is under it, and no key goes on to what is under them.
     Palette,
-}
-
-impl Input {
-    /// Whether the box asking whether anything goes out came to ask afresh on the way from
-    /// `was`: entered, or come to its second yes. A mark moved in it is no new question, and
-    /// the commands closing back onto it are not: it asked before they came.
-    fn asks_anew(self, was: Self) -> bool {
-        let second_yes = |input: Self| matches!(input, Self::Confirm { again: true, .. });
-        match (was, self) {
-            (Self::Palette, _) => false,
-            (Self::Confirm { .. }, Self::Confirm { .. }) => !second_yes(was) && second_yes(self),
-            (_, Self::Confirm { .. }) => true,
-            _ => false,
-        }
-    }
-
-    /// How the action bar is written: as a warning where one more yes sends to everyone; to
-    /// be read where the box asks whether anything goes out; as the page's own elsewhere.
-    fn bar_style(self) -> Style {
-        if matches!(
-            self,
-            Self::Confirm {
-                again: true,
-                whom: Whom::Everyone
-            }
-        ) {
-            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
-        } else if matches!(self, Self::Confirm { .. }) {
-            Style::new()
-        } else {
-            Style::new().add_modifier(Modifier::DIM)
-        }
-    }
 }
 
 /// What a key does to the page.
@@ -2452,11 +2209,6 @@ impl Binding {
         }
     }
 
-    /// Named in the action bar as `said` where `said_it` says so.
-    fn said_in_bar(self, said_it: bool, said: &'static str) -> Self {
-        if said_it { self.in_bar(said) } else { self }
-    }
-
     /// Answered only where `ready` says it can be.
     fn when(self, ready: fn(&App, KeyCode) -> Result<(), String>) -> Self {
         Self { ready, ..self }
@@ -2485,17 +2237,12 @@ impl Binding {
             .map_or(KeyCode::Enter, Named::key)
     }
 
-    /// Whether the action bar keeps it where it has no room for all: a yes, a no, a way out,
-    /// and the commands.
+    /// Whether the action bar keeps it where it has no room for all: a yes, a way out, and
+    /// the commands.
     fn keeps(&self) -> bool {
-        [
-            KeyCode::Char('y'),
-            KeyCode::Char('n'),
-            KeyCode::Esc,
-            KeyCode::Char('?'),
-        ]
-        .iter()
-        .any(|key| self.answers(*key))
+        [KeyCode::Char('y'), KeyCode::Esc, KeyCode::Char('?')]
+            .iter()
+            .any(|key| self.answers(*key))
     }
 
     /// The keys as named: those said, and those left out.
@@ -2861,14 +2608,17 @@ fn panel_keys(tab: Tab) -> Vec<Binding> {
             })
             .in_bar("r refresh"),
             Binding::new(
-                "s",
-                "sends: asked first, to you alone under the mark",
-                |app, _| {
-                    app.ask_to_send();
-                    Action::None
-                },
+                "c",
+                "copies the command that sends the series to you alone",
+                copied,
             )
-            .when(|app, _| app.send_askable()),
+            .when(|app, _| app.written_out()),
+            Binding::new(
+                "C",
+                "copies the command that sends the series to everyone it is addressed to",
+                copied,
+            )
+            .when(|app, _| app.written_out()),
             Binding::new("S", "has b4 sign as configured, or not at all", |app, _| {
                 app.not_signing();
                 Action::None
@@ -2916,52 +2666,6 @@ fn message_keys() -> Vec<Binding> {
         })
         .also("p")
         .in_bar("Esc close"),
-    ]
-}
-
-/// The keys of the box that asks whether anything goes out: once yes was said already, the
-/// next yes sends what is under the mark. Named keys alone send nothing; no key is left
-/// that would do what was not said.
-fn confirm_keys(again: bool, whom: Whom) -> Vec<Binding> {
-    vec![
-        Binding::new(
-            "y",
-            if again {
-                "sends what is under the mark"
-            } else {
-                "says yes; said once more, it sends what is under the mark"
-            },
-            said_yes,
-        )
-        .by_key_alone()
-        .in_bar(match (again, whom) {
-            (true, Whom::Myself) => "y send to you alone",
-            (true, Whom::Everyone) => "y send to everyone",
-            (false, _) => "y continue",
-        }),
-        Binding::new(
-            "Tab",
-            "moves the mark: to you alone, or to everyone",
-            |app, _| {
-                with_flight(app, Flight::move_the_mark);
-                Action::None
-            },
-        )
-        .also("Left Right h l")
-        .said_in_bar(!again, "Tab change target"),
-        Binding::new(
-            "c",
-            "copies the command under the mark through the terminal",
-            copied,
-        )
-        .said_in_bar(!again, "c copy command"),
-        Binding::new("Esc n q", "send nothing", send_nothing).in_bar(if again {
-            "n cancel"
-        } else {
-            "Esc cancel"
-        }),
-        Binding::new("j k", "scroll", scrolling),
-        Binding::new("?", "the commands, and what each does now", show_commands),
     ]
 }
 
@@ -3058,7 +2762,7 @@ fn idle(app: &App, _: KeyCode) -> Result<(), String> {
     app.idle()
 }
 
-/// Scrolls what stands over the page: the panel, a message, or the box that asks.
+/// Scrolls what stands over the page: the panel, or a message.
 fn scrolling(app: &mut App, key: KeyCode) -> Action {
     with_flight(app, |flight| {
         flight.scroll(i16::try_from(step(key)).unwrap_or(i16::MAX))
@@ -3076,59 +2780,21 @@ fn asked_again(app: &mut App, _: KeyCode) -> Action {
     Action::None
 }
 
-/// The box that asks whether anything goes out is closed, and nothing goes out.
-fn send_nothing(app: &mut App, _: KeyCode) -> Action {
-    with_flight(app, |flight| flight.confirm = None);
-    Action::None
-}
-
-/// The yes of the box that asks whether anything goes out. The first is noted; the second
-/// runs what is under the mark before the person, where b4 asks once more itself.
-fn said_yes(app: &mut App, _: KeyCode) -> Action {
-    let Some((step, whom)) = app.flight.as_mut().and_then(Flight::said_yes) else {
-        return Action::None;
-    };
-    let Some((dir, series)) = app.held() else {
-        return Action::None;
-    };
-    // What was looked over goes out for the series it was written out for, as the
-    // repository holds it now and from the work tree it had then, and for no other.
-    if let Err(why) = app.stands() {
-        with_flight(app, |flight| flight.confirm = None);
-        app.write_out_again(why);
-        return Action::None;
-    }
-    match Git::at(&dir) {
-        Ok(git) => {
-            app.after = Some(After::Sent { whom });
-            with_flight(app, |flight| flight.confirm = None);
-            Action::Before(Before {
-                step,
-                env: git.environment().clone(),
-                hand: Hand::Send {
-                    branch: series.branch,
-                },
-            })
-        }
-        // Nothing runs without it: the box stays, and says why.
-        Err(error) => {
-            with_flight(app, |flight| flight.remark = Some(error.to_string()));
-            Action::None
-        }
-    }
-}
-
-/// The command under the mark is copied through the terminal, and the box says so.
-fn copied(app: &mut App, _: KeyCode) -> Action {
-    let Some(command) = app.flight.as_ref().and_then(Flight::command_under_the_mark) else {
+/// The command that would send the series is copied through the terminal — to the person
+/// alone on `c`, to everyone on `C` —, and the tab says so of that command. loreroll sends
+/// nothing itself.
+fn copied(app: &mut App, key: KeyCode) -> Action {
+    let to_everyone = key == KeyCode::Char('C');
+    let Some(command) = app
+        .flight
+        .as_ref()
+        .and_then(|flight| flight.command(to_everyone))
+        .map(str::to_owned)
+    else {
         return Action::None;
     };
     copy(&command);
-    with_flight(app, |flight| {
-        flight.remark = Some(format!(
-            "{command}\nis copied, where the terminal keeps what is copied."
-        ))
-    });
+    with_flight(app, |flight| flight.copied = Some(to_everyone));
     Action::None
 }
 /// The lines of the page the reader is looking at, cut to the body's height.
@@ -3206,7 +2872,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
     let actions = render::actions(
         usize::from(frame.area().width),
         &said,
-        app.input().bar_style(),
+        Style::new().add_modifier(Modifier::DIM),
     );
     let [bar, body, status, beneath] = Layout::vertical([
         Constraint::Length(1),
@@ -3388,12 +3054,6 @@ fn commands_of(app: &App) -> String {
         }),
         Input::Panel { tab } => tab.named().to_owned(),
         Input::Message => String::from("a message as b4 wrote it"),
-        Input::Confirm { .. } => format!(
-            "sending {}",
-            app.flight
-                .as_ref()
-                .map_or("", |flight| flight.branch.as_str())
-        ),
         Input::Trailers => app.offer.as_ref().map_or_else(String::new, |offer| {
             format!(
                 "the trailers of the review of {} v{}",
@@ -3504,6 +3164,7 @@ fn copy(text: &str) {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    use super::flight::Whole;
     use super::*;
     use crate::fixture;
     use crate::tui::bench::{review, series};
@@ -3517,34 +3178,6 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
-    }
-
-    #[test]
-    fn the_box_asks_anew_on_being_entered_and_on_its_second_yes_alone() {
-        let first = Input::Confirm {
-            again: false,
-            whom: Whom::Myself,
-        };
-        let moved = Input::Confirm {
-            again: false,
-            whom: Whom::Everyone,
-        };
-        let second = Input::Confirm {
-            again: true,
-            whom: Whom::Myself,
-        };
-        assert!(first.asks_anew(Input::Page));
-        assert!(first.asks_anew(Input::Panel { tab: Tab::Send }));
-        assert!(second.asks_anew(first));
-        assert!(
-            !moved.asks_anew(first),
-            "the mark moving is no new question"
-        );
-        assert!(
-            !first.asks_anew(Input::Palette),
-            "the commands closing back onto the box ask nothing anew"
-        );
-        assert!(!Input::Page.asks_anew(first));
     }
 
     fn pressed(code: KeyCode) -> KeyEvent {
@@ -4525,13 +4158,6 @@ mod tests {
         held
     }
 
-    /// Where the series stands in the repository at `root`: its branch checked out there,
-    /// without changes not committed, as when b4 wrote the messages out.
-    fn standing_of(root: &Path, series: &Series) -> send::Standing {
-        send::Standing::of(&Git::at(root).expect("the repository is found"), series)
-            .expect("the branch is checked out, without changes not committed")
-    }
-
     /// The workbench on the series, checked out in a repository of the test's own, with
     /// nothing asked of the worker.
     fn at(root: PathBuf, series: Series) -> (App, Receiver<Job>) {
@@ -4561,6 +4187,11 @@ mod tests {
     /// What the panel over the page says of what was last done.
     fn remark(app: &App) -> Option<String> {
         app.flight.as_ref().and_then(|flight| flight.remark.clone())
+    }
+
+    /// Which command of the tab was copied through the terminal last.
+    fn copied(app: &App) -> Option<bool> {
+        app.flight.as_ref().and_then(|flight| flight.copied)
     }
 
     #[test]
@@ -4781,22 +4412,12 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_sent_unseen_and_then_only_what_is_marked_under_a_second_yes() {
+    fn nothing_is_sent_by_any_key_and_the_commands_that_would_send_it_are_copied_by_hand() {
         let repo = repository();
         let root = repo.path().to_path_buf();
         let series = checked_out(&root);
-        let held = series.clone();
         let (mut app, given) = at(root.clone(), series);
         let (tx, rx) = mpsc::channel();
-        let wrote = |result: Result<Written, &str>| {
-            Message::Wrote(Box::new(Wrote {
-                branch: String::from("b4/probe"),
-                answer: match result {
-                    Ok(written) => Ok((standing_of(&root, &held), written)),
-                    Err(why) => Err(why.to_string()),
-                },
-            }))
-        };
 
         on_key(&mut app, pressed(KeyCode::Char('p')));
         assert!(matches!(given.try_recv(), Ok(Job::Check { dir, .. }) if dir == root));
@@ -4804,25 +4425,22 @@ mod tests {
         on_key(&mut app, pressed(KeyCode::Tab));
         assert!(matches!(given.try_recv(), Ok(Job::WriteOut { dir, .. }) if dir == root));
 
-        // While b4 is asked of, nothing more is asked of it; and unseen, nothing is sent.
-        on_key(&mut app, pressed(KeyCode::Char('s')));
+        // While b4 is asked of, nothing more is asked of it, and nothing is copied.
+        on_key(&mut app, pressed(KeyCode::Char('c')));
         assert_eq!(remark(&app).as_deref(), Some(BUSY));
 
-        // b4 would not sign: what was written out stands for nothing, and S has b4 not sign.
+        // b4 would not sign: what was written out is nothing, and S has b4 not sign.
         tx.send(checked(Ok(Checks::default())))
             .expect("the answer arrives");
-        tx.send(wrote(Err(
-            "`b4 send -o …` in /repo: exited with status 1: CRITICAL: Error signing",
-        )))
+        tx.send(Message::Wrote(Box::new(Wrote {
+            branch: String::from("b4/probe"),
+            answer: Err(String::from(
+                "`b4 send -o …` in /repo: exited with status 1: CRITICAL: Error signing",
+            )),
+        })))
         .expect("the answer arrives");
         assert!(matches!(inbox(&rx, &mut app), Ok(None)));
-        on_key(&mut app, pressed(KeyCode::Char('s')));
-        assert!(
-            app.flight
-                .as_ref()
-                .is_some_and(|panel| panel.confirm.is_none()),
-            "unseen"
-        );
+        on_key(&mut app, pressed(KeyCode::Char('c')));
         assert!(
             remark(&app)
                 .as_deref()
@@ -4848,119 +4466,44 @@ mod tests {
             },
             text: String::from("From: Probe <probe@example.org>\n\nnothing"),
         };
-        tx.send(wrote(Ok(Written {
-            messages: vec![message],
+        tx.send(Message::Wrote(Box::new(Wrote {
+            branch: String::from("b4/probe"),
+            answer: Ok(Written {
+                messages: vec![message],
+                commands: send::Commands {
+                    cwd: root.clone(),
+                    to_myself: String::from("b4 send --reflect --no-sign"),
+                    to_everyone: String::from("b4 send --no-sign"),
+                },
+            }),
         })))
         .expect("the answer arrives");
         assert!(matches!(inbox(&rx, &mut app), Ok(None)));
 
-        // What would go out is looked over: sending is asked, to you alone under the mark.
-        on_key(&mut app, pressed(KeyCode::Char('s')));
-        let panel = app.flight.as_ref().expect("the panel");
-        assert_eq!(
-            panel.command_under_the_mark().as_deref(),
-            Some("b4 send --reflect --no-sign")
-        );
+        // The commands are copied through the terminal, and the tab says which by its line.
+        // No key runs one: what was asked of the worker is all that was asked.
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('c'))), Action::None);
+        assert_eq!(copied(&app), Some(false));
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('C'))), Action::None);
+        assert_eq!(copied(&app), Some(true));
+        for key in ['s', 'y'] {
+            assert_eq!(on_key(&mut app, pressed(KeyCode::Char(key))), Action::None);
+        }
+        assert_eq!(app.under(), Input::Panel { tab: Tab::Send });
+        assert!(app.after.is_none(), "nothing ran before the person");
         assert!(
-            panel
-                .confirm
-                .as_ref()
-                .is_some_and(|confirm| confirm.whom == Whom::Myself)
-        );
-        // One yes sends nothing, and nor does anything but a second yes.
-        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('y'))), Action::None);
-        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('n'))), Action::None);
-        assert!(
-            app.flight
-                .as_ref()
-                .is_some_and(|panel| panel.confirm.is_none())
-        );
-
-        // Under the second yes, what is under the mark runs before the person — and, sending
-        // mail, only there.
-        on_key(&mut app, pressed(KeyCode::Char('s')));
-        on_key(&mut app, pressed(KeyCode::Char('y')));
-        on_key(&mut app, pressed(KeyCode::Tab));
-        let Action::Before(before) = on_key(&mut app, pressed(KeyCode::Char('y'))) else {
-            panic!("the second yes sends what is under the mark");
-        };
-        assert_eq!(
-            before.hand,
-            Hand::Send {
-                branch: String::from("b4/probe")
-            }
-        );
-        assert_eq!(before.step.argv, ["b4", "send", "--no-sign"]);
-        assert_eq!(before.step.cwd, root);
-        assert_eq!(before.step.risk, Risk::Send);
-        assert!(
-            app.flight
-                .as_ref()
-                .is_some_and(|panel| panel.confirm.is_none())
-        );
-
-        // b4 ended with anything but 0: its words are the panel's; the branch is read again
-        // all the same.
-        let again = Before {
-            step: before.step.clone(),
-            env: before.env.clone(),
-            hand: before.hand.clone(),
-        };
-        app.came_back(before, Ok(Some(1)));
-        let why = format!(
-            "`b4 send --no-sign` in {} ended with status 1",
-            root.display()
-        );
-        assert_eq!(remark(&app).as_deref(), Some(why.as_str()));
-        assert!(matches!(given.try_recv(), Ok(Job::Survey { .. })));
-
-        app.done();
-        app.after = Some(After::Sent { whom: Whom::Myself });
-        app.came_back(again, Ok(Some(0)));
-        assert_eq!(
-            remark(&app).as_deref(),
-            Some("b4 sent the series to you alone.")
-        );
-        assert!(
-            matches!(given.try_recv(), Ok(Job::Survey { .. })),
-            "b4 tagged what it sent: read again"
+            matches!(given.try_recv(), Err(TryRecvError::Empty)),
+            "b4 is asked nothing more"
         );
     }
 
     #[test]
-    fn what_was_looked_over_goes_out_for_the_series_it_was_written_out_for_and_for_no_other() {
+    fn while_b4_writes_the_messages_out_the_session_waits_for_it() {
         let repo = repository();
         let root = repo.path().to_path_buf();
         let series = checked_out(&root);
-        let held = series.clone();
         let (mut app, given) = at(root.clone(), series);
         let (tx, rx) = mpsc::channel();
-        let wrote = |stood: &send::Standing| {
-            Message::Wrote(Box::new(Wrote {
-                branch: String::from("b4/probe"),
-                answer: Ok((
-                    stood.clone(),
-                    Written {
-                        messages: vec![Whole {
-                            of: Outgoing {
-                                name: String::from("0001-probe-add-a-variable.eml"),
-                                subject: String::from("[PATCH] probe: add a variable"),
-                                to: vec![String::from("List <list@example.org>")],
-                                cc: Vec::new(),
-                            },
-                            text: String::from("From: Probe <probe@example.org>\n\nnothing"),
-                        }],
-                    },
-                )),
-            }))
-        };
-        let amend = |subject: &str| {
-            said_in(
-                &root,
-                &["commit", "-q", "--allow-empty", "--amend", "-m", subject],
-            );
-        };
-        let standing_now = || standing_of(&root, &held);
         on_key(&mut app, pressed(KeyCode::Char('p')));
         assert!(matches!(given.try_recv(), Ok(Job::Check { .. })));
         on_key(&mut app, pressed(KeyCode::Tab));
@@ -4980,206 +4523,24 @@ mod tests {
             app.busy().unwrap_or_default()
         );
 
-        // b4 wrote them out for the series as the repository holds it. It is changed
-        // meanwhile, as another terminal would: what was looked over is not what would go
-        // out, so it is written out again, and nothing is asked.
-        tx.send(wrote(&standing_now())).expect("the answer arrives");
+        tx.send(Message::Wrote(Box::new(Wrote {
+            branch: String::from("b4/probe"),
+            answer: Ok(Written {
+                messages: Vec::new(),
+                commands: send::Commands {
+                    cwd: root.clone(),
+                    to_myself: String::from("b4 send --reflect"),
+                    to_everyone: String::from("b4 send"),
+                },
+            }),
+        })))
+        .expect("the answer arrives");
         assert!(matches!(inbox(&rx, &mut app), Ok(None)));
         assert!(!app.waits_for_b4(), "b4 is done writing");
-        amend("probe: add a variable, again");
-        on_key(&mut app, pressed(KeyCode::Char('s')));
+        assert!(app.busy().is_none());
         assert!(
-            app.flight
-                .as_ref()
-                .is_some_and(|panel| panel.confirm.is_none()),
-            "nothing is asked"
-        );
-        assert_eq!(
-            remark(&app).as_deref(),
-            Some(
-                "the series changed since b4 wrote the messages out: they are written out \
-                 again before anything is asked."
-            )
-        );
-        assert!(
-            matches!(given.try_recv(), Ok(Job::WriteOut { dir, .. }) if dir == root),
-            "written out again"
-        );
-
-        // Written out for the series as it is, though the page was told of no change: asked,
-        // and one yes noted. The series changing while the box is up is answered the same
-        // way on the second.
-        tx.send(wrote(&standing_now())).expect("the answer arrives");
-        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
-        on_key(&mut app, pressed(KeyCode::Char('s')));
-        assert!(
-            app.flight
-                .as_ref()
-                .is_some_and(|panel| panel.confirm.is_some()),
-            "asked"
-        );
-        on_key(&mut app, pressed(KeyCode::Char('y')));
-        amend("probe: add a variable, once more");
-        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('y'))), Action::None);
-        assert!(
-            app.flight
-                .as_ref()
-                .is_some_and(|panel| panel.confirm.is_none() && !panel.is_written_out()),
-            "the box is gone, and nothing was sent"
-        );
-        assert!(
-            remark(&app).is_some_and(|why| why.starts_with("the series changed since")),
-            "{}",
-            remark(&app).unwrap_or_default()
-        );
-        assert!(
-            matches!(given.try_recv(), Ok(Job::WriteOut { dir, .. }) if dir == root),
-            "written out again"
-        );
-
-        // With the series as it was written out for, the second yes has b4 send from the
-        // terminal.
-        tx.send(wrote(&standing_now())).expect("the answer arrives");
-        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
-        on_key(&mut app, pressed(KeyCode::Char('s')));
-        on_key(&mut app, pressed(KeyCode::Char('y')));
-        let Action::Before(before) = on_key(&mut app, pressed(KeyCode::Char('y'))) else {
-            panic!("the second yes sends what is under the mark");
-        };
-        assert_eq!(
-            before.hand,
-            Hand::Send {
-                branch: String::from("b4/probe")
-            }
-        );
-        assert_eq!(before.step.argv, ["b4", "send", "--reflect"]);
-    }
-
-    #[test]
-    fn nothing_goes_out_of_a_work_tree_checked_out_to_another_branch_or_to_none_since_b4_wrote_out()
-    {
-        let repo = repository();
-        let root = repo.path().to_path_buf();
-        let series = checked_out(&root);
-        let held = series.clone();
-        // Another branch, with a series of its own on it: b4 sends whichever branch the work
-        // tree has checked out.
-        said_in(&root, &["checkout", "-q", "-b", "b4/another"]);
-        said_in(
-            &root,
-            &[
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "probe: another series",
-            ],
-        );
-        said_in(&root, &["checkout", "-q", "b4/probe"]);
-        let (mut app, given) = at(root.clone(), series);
-        let (tx, rx) = mpsc::channel();
-        let wrote = || {
-            Message::Wrote(Box::new(Wrote {
-                branch: String::from("b4/probe"),
-                answer: Ok((
-                    standing_of(&root, &held),
-                    Written {
-                        messages: Vec::new(),
-                    },
-                )),
-            }))
-        };
-        // Whether b4 is asked to write the messages out again, past whatever else it is asked.
-        fn written_out_again(given: &Receiver<Job>, root: &Path) -> bool {
-            loop {
-                match given.try_recv() {
-                    Ok(Job::WriteOut { dir, .. }) => break dir == root,
-                    Ok(_) => {}
-                    Err(_) => break false,
-                }
-            }
-        }
-        fn panel(app: &App) -> &Flight {
-            app.flight.as_ref().expect("the panel")
-        }
-        on_key(&mut app, pressed(KeyCode::Char('p')));
-        assert!(matches!(given.try_recv(), Ok(Job::Check { .. })));
-        on_key(&mut app, pressed(KeyCode::Tab));
-        on_key(&mut app, pressed(KeyCode::Tab));
-        assert!(written_out_again(&given, &root));
-        tx.send(checked(Ok(Checks::default())))
-            .expect("the answer arrives");
-        tx.send(wrote()).expect("the answer arrives");
-        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
-        assert!(panel(&app).is_written_out());
-
-        // The work tree is switched to the other branch, cleanly as from another terminal:
-        // the branch stands so still and nothing is uncommitted, and what was looked over is
-        // not what would go out.
-        said_in(&root, &["checkout", "-q", "b4/another"]);
-        on_key(&mut app, pressed(KeyCode::Char('s')));
-        assert!(panel(&app).confirm.is_none(), "nothing is asked");
-        assert_eq!(
-            remark(&app).as_deref(),
-            Some(
-                "the work tree has `b4/another` checked out since b4 wrote the messages out, and not `b4/probe`: they are written out again before anything is asked."
-            )
-        );
-        assert!(written_out_again(&given, &root), "written out again");
-
-        // Back on the branch, written out and asked: detached at the very commit of the branch
-        // while the box is up, the second yes sends nothing.
-        said_in(&root, &["checkout", "-q", "b4/probe"]);
-        tx.send(wrote()).expect("the answer arrives");
-        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
-        on_key(&mut app, pressed(KeyCode::Char('s')));
-        assert!(panel(&app).confirm.is_some(), "asked");
-        on_key(&mut app, pressed(KeyCode::Char('y')));
-        said_in(&root, &["checkout", "-q", "--detach"]);
-        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('y'))), Action::None);
-        assert!(
-            panel(&app).confirm.is_none() && !panel(&app).is_written_out(),
-            "the box is gone, and nothing was sent"
-        );
-        assert_eq!(
-            remark(&app).as_deref(),
-            Some(
-                "the work tree has no branch checked out since b4 wrote the messages out: HEAD is detached: they are written out again before anything is asked."
-            )
-        );
-        assert!(written_out_again(&given, &root), "written out again");
-
-        // The series taken in again with the work tree on the other branch: what was written
-        // out stands for nothing, and is asked for again where the tab is entered.
-        said_in(&root, &["checkout", "-q", "b4/probe"]);
-        tx.send(wrote()).expect("the answer arrives");
-        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
-        assert!(panel(&app).is_written_out());
-        said_in(&root, &["checkout", "-q", "b4/another"]);
-        let surveyed = || {
-            Message::Surveyed(Box::new(Ok((
-                workspace(vec![held.clone()], &root.to_string_lossy()),
-                Vec::new(),
-            ))))
-        };
-        tx.send(surveyed()).expect("the series arrive");
-        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
-        assert!(
-            !panel(&app).is_written_out(),
-            "what was written out stands for nothing"
-        );
-        said_in(&root, &["checkout", "-q", "b4/probe"]);
-        tx.send(surveyed()).expect("the series arrive");
-        assert!(matches!(inbox(&rx, &mut app), Ok(None)));
-        assert!(
-            !panel(&app).is_written_out(),
-            "and is not written out again unasked"
-        );
-        on_key(&mut app, pressed(KeyCode::BackTab));
-        on_key(&mut app, pressed(KeyCode::Tab));
-        assert!(
-            written_out_again(&given, &root),
-            "asked for again where the tab is entered"
+            app.flight.as_ref().is_some_and(Flight::is_written_out),
+            "what it wrote is looked over"
         );
     }
 
@@ -5227,7 +4588,6 @@ mod tests {
         let Action::Before(before) = on_key(&mut app, pressed(KeyCode::Char('e'))) else {
             panic!("the editor opens")
         };
-        assert_eq!(before.hand, Hand::Editor);
         assert_eq!(before.step.argv, ["b4", "prep", "--edit-cover"]);
         assert_eq!(before.step.cwd, root);
         assert_eq!(
@@ -5258,6 +4618,33 @@ mod tests {
         );
     }
 
+    /// What b4 wrote out for the series in `root`: the messages, by name and subject, each to
+    /// the list, with the commands that would send them.
+    fn written(root: &Path, messages: impl IntoIterator<Item = (String, String)>) -> Written {
+        Written {
+            messages: messages
+                .into_iter()
+                .map(|(name, subject)| Whole {
+                    of: Outgoing {
+                        name,
+                        subject,
+                        to: vec![String::from("List <list@example.org>")],
+                        cc: Vec::new(),
+                    },
+                    text: format!(
+                        "From: Probe <probe@example.org>\n\n{}",
+                        (0..40).map(|n| format!("line {n}\n")).collect::<String>()
+                    ),
+                })
+                .collect(),
+            commands: send::Commands {
+                cwd: root.to_path_buf(),
+                to_myself: String::from("b4 send --reflect"),
+                to_everyone: String::from("b4 send"),
+            },
+        }
+    }
+
     /// The workbench with what would go out written out — three messages — and the panel on
     /// that tab, b4 idle. What comes back is the repository, the workbench, where its jobs
     /// go, and the two ends of what the worker says to it.
@@ -5265,7 +4652,6 @@ mod tests {
         let repo = repository();
         let root = repo.path().to_path_buf();
         let series = checked_out(&root);
-        let held = series.clone();
         let (mut app, given) = at(root.clone(), series);
         let (tx, rx) = mpsc::channel();
         on_key(&mut app, pressed(KeyCode::Char('p')));
@@ -5277,24 +4663,9 @@ mod tests {
             .expect("the answer arrives");
         tx.send(Message::Wrote(Box::new(Wrote {
             branch: String::from("b4/probe"),
-            answer: Ok((
-                standing_of(&root, &held),
-                Written {
-                    messages: (1..=3)
-                        .map(|at| Whole {
-                            of: Outgoing {
-                                name: format!("{at:04}-probe.eml"),
-                                subject: format!("probe: patch {at}"),
-                                to: vec![String::from("List <list@example.org>")],
-                                cc: Vec::new(),
-                            },
-                            text: format!(
-                                "From: Probe <probe@example.org>\n\n{}",
-                                (0..40).map(|n| format!("line {n}\n")).collect::<String>()
-                            ),
-                        })
-                        .collect(),
-                },
+            answer: Ok(written(
+                &root,
+                (1..=3).map(|at| (format!("{at:04}-probe.eml"), format!("probe: patch {at}"))),
             )),
         })))
         .expect("the answer arrives");
@@ -5325,30 +4696,24 @@ mod tests {
         assert_eq!(top(&app), 1, "J scrolls here as on the tabs");
 
         // The keys of the tab under it answer to nothing while the message is shown.
-        for key in ['s', 'S', 'r', 'x', 'l', ' '] {
+        for key in ['c', 'C', 's', 'S', 'r', 'x', 'l', ' '] {
             on_key(&mut app, pressed(KeyCode::Char(key)));
         }
         assert_eq!(app.under(), Input::Message);
         assert!(
-            app.flight
-                .as_ref()
-                .is_some_and(|panel| panel.confirm.is_none()),
-            "nothing is asked"
-        );
-        assert!(
             matches!(given.try_recv(), Err(TryRecvError::Empty)),
             "b4 was asked nothing"
         );
+        assert_eq!(copied(&app), None, "and nothing of it was copied");
 
         // Enter leaves the message for the list, which answers to its own keys again.
         on_key(&mut app, pressed(KeyCode::Enter));
         assert_eq!(app.under(), Input::Panel { tab: Tab::Send });
-        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('s'))), Action::None);
-        assert!(
-            app.flight
-                .as_ref()
-                .is_some_and(|panel| panel.confirm.is_some()),
-            "s asks again"
+        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('c'))), Action::None);
+        assert_eq!(
+            copied(&app),
+            Some(false),
+            "the tab answers to its own keys again"
         );
     }
 
@@ -5431,15 +4796,8 @@ mod tests {
         on_key(&mut app, pressed(KeyCode::Enter));
         check(&app, "a message as b4 wrote it");
         on_key(&mut app, pressed(KeyCode::Enter));
-        on_key(&mut app, pressed(KeyCode::Char('s')));
-        check(&app, "asked whether to send");
-        on_key(&mut app, pressed(KeyCode::Char('y')));
-        check(&app, "asked once more whether to send");
-        on_key(&mut app, pressed(KeyCode::Tab));
-        check(&app, "asked whether to send to everyone");
         on_key(&mut app, pressed(KeyCode::Char('?')));
         check(&app, "the commands shown");
-        on_key(&mut app, pressed(KeyCode::Esc));
         on_key(&mut app, pressed(KeyCode::Esc));
         app.offer = Some(Offer {
             branch: String::from("b4/probe"),
@@ -5537,54 +4895,11 @@ mod tests {
             .iter()
             .filter_map(|binding| binding.bar.map(|said| (said, binding.keeps())))
             .collect();
-        render::actions(width, &said, app.input().bar_style())
+        render::actions(width, &said, Style::new().add_modifier(Modifier::DIM))
             .iter()
             .map(|line| line.to_string().trim().to_owned())
             .collect::<Vec<_>>()
             .join("\n")
-    }
-
-    /// What was drawn, each line as the runs of one style it is made of.
-    fn styled(app: &mut App, cols: u16, rows: u16) -> Vec<Vec<(String, Style)>> {
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, rows))
-            .expect("a terminal of the test's");
-        terminal
-            .draw(|frame| draw(frame, app))
-            .expect("a drawing on it");
-        let buffer = terminal.backend().buffer();
-        (0..rows)
-            .map(|row| {
-                let mut runs: Vec<(String, Style)> = Vec::new();
-                for col in 0..cols {
-                    let cell = &buffer[(col, row)];
-                    match runs.last_mut() {
-                        Some((text, style)) if *style == cell.style() => {
-                            text.push_str(cell.symbol());
-                        }
-                        _ => runs.push((cell.symbol().to_string(), cell.style())),
-                    }
-                }
-                runs
-            })
-            .collect()
-    }
-
-    /// The style of the first run drawn whose text holds `words`.
-    fn look(runs: &[Vec<(String, Style)>], words: &str) -> Style {
-        runs.iter()
-            .flatten()
-            .find(|(text, _)| text.contains(words))
-            .map_or_else(|| panic!("{words} is on the page"), |(_, style)| *style)
-    }
-
-    /// The lines as one text, the box's borders gone and runs of spaces one: what was broken
-    /// at a space reads as one again.
-    fn read(lines: &[String]) -> String {
-        lines
-            .iter()
-            .flat_map(|line| line.trim_matches('│').split_whitespace())
-            .collect::<Vec<_>>()
-            .join(" ")
     }
 
     #[test]
@@ -5611,25 +4926,8 @@ mod tests {
             "j/k scroll · Enter back · ? commands · Esc close"
         );
         on_key(&mut app, pressed(KeyCode::Enter));
-        on_key(&mut app, pressed(KeyCode::Char('s')));
-        assert_eq!(
-            bar(&app, 200),
-            "y continue · Tab change target · c copy command · Esc cancel"
-        );
-        // Too many for a narrow line: the bar takes a second, and where two do not hold them
-        // all the yes, the no and the way out stay, and the rest goes first.
-        assert_eq!(
-            bar(&app, 60),
-            "y continue · Tab change target · c copy command\nEsc cancel"
-        );
-        assert_eq!(bar(&app, 30), "y continue · Esc cancel");
-        on_key(&mut app, pressed(KeyCode::Char('y')));
-        assert_eq!(bar(&app, 200), "y send to you alone · n cancel");
-        on_key(&mut app, pressed(KeyCode::Tab));
-        assert_eq!(bar(&app, 200), "y send to everyone · n cancel");
         on_key(&mut app, pressed(KeyCode::Char('?')));
         assert_eq!(bar(&app, 200), "j/k move · Enter do · Esc close");
-        on_key(&mut app, pressed(KeyCode::Esc));
         on_key(&mut app, pressed(KeyCode::Esc));
         assert_eq!(bar(&app, 200), panel, "back on the panel");
 
@@ -5645,160 +4943,6 @@ mod tests {
         assert_eq!(
             bar(&app, 200),
             "y add · j/k scroll · ? commands · Esc close"
-        );
-    }
-
-    #[test]
-    fn the_commands_are_shown_over_the_question_of_sending_and_a_yes_is_never_said_from_them() {
-        let (_repo, mut app, given, _said) = written_out();
-        on_key(&mut app, pressed(KeyCode::Char('s')));
-        let asked = Input::Confirm {
-            again: false,
-            whom: Whom::Myself,
-        };
-        assert_eq!(app.under(), asked);
-
-        // ? shows the commands over the question, which stands as it was.
-        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('?'))), Action::None);
-        assert_eq!(app.input(), Input::Palette);
-        assert_eq!(app.under(), asked);
-        // The mark stands on the first command that can be run from there, and the yes is
-        // not one: gone to, Enter on it does nothing, and the commands stay.
-        let first = app
-            .commands()
-            .iter()
-            .position(|command| command.ready == Ready::Now);
-        assert_eq!(first, Some(1), "past the yes, on what moves the mark");
-        assert_eq!(app.palette.as_ref().map(|palette| palette.mark), first);
-        on_key(&mut app, pressed(KeyCode::Char('k')));
-        let under = app
-            .command_under_the_mark()
-            .expect("a command is under the mark");
-        assert_eq!(under.binding.keys, "y");
-        assert_eq!(under.ready, Ready::ByKeyAlone);
-        assert_eq!(on_key(&mut app, pressed(KeyCode::Enter)), Action::None);
-        assert_eq!(
-            app.input(),
-            Input::Palette,
-            "nothing was run, and they stay"
-        );
-        assert!(
-            app.flight
-                .as_ref()
-                .and_then(|panel| panel.confirm.as_ref())
-                .is_some_and(|confirm| !confirm.again),
-            "the question stands as it was: no yes was said"
-        );
-        // No key goes on to what is under them: a y there is no yes to sending, and an
-        // escape closes the commands and not the question.
-        assert_eq!(on_key(&mut app, pressed(KeyCode::Char('y'))), Action::None);
-        assert_eq!(app.input(), Input::Palette);
-        assert_eq!(on_key(&mut app, pressed(KeyCode::Esc)), Action::None);
-        assert_eq!(app.input(), asked, "the question still stands");
-        assert!(
-            matches!(given.try_recv(), Err(TryRecvError::Empty)),
-            "b4 was asked nothing"
-        );
-    }
-
-    #[test]
-    fn the_second_yes_is_asked_in_other_words_and_another_color_for_everyone_than_for_you_alone() {
-        let (_repo, mut app, _given, _said) = written_out();
-        on_key(&mut app, pressed(KeyCode::Char('s')));
-        on_key(&mut app, pressed(KeyCode::Char('y')));
-        assert_eq!(
-            app.under(),
-            Input::Confirm {
-                again: true,
-                whom: Whom::Myself
-            }
-        );
-        assert_eq!(bar(&app, 200), "y send to you alone · n cancel");
-        // What a cell of the test's terminal is written as, with nothing added.
-        let plain = Style::new()
-            .fg(Color::Reset)
-            .bg(Color::Reset)
-            .underline_color(Color::Reset);
-        let runs = styled(&mut app, 100, 24);
-        assert_eq!(
-            look(&runs, "y once more sends it to you alone"),
-            plain,
-            "to you alone is read as the page is"
-        );
-        assert_eq!(look(&runs, "y send to you alone"), plain);
-
-        on_key(&mut app, pressed(KeyCode::Tab));
-        assert_eq!(
-            app.under(),
-            Input::Confirm {
-                again: true,
-                whom: Whom::Everyone
-            }
-        );
-        assert_eq!(bar(&app, 200), "y send to everyone · n cancel");
-        let runs = styled(&mut app, 100, 24);
-        let warning = plain.fg(Color::Yellow).add_modifier(Modifier::BOLD);
-        assert_eq!(
-            look(&runs, "y once more sends it to everyone"),
-            warning,
-            "to everyone is read as a warning"
-        );
-        assert_eq!(look(&runs, "y send to everyone"), warning);
-    }
-
-    #[test]
-    fn on_a_small_terminal_the_bars_stay_and_the_question_stays_whole_over_what_scrolls() {
-        let (_repo, mut app, _given, _said) = written_out();
-        on_key(&mut app, pressed(KeyCode::Char('s')));
-        on_key(&mut app, pressed(KeyCode::Char('y')));
-        on_key(&mut app, pressed(KeyCode::Tab));
-        for (cols, rows) in [(60, 16), (60, 18), (70, 20)] {
-            let lines = drawn(&mut app, cols, rows);
-            let last = usize::from(rows) - 1;
-            assert_eq!(
-                lines[last].trim(),
-                "y send to everyone · n cancel",
-                "{cols}x{rows}"
-            );
-            assert!(
-                lines[last - 1].starts_with(" loreroll")
-                    && lines[..last - 1].iter().any(|line| line.starts_with("└")),
-                "the status line stays over the action bar, and the box over it:\n{lines:#?}"
-            );
-            let whole = read(&lines);
-            for said in [
-                " sending b4/probe · ",
-                "what would go out for b4/probe, and to whom:",
-                "b4 send --reflect",
-                "y once more sends it to everyone.",
-                "b4 asks once more on the terminal before anything leaves.",
-            ] {
-                assert!(whole.contains(said), "{said} on {cols}x{rows}:\n{lines:#?}");
-            }
-        }
-
-        // Asked the first time, the bar takes two lines there: what scrolls gives way, and
-        // neither the bar nor what the box asks.
-        on_key(&mut app, pressed(KeyCode::Esc));
-        on_key(&mut app, pressed(KeyCode::Char('s')));
-        let lines = drawn(&mut app, 60, 16);
-        assert_eq!(lines[15].trim(), "Esc cancel", "{lines:#?}");
-        assert_eq!(
-            lines[14].trim(),
-            "y continue · Tab change target · c copy command",
-            "{lines:#?}"
-        );
-        assert!(lines[13].starts_with(" loreroll"), "{lines:#?}");
-        assert!(
-            lines[..13]
-                .iter()
-                .any(|line| line.contains(" sending b4/probe · ")),
-            "{lines:#?}"
-        );
-        let whole = read(&lines[..13]);
-        assert!(
-            whole.contains("y says yes to sending it to you alone") && whole.contains("3 messages"),
-            "{lines:#?}"
         );
     }
 

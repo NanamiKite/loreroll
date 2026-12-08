@@ -227,33 +227,6 @@ impl Session {
         self.keys.flush().expect("the key goes out");
     }
 
-    /// Waits out the moment a box that asks whether anything goes out is given to be read
-    /// before its keys count.
-    fn looked_over(&self) {
-        thread::sleep(Duration::from_millis(700));
-    }
-
-    /// Waits until the program ends or the screen says `stuck`, for as long as `patience`:
-    /// whether it is `stuck` that came. A signal is held off while b4 has the terminal, so a
-    /// session left at b4's own question would never end: a test says so before it fails.
-    fn ends_or_shows(&mut self, patience: Duration, stuck: &str) -> bool {
-        let deadline = Instant::now() + patience;
-        let said = |shown: &str| shown.contains(stuck);
-        while Instant::now() < deadline {
-            let ended = self
-                .child
-                .try_wait()
-                .expect("the interface is asked whether it ended")
-                .is_some();
-            let shown = said(&self.shown.lock().unwrap_or_else(PoisonError::into_inner));
-            if ended || shown {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        said(&self.shown.lock().unwrap_or_else(PoisonError::into_inner))
-    }
-
     /// Waits for the interface to end, and for the last thing it had to say. The reader goes
     /// on collecting after the program has ended, so the end of it is waited for, not
     /// assumed to have arrived.
@@ -1250,19 +1223,12 @@ sed -i '1s/.*/\\tint ret = 0;/' \"$2\"
 /// once the page is up.
 #[allow(clippy::expect_used)]
 fn unsent(repo: &TempDir, more: &[(&str, &str)]) -> (TempDir, Session) {
-    unsent_in(repo, &[], more, None)
+    unsent_in(repo, &[], more)
 }
 
-/// The same, started with `args` on the command line, and with the workbench's standard input
-/// fed from the file `input`, as a shell's `<` leaves it: the keys come from the terminal all
-/// the same.
+/// The same, started with `args` on the command line.
 #[allow(clippy::expect_used)]
-fn unsent_in(
-    repo: &TempDir,
-    args: &[&str],
-    more: &[(&str, &str)],
-    input: Option<std::path::PathBuf>,
-) -> (TempDir, Session) {
+fn unsent_in(repo: &TempDir, args: &[&str], more: &[(&str, &str)]) -> (TempDir, Session) {
     let home = tempfile::tempdir().expect("a home");
     let scratch = tempfile::tempdir().expect("a directory for what is written out");
     let mut around = surroundings("http://127.0.0.1:9", home.path().to_str().expect("text"));
@@ -1275,7 +1241,7 @@ fn unsent_in(
                 .map(|(name, value)| (String::from(*name), String::from(*value))),
         )
         .collect::<Vec<_>>();
-    let mut session = Session::started(args, input, Some((repo.path(), &env)));
+    let mut session = Session::started(args, None, Some((repo.path(), &env)));
     // b4 and loreroll write under the home while the workbench runs: it goes with the session.
     session.kept.push(home);
     assert!(
@@ -1456,7 +1422,7 @@ fn the_cover_letter_says_whom_it_goes_to_and_is_taken_as_marked() {
 fn written_out() -> (TempDir, TempDir, Session) {
     let repo = repository::repo(&letter(&["To: Series List <series@example.org>"]), true);
     repository::checkout(repo.path(), "b4/probe");
-    // The series has somewhere to go, so that b4 comes to its own question.
+    // The series has somewhere to go.
     said_in(
         repo.path(),
         &[
@@ -1492,13 +1458,26 @@ fn written_out() -> (TempDir, TempDir, Session) {
 }
 
 #[test]
-fn what_would_go_out_is_written_out_and_looked_over_before_anything_is_asked() {
+fn what_would_go_out_is_written_out_looked_over_and_sent_by_hand() {
     if !repository::has(&["b4", "--version"]) {
         eprintln!("b4 is not installed here: nothing to ask of it");
         return;
     }
     let (repo, scratch, mut session) = written_out();
     let tags = || said_in(repo.path(), &["tag", "-l"]);
+
+    // How to send it by hand stands over the messages: loreroll sends nothing.
+    assert!(
+        session.shows_all(&[
+            "Nothing is sent: to send, run b4 yourself, in ",
+            "c copies: b4 send --reflect --no-sign",
+            "C copies: b4 send --no-sign",
+            "1 message as they would go out",
+            SETTLED_ON_THE_PANEL,
+        ]),
+        "how to send it by hand is said over the messages:\n{}",
+        screen(&session)
+    );
 
     // Enter shows a message as b4 wrote it. Longer than the box, it scrolls with j and k;
     // whom it goes to, over it, and the keys, under it, stay.
@@ -1538,85 +1517,50 @@ fn what_would_go_out_is_written_out_and_looked_over_before_anything_is_asked() {
         screen(&session)
     );
 
-    // s asks whether anything goes out, with you alone under the mark; c copies that command.
-    session.press(b"s");
-    assert!(
-        session.shows_all(&[
-            "what would go out for b4/probe, and to whom:",
-            "to you alone  b4 send --reflect --no-sign",
-            "to everyone   b4 send --no-sign",
-        ]),
-        "the box asks whether, and to whom:\n{}",
-        screen(&session)
-    );
-    session.looked_over();
+    // c and C copy the commands through the terminal, and the line of the one copied says so.
     session.press(b"c");
     assert!(
         session.shows(&copied("b4 send --reflect --no-sign")),
-        "the command under the mark is copied through the terminal"
+        "the command to you alone is copied through the terminal"
     );
-
-    // Tab moves the mark to everyone: that is the command copied then.
-    session.press(b"\t");
-    session.press(b"c");
+    assert!(
+        session.comes_to(
+            &["c copies: b4 send --reflect --no-sign   copied"],
+            &["C copies: b4 send --no-sign   copied"],
+        ),
+        "the line of the command copied says so, and no other:\n{}",
+        screen(&session)
+    );
+    session.press(b"C");
     assert!(
         session.shows(&copied("b4 send --no-sign")),
-        "the command under the mark is copied through the terminal"
+        "the command to everyone is copied through the terminal"
     );
 
-    // One yes is not enough: n sends nothing, and b4 is not asked.
-    session.press(b"y");
+    // The keys that once sent ask nothing of b4: nothing is sent, and nothing is tagged.
+    for key in [b"s", b"y", b"n"] {
+        session.press(key);
+    }
     assert!(
-        session.shows_all(&["y once more sends it"]),
-        "the box asks once more:\n{}",
+        session.comes_to(
+            &[
+                "c copies: b4 send --reflect --no-sign",
+                "C copies: b4 send --no-sign   copied",
+                "1 message as they would go out",
+                SETTLED_ON_THE_PANEL,
+            ],
+            &["b4 send --reflect --no-sign   copied"],
+        ),
+        "the tab is as it was, and the word went from the first command to the second:\n{}",
         screen(&session)
     );
-    session.looked_over();
-    session.press(b"n");
     assert!(
-        session.comes_to(&["1 message as they would go out"], &["and to whom:"]),
-        "the box is gone:\n{}",
-        screen(&session)
-    );
-    assert!(tags().is_empty(), "nothing was sent");
-
-    // A second yes has b4 send before the person, where b4 asks once more itself. A break
-    // typed there is b4's: the workbench goes on, and nothing was sent.
-    session.press(b"s");
-    assert!(
-        session.shows_all(&["and to whom:"]),
-        "the box asks:\n{}",
-        screen(&session)
-    );
-    session.looked_over();
-    session.press(b"y");
-    assert!(
-        session.shows_all(&["y once more sends it"]),
-        "the box asks once more:\n{}",
-        screen(&session)
-    );
-    session.looked_over();
-    session.press(b"y");
-    assert!(
-        session.shows("Ctrl-C to abort"),
-        "b4 asks once more on the terminal:\n{}",
-        screen(&session)
-    );
-    // The screen was left, and the handoff said on the terminal, before b4 asks.
-    let shown = session
-        .shown
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    assert!(
-        hands_over_before_asking(&shown, "b4/probe", "b4 send --reflect --no-sign"),
-        "b4 is asked after the handoff:\n{shown}"
-    );
-    session.press(b"\x03");
-    assert!(
-        session.shows_all(&["`b4 send --reflect --no-sign` in "]),
-        "the panel is back, and says how b4 ended:\n{}",
-        screen(&session)
+        !session
+            .shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains("Ctrl-C to abort"),
+        "b4 was asked nothing"
     );
     assert!(tags().is_empty(), "nothing was sent");
     assert!(
@@ -1632,141 +1576,7 @@ fn what_would_go_out_is_written_out_and_looked_over_before_anything_is_asked() {
 }
 
 #[test]
-fn keys_typed_ahead_of_the_question_of_sending_are_dropped_and_not_answered() {
-    if !repository::has(&["b4", "--version"]) {
-        eprintln!("b4 is not installed here: nothing to ask of it");
-        return;
-    }
-    let (repo, _scratch, mut session) = written_out();
-    let tags = || said_in(repo.path(), &["tag", "-l"]);
-    let asks_once = |session: &mut Session| {
-        assert!(
-            !session.ends_or_shows(Duration::from_millis(700), "Ctrl-C to abort"),
-            "b4 was asked to send:\n{}",
-            screen(session)
-        );
-        assert!(
-            session.comes_to(&["y says yes", "y continue"], &["y once more sends it"]),
-            "the box asks once, and not once more:\n{}",
-            screen(session)
-        );
-    };
-
-    // s and the yeses after it, typed in one burst: the box is drawn first, and what was
-    // typed ahead of it is dropped. It asks once, and b4 is not asked to send.
-    for burst in [&b"sy"[..], b"syy", b"syyy"] {
-        session.press(burst);
-        assert!(
-            session.shows_all(&["y says yes", "and to whom:", "y continue"]),
-            "the box asks:\n{}",
-            screen(&session)
-        );
-        asks_once(&mut session);
-        session.press(b"\x1b");
-        assert!(
-            session.comes_to(&["1 message as they would go out"], &["and to whom:"]),
-            "the box is gone:\n{}",
-            screen(&session)
-        );
-    }
-
-    // The same of yeses that come a moment after the box was drawn, as from a terminal
-    // that lags behind the keyboard.
-    session.press(b"s");
-    for _ in 0..3 {
-        thread::sleep(Duration::from_millis(20));
-        session.press(b"y");
-    }
-    assert!(
-        session.shows_all(&["and to whom:"]),
-        "the box asks:\n{}",
-        screen(&session)
-    );
-    asks_once(&mut session);
-    session.press(b"\x1b");
-    assert!(
-        session.comes_to(&["1 message as they would go out"], &["and to whom:"]),
-        "the box is gone:\n{}",
-        screen(&session)
-    );
-    assert!(tags().is_empty(), "nothing was sent");
-
-    session.press(b"q");
-    session.press(b"q");
-    let ended = session.end(LEAVES_THE_SCREEN);
-    assert_eq!(ended.code, 0, "{}", ended.shown);
-    assert!(ended.terminal_is_as_it_was);
-}
-
-#[test]
-fn the_commands_are_shown_over_the_question_of_sending_and_a_yes_is_never_said_from_there() {
-    if !repository::has(&["b4", "--version"]) {
-        eprintln!("b4 is not installed here: nothing to ask of it");
-        return;
-    }
-    let (repo, _scratch, mut session) = written_out();
-    let tags = || said_in(repo.path(), &["tag", "-l"]);
-    // How the commands say of the yes that it is not said from there.
-    const BY_KEY_ALONE: &str = "key alone, and not from here";
-    const SHOWN: &str = " commands · sending b4/probe ";
-
-    session.press(b"s");
-    assert!(
-        session.shows_all(&["and to whom:", "to you alone  b4 send --reflect --no-sign"]),
-        "the box asks:\n{}",
-        screen(&session)
-    );
-    session.looked_over();
-    // ? shows the commands over the box, which stands as it was.
-    session.press(b"?");
-    assert!(
-        session.shows_all(&[
-            SHOWN,
-            "says yes; said once more, it sends",
-            BY_KEY_ALONE,
-            "j/k move · Enter do · Esc close",
-        ]),
-        "the commands are shown over the box:\n{}",
-        screen(&session)
-    );
-    // The mark goes to the yes, and Enter there does nothing: it is said by its key alone,
-    // and the commands stay. Nor is a yes typed there a yes to sending.
-    session.press(b"k");
-    session.press(b"\r");
-    session.press(b"y");
-    assert!(
-        session.comes_to(&[SHOWN, BY_KEY_ALONE], &["y once more sends it"]),
-        "nothing was run, and the commands stay:\n{}",
-        screen(&session)
-    );
-    // Esc closes the commands, and not the question: it asks as before.
-    session.press(b"\x1b");
-    assert!(
-        session.comes_to(
-            &["y says yes to sending it", "and to whom:"],
-            &["commands · sending b4/probe"]
-        ),
-        "back on the box, which asks as before:\n{}",
-        screen(&session)
-    );
-    session.looked_over();
-    session.press(b"\x1b");
-    assert!(
-        session.comes_to(&["1 message as they would go out"], &["and to whom:"]),
-        "the box is gone:\n{}",
-        screen(&session)
-    );
-    assert!(tags().is_empty(), "nothing was sent");
-
-    session.press(b"q");
-    session.press(b"q");
-    let ended = session.end(LEAVES_THE_SCREEN);
-    assert_eq!(ended.code, 0, "{}", ended.shown);
-    assert!(ended.terminal_is_as_it_was);
-}
-
-#[test]
-fn on_a_small_terminal_the_question_of_sending_keeps_its_targets_and_how_to_leave_in_view() {
+fn on_a_small_terminal_how_to_send_it_by_hand_and_the_keys_stay_in_view() {
     if !repository::has(&["b4", "--version"]) {
         eprintln!("b4 is not installed here: nothing to ask of it");
         return;
@@ -1782,41 +1592,17 @@ fn on_a_small_terminal_the_question_of_sending_keeps_its_targets_and_how_to_leav
                 pixel_height: 0,
             })
             .expect("the window is resized");
-        session.press(b"s");
         assert!(
             session.shows_all(&[
-                " sending b4/probe · --no-sign ",
-                "1 patch, 1 message",
-                "to: Series List <series@example.org>",
-                "what would go out for b4/probe, and to whom:",
-                "to you alone  b4 send --reflect --no-sign",
-                "to everyone   b4 send --no-sign",
-                "y says yes to sending it to you alone",
-                "b4 asks once more on the terminal before",
-                "y continue",
-                "Tab change target",
-                "c copy command",
-                "Esc cancel",
+                "--no-sign · what would go out",
+                "Nothing is sent: to send, run b4 yourself, in ",
+                "c copies: b4 send --reflect --no-sign",
+                "C copies: b4 send --no-sign",
+                "1 message as they would go out",
+                "Tab switch · Enter select · r refresh · ? commands",
+                "Esc back",
             ]),
             "on {cols}x{rows}:\n{}",
-            screen(&session)
-        );
-        session.looked_over();
-        session.press(b"y");
-        assert!(
-            session.shows_all(&[
-                "y once more sends it to you alone",
-                "y send to you alone",
-                "n cancel",
-            ]),
-            "asked once more on {cols}x{rows}:\n{}",
-            screen(&session)
-        );
-        session.looked_over();
-        session.press(b"n");
-        assert!(
-            session.comes_to(&["1 message as they would go out"], &["and to whom:"]),
-            "the box is gone:\n{}",
             screen(&session)
         );
     }
@@ -1927,97 +1713,6 @@ fn quitting_while_b4_is_still_writing_the_messages_out_waits_for_it_and_leaves_n
 }
 
 #[test]
-fn b4_is_answered_on_the_terminal_when_the_workbench_reads_its_standard_input_from_somewhere_else()
-{
-    if !repository::has(&["b4", "--version"]) {
-        eprintln!("b4 is not installed here: nothing to ask of it");
-        return;
-    }
-    let repo = repository::repo(&letter(&["To: Series List <series@example.org>"]), true);
-    repository::checkout(repo.path(), "b4/probe");
-    // The series has somewhere to go, so that b4 comes to its own question.
-    said_in(
-        repo.path(),
-        &[
-            "config",
-            "b4.send-series-to",
-            "Series List <series@example.org>",
-        ],
-    );
-    let tags = || said_in(repo.path(), &["tag", "-l"]);
-    // As a shell starts it, `< /dev/null`: the keys come from the terminal all the same.
-    let (scratch, mut session) =
-        unsent_in(&repo, &[], &[], Some(std::path::PathBuf::from("/dev/null")));
-    session.press(b"p");
-    session.press(b"\t");
-    session.press(b"\t");
-    assert!(
-        session.shows_all(&["b4 wrote nothing:", "S has b4 not sign"]),
-        "b4 could not sign:\n{}",
-        screen(&session)
-    );
-    session.press(b"S");
-    assert!(
-        session.shows_all(&[
-            "1 message as they would go out",
-            "0001-frobnicator-check-the-return-value.eml",
-        ]),
-        "the messages are listed:\n{}",
-        screen(&session)
-    );
-
-    // The second yes has b4 send from the terminal, where it asks once more. It waits for the
-    // answer there: on a standard input at its end it would have read nothing, and ended at
-    // once.
-    session.press(b"s");
-    assert!(
-        session.shows_all(&["and to whom:"]),
-        "the box asks:\n{}",
-        screen(&session)
-    );
-    session.looked_over();
-    session.press(b"y");
-    assert!(
-        session.shows_all(&["y once more sends it"]),
-        "the box asks once more:\n{}",
-        screen(&session)
-    );
-    session.looked_over();
-    session.press(b"y");
-    assert!(
-        session.shows("Ctrl-C to abort"),
-        "b4 asks once more on the terminal:\n{}",
-        screen(&session)
-    );
-    thread::sleep(Duration::from_millis(1500));
-    assert!(
-        session.comes_to(
-            &["Ctrl-C to abort"],
-            &["Traceback", "`b4 send --reflect --no-sign` in "]
-        ),
-        "b4 waits for what the terminal says:\n{}",
-        screen(&session)
-    );
-    session.press(b"\x03");
-    assert!(
-        session.shows_all(&["`b4 send --reflect --no-sign` in "]),
-        "the panel is back, and says how b4 ended:\n{}",
-        screen(&session)
-    );
-    assert!(tags().is_empty(), "nothing was sent");
-    assert!(
-        nothing_left(&scratch),
-        "what was written out goes with the work that wrote it"
-    );
-
-    session.press(b"q");
-    session.press(b"q");
-    let ended = session.end(LEAVES_THE_SCREEN);
-    assert_eq!(ended.code, 0, "{}", ended.shown);
-    assert!(ended.terminal_is_as_it_was);
-}
-
-#[test]
 fn a_state_file_that_cannot_be_opened_is_said_before_the_terminal_is_taken() {
     let repo = repository::repo(repository::COVER_UNSENT, false);
     let home = tempfile::tempdir().expect("a home");
@@ -2060,11 +1755,11 @@ fn asked_in(dir: &Path, args: &[&str], env: &[(&str, String)]) -> Session {
     Session::started(args, None, Some((dir, &env)))
 }
 
-/// A repository whose series has somewhere to go, so that b4 comes to its own question, with
-/// what a session of the command line's `send` needs around it: the repository, a home, a
-/// directory for what is written out, and the environment of the session.
+/// A repository whose series has somewhere to go, with what a session of the command line's
+/// `preview` needs around it: the repository, a home, a directory for what is written out,
+/// and the environment of the session.
 #[allow(clippy::expect_used)]
-fn about_to_send() -> (TempDir, TempDir, TempDir, Vec<(&'static str, String)>) {
+fn somewhere_to_go() -> (TempDir, TempDir, TempDir, Vec<(&'static str, String)>) {
     let repo = repository::repo(repository::COVER_UNSENT, true);
     repository::checkout(repo.path(), "b4/probe");
     let configured = Command::new("git")
@@ -2102,105 +1797,60 @@ fn versions_sent(repo: &Path) -> Vec<u8> {
     output.stdout
 }
 
-/// Whether the command has written the series out, spelled the command, and asks whether to
-/// send.
-fn asks_whether_to_send(session: &Session) -> bool {
-    session.shows("Send? [y/N] ") && session.shows("b4 send --reflect --no-sign")
-}
-
-/// Whether what the terminal was told hands the series over to b4 on the main terminal
-/// before b4's own question: the screen left first, then the branch, the whole command, and
-/// whose a break is there.
-fn hands_over_before_asking(shown: &str, branch: &str, command: &str) -> bool {
-    let last = |text: &str| shown.rfind(text);
-    let Some(hands) = last(&format!("loreroll hands {branch} over to b4, which runs:")) else {
-        return false;
-    };
-    let Some(asks) = shown[hands..].find("Ctrl-C to abort").map(|at| hands + at) else {
-        return false;
-    };
-    let said = &shown[hands..asks];
-    said.contains(command)
-        && said.contains("b4 is asking below · Ctrl-C belongs to b4")
-        && last(LEAVES_THE_SCREEN).is_some_and(|left| left < hands)
-}
-
 #[test]
-fn sending_is_asked_of_the_terminal_first_and_b4_asks_once_more() {
+fn preview_on_a_terminal_shows_what_would_go_out_spells_the_commands_and_asks_nothing() {
     if !repository::has(&["b4", "--version"]) {
         eprintln!("b4 is not installed here: nothing to ask of it");
         return;
     }
-    let (repo, _home, scratch, surroundings) = about_to_send();
+    let (repo, _home, scratch, surroundings) = somewhere_to_go();
 
-    // Answered no: nothing was sent, and b4 was not asked anything.
-    let mut session = asked_in(
-        repo.path(),
-        &["send", "--reflect", "--no-sign"],
-        &surroundings,
-    );
+    // Written out, shown, the commands spelled, and the command ended: b4 was asked nothing.
+    let session = asked_in(repo.path(), &["preview", "--no-sign"], &surroundings);
+    let ended = session.end("to everyone they are addressed to");
+    assert_eq!(ended.code, 0, "{}", ended.shown);
     assert!(
-        asks_whether_to_send(&session),
-        "the terminal is asked first, the command spelled:\n{}",
-        screen(&session)
-    );
-    session.press(b"n\n");
-    let ended = session.end("nothing was sent");
-    assert_eq!(ended.code, 1, "{}", ended.shown);
-    assert!(
-        !ended.shown.contains("Ctrl-C to abort"),
-        "b4 was asked nothing:\n{}",
+        ended
+            .shown
+            .contains("Nothing was sent: loreroll never sends."),
+        "{}",
         ended.shown
     );
+    assert!(
+        ended
+            .shown
+            .contains("b4 send --reflect --no-sign  to you alone first"),
+        "{}",
+        ended.shown
+    );
+    assert!(!ended.shown.contains("Ctrl-C to abort"), "{}", ended.shown);
     assert!(ended.terminal_is_as_it_was);
-    assert!(versions_sent(repo.path()).is_empty());
+    assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
     assert!(
         nothing_left(&scratch),
         "what was written out goes with the command that wrote it"
     );
 
-    // Answered yes: b4 runs, and asks once more before anything leaves. Said no there too.
-    let mut session = asked_in(
-        repo.path(),
-        &["send", "--reflect", "--no-sign"],
-        &surroundings,
-    );
-    assert!(asks_whether_to_send(&session), "{}", screen(&session));
-    session.press(b"y\n");
-    assert!(
-        session.shows("Ctrl-C to abort"),
-        "b4 asks once more before anything leaves:\n{}",
-        screen(&session)
-    );
-    session.press(b"\x03");
-    let ended = session.end("");
-
-    // The break is b4's: the command ends as on a break of its own, and what was written out
-    // went with it.
-    assert_eq!(ended.code, 130, "{}", ended.shown);
-    assert!(ended.terminal_is_as_it_was);
-    assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
-    assert!(
-        nothing_left(&scratch),
-        "what was written out goes with the command, cut short as it was"
-    );
-
-    // A break typed at the question of the command's own ends it the same way.
-    let mut session = asked_in(
-        repo.path(),
-        &["send", "--reflect", "--no-sign"],
-        &surroundings,
-    );
-    assert!(asks_whether_to_send(&session), "{}", screen(&session));
-    session.press(b"\x03");
-    let ended = session.end("");
-    assert_eq!(ended.code, 130, "{}", ended.shown);
-    assert!(ended.terminal_is_as_it_was);
-    assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
-    assert!(
-        nothing_left(&scratch),
-        "what was written out goes with the command, cut short as it was"
-    );
+    // No flag sends: the command that once sent, and the flags it took, are refused by name.
+    for (args, said) in [
+        (
+            &["send"][..],
+            "loreroll sends nothing: `preview` shows what would go out and spells the b4 \
+             command to run yourself",
+        ),
+        (&["send", "--reflect"], "loreroll sends nothing"),
+        (&["preview", "--reflect"], "unknown option `--reflect`"),
+        (&["preview", "--live"], "unknown option `--live`"),
+    ] {
+        let session = asked_in(repo.path(), args, &surroundings);
+        let ended = session.end("the series as `status` does.");
+        assert_eq!(ended.code, 2, "{args:?}: {}", ended.shown);
+        assert!(ended.shown.contains(said), "{args:?}: {}", ended.shown);
+        assert!(
+            !ended.shown.contains("Ctrl-C to abort"),
+            "{args:?}: b4 was asked nothing"
+        );
+    }
 }
 
 /// What git says of `args`, run in the repository as from another terminal while the command
@@ -2222,146 +1872,13 @@ fn said_outside(repo: &Path, args: &[&str]) {
     );
 }
 
-/// How a session of `send` ends with nothing sent, saying `why`: the command's own refusal,
-/// the exit code 1, b4 asked to send nothing, no version tagged and what was written out
-/// gone. Should the command let b4 come to its own question, that is answered with a break:
-/// the assertions fail then, and nothing is sent all the same.
-#[allow(clippy::expect_used)]
-fn nothing_sent(mut session: Session, repo: &Path, scratch: &TempDir, why: &str) {
-    if session.ends_or_shows(Duration::from_secs(20), "Ctrl-C to abort") {
-        session.press(b"\x03");
-    }
-    let ended = session.end(&format!("nothing was sent: {why}"));
-    assert_eq!(ended.code, 1, "{}", ended.shown);
-    assert!(
-        !ended.shown.contains("Ctrl-C to abort"),
-        "b4 was asked to send nothing:\n{}",
-        ended.shown
-    );
-    assert!(ended.terminal_is_as_it_was);
-    assert!(versions_sent(repo).is_empty(), "no version was sent");
-    assert!(
-        nothing_left(scratch),
-        "what was written out goes with the command that wrote it"
-    );
-}
-
 #[test]
-fn nothing_is_sent_for_a_series_that_moved_on_while_the_question_stood() {
+fn what_b4_wrote_with_the_work_tree_switched_meanwhile_is_no_preview() {
     if !repository::has(&["b4", "--version"]) {
         eprintln!("b4 is not installed here: nothing to ask of it");
         return;
     }
-    let (repo, _home, scratch, surroundings) = about_to_send();
-
-    // A commit lands on the branch while the question stands, as from another terminal.
-    let mut session = asked_in(
-        repo.path(),
-        &["send", "--reflect", "--no-sign"],
-        &surroundings,
-    );
-    assert!(asks_whether_to_send(&session), "{}", screen(&session));
-    said_outside(
-        repo.path(),
-        &[
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "probe: one more thing",
-        ],
-    );
-    session.press(b"y\n");
-    nothing_sent(
-        session,
-        repo.path(),
-        &scratch,
-        "the series changed since b4 wrote the messages out",
-    );
-
-    // A change is left in the work tree while the question stands.
-    let mut session = asked_in(
-        repo.path(),
-        &["send", "--reflect", "--no-sign"],
-        &surroundings,
-    );
-    assert!(asks_whether_to_send(&session), "{}", screen(&session));
-    std::fs::write(repo.path().join("a.c"), "changed, not committed\n").expect("a.c is changed");
-    session.press(b"y\n");
-    nothing_sent(
-        session,
-        repo.path(),
-        &scratch,
-        "the work tree of `b4/probe` has changes not committed since b4 wrote the messages out",
-    );
-}
-
-#[test]
-fn nothing_is_sent_of_a_work_tree_switched_to_another_branch_or_to_none_while_the_question_stood() {
-    if !repository::has(&["b4", "--version"]) {
-        eprintln!("b4 is not installed here: nothing to ask of it");
-        return;
-    }
-    let (repo, _home, scratch, surroundings) = about_to_send();
-    // Another branch, with a series of its own on it: b4 sends whichever branch the work tree
-    // has checked out, and what would go out of it was written out by no one.
-    said_outside(repo.path(), &["checkout", "-q", "-b", "b4/another"]);
-    said_outside(
-        repo.path(),
-        &[
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "probe: another series",
-        ],
-    );
-    said_outside(repo.path(), &["checkout", "-q", "b4/probe"]);
-
-    // The work tree is switched to it while the question stands, cleanly: the branch as it
-    // was, and nothing uncommitted. The series is named, for the other was committed to last.
-    let mut session = asked_in(
-        repo.path(),
-        &["send", "--reflect", "--no-sign", "b4/probe"],
-        &surroundings,
-    );
-    assert!(asks_whether_to_send(&session), "{}", screen(&session));
-    said_outside(repo.path(), &["checkout", "-q", "b4/another"]);
-    session.press(b"y\n");
-    nothing_sent(
-        session,
-        repo.path(),
-        &scratch,
-        "the work tree has `b4/another` checked out since b4 wrote the messages out, and not `b4/probe`",
-    );
-
-    // Detached at the very commit of the branch while the question stands: no branch is
-    // checked out.
-    said_outside(repo.path(), &["checkout", "-q", "b4/probe"]);
-    let mut session = asked_in(
-        repo.path(),
-        &["send", "--reflect", "--no-sign", "b4/probe"],
-        &surroundings,
-    );
-    assert!(asks_whether_to_send(&session), "{}", screen(&session));
-    said_outside(repo.path(), &["checkout", "-q", "--detach"]);
-    session.press(b"y\n");
-    nothing_sent(
-        session,
-        repo.path(),
-        &scratch,
-        "the work tree has no branch checked out since b4 wrote the messages out: HEAD is detached",
-    );
-}
-
-#[test]
-fn what_b4_wrote_with_the_work_tree_switched_meanwhile_is_no_preview_and_sends_nothing_once_switched_back()
- {
-    if !repository::has(&["b4", "--version"]) {
-        eprintln!("b4 is not installed here: nothing to ask of it");
-        return;
-    }
-    let (repo, _home, scratch, mut surroundings) = about_to_send();
+    let (repo, _home, scratch, mut surroundings) = somewhere_to_go();
     another_series(repo.path());
     let (_room, asked, hold, release, held) = held_b4();
     surroundings.push((
@@ -2375,28 +1892,23 @@ fn what_b4_wrote_with_the_work_tree_switched_meanwhile_is_no_preview_and_sends_n
 
     // b4 is asked to write the messages out, and held before it does.
     std::fs::write(&hold, b"").expect("b4 is held from now on");
-    let mut session = asked_in(
+    let session = asked_in(
         repo.path(),
-        &["send", "--reflect", "--no-sign", "b4/probe"],
+        &["preview", "--no-sign", "b4/probe"],
         &surroundings,
     );
     until_b4_is_asked_to_write(&asked);
 
     // Meanwhile the work tree is switched to the other series, as from another terminal, and
-    // b4 is let go: what it wrote is of that one, no preview of this. Nothing is asked of
-    // anyone, and the command ends with its refusal.
+    // b4 is let go: what it wrote is of that one, no preview of this. The command ends with
+    // its refusal, and shows nothing of what was written.
     said_outside(repo.path(), &["checkout", "-q", "b4/another"]);
     std::fs::write(&release, b"").expect("b4 is let go");
-    assert!(
-        !session.ends_or_shows(Duration::from_secs(20), "Send? [y/N] "),
-        "nothing is asked of what b4 wrote with the work tree elsewhere:\n{}",
-        screen(&session)
-    );
     let ended = session.end("the work tree has `b4/another` checked out, and not `b4/probe`");
     assert_eq!(ended.code, 1, "{}", ended.shown);
     assert!(
-        !ended.shown.contains("Ctrl-C to abort"),
-        "b4 was asked to send nothing:\n{}",
+        !ended.shown.contains("as they would go out"),
+        "nothing of what b4 wrote is shown:\n{}",
         ended.shown
     );
     assert!(ended.terminal_is_as_it_was);
@@ -2406,18 +1918,24 @@ fn what_b4_wrote_with_the_work_tree_switched_meanwhile_is_no_preview_and_sends_n
         "what b4 wrote of the other series goes with the command that would not have it"
     );
 
-    // Switched back, the refused messages are nothing to send from: the next run has b4
-    // write them out anew before anything is asked, and sends nothing unless said so.
+    // Switched back, the next run has b4 write them out anew, and shows them with the
+    // commands spelled: nothing is asked of anyone.
     said_outside(repo.path(), &["checkout", "-q", "b4/probe"]);
-    let mut session = asked_in(
+    let session = asked_in(
         repo.path(),
-        &["send", "--reflect", "--no-sign", "b4/probe"],
+        &["preview", "--no-sign", "b4/probe"],
         &surroundings,
     );
-    assert!(asks_whether_to_send(&session), "{}", screen(&session));
-    session.press(b"n\n");
-    let ended = session.end("nothing was sent");
-    assert_eq!(ended.code, 1, "{}", ended.shown);
+    let ended = session.end("to everyone they are addressed to");
+    assert_eq!(ended.code, 0, "{}", ended.shown);
+    assert!(
+        ended.shown.contains("as they would go out")
+            && ended
+                .shown
+                .contains("Nothing was sent: loreroll never sends."),
+        "{}",
+        ended.shown
+    );
     assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
     assert!(nothing_left(&scratch));
 }
@@ -2438,7 +1956,7 @@ fn what_b4_wrote_with_the_work_tree_switched_meanwhile_is_no_preview_in_the_work
         std::env::var("PATH").expect("a path")
     );
     // The series of b4/probe, which is not the one committed to last.
-    let (scratch, mut session) = unsent_in(&repo, &["b4/probe"], &[("PATH", &path)], None);
+    let (scratch, mut session) = unsent_in(&repo, &["b4/probe"], &[("PATH", &path)]);
 
     // The work tree is switched to the other series before the tab is opened, as in another
     // terminal: b4 would write that one out, so it is asked to write nothing.
@@ -2486,39 +2004,34 @@ fn what_b4_wrote_with_the_work_tree_switched_meanwhile_is_no_preview_in_the_work
         screen(&session)
     );
 
-    // Switched back, what was refused is no preview to send from: s asks nothing of anyone.
+    // Switched back, what was refused is nothing to copy a command from: c says so.
     said_outside(repo.path(), &["checkout", "-q", "b4/probe"]);
-    session.press(b"s");
+    session.press(b"c");
     assert!(
-        session.shows_all(&["nothing is sent unseen: r asks b4 again."]),
-        "nothing is asked:\n{}",
+        session.shows_all(&["b4 has not written the messages out: r asks b4."]),
+        "nothing is copied:\n{}",
         screen(&session)
     );
     assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
 
-    // S has b4 write them out without a signature, for the series as it stands: that is
-    // what is looked over before anything is asked.
+    // S has b4 write them out without a signature, and c copies the command that would send
+    // them: loreroll sends nothing itself.
     session.press(b"S");
     assert!(
         session.comes_to(
-            &["1 message as they would go out"],
-            &["nothing is sent unseen"]
+            &[
+                "1 message as they would go out",
+                "c copies: b4 send --reflect --no-sign",
+            ],
+            &["b4 has not written the messages out"]
         ),
         "b4 wrote them out anew:\n{}",
         screen(&session)
     );
-    session.press(b"s");
+    session.press(b"c");
     assert!(
-        session.shows_all(&["what would go out for b4/probe, and to whom:"]),
-        "the box asks whether, and to whom:\n{}",
-        screen(&session)
-    );
-    session.looked_over();
-    session.press(b"n");
-    assert!(
-        session.comes_to(&["1 message as they would go out"], &["and to whom:"]),
-        "n sends nothing, and the box is gone:\n{}",
-        screen(&session)
+        session.shows(&copied("b4 send --reflect --no-sign")),
+        "the command is copied through the terminal"
     );
     assert!(versions_sent(repo.path()).is_empty(), "no version was sent");
     assert!(

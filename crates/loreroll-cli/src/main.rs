@@ -12,7 +12,6 @@ use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
 
 use loreroll_core::Error;
 use loreroll_core::action;
@@ -25,13 +24,13 @@ use loreroll_core::lore::{Cache, LoadInfo, LoreClient, Revalidate, load};
 use loreroll_core::model::{ActionPlan, ActionStep, AnchoredThread, LoreLocator, ThreadOrigin};
 use loreroll_core::preflight;
 use loreroll_core::review::{self, Mailbox, Sources};
-use loreroll_core::send::{self, Whom};
+use loreroll_core::send;
 use loreroll_core::store::Store;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::iterator::Signals;
 use tui::render::printable;
 
-use args::{Bench, Check, Command, EditCover, Open, Send, Status, Trailers};
+use args::{Bench, Check, Command, EditCover, Open, Preview, Status, Trailers};
 
 /// Width of the text printed when there is no terminal to draw on.
 const TEXT_WIDTH: u16 = 100;
@@ -85,7 +84,7 @@ fn main() -> ExitCode {
         Command::Trailers(asked) => show_trailers(asked),
         Command::Check(asked) => show_check(asked),
         Command::EditCover(asked) => edit_cover(asked),
-        Command::Send(asked) => send_series(asked),
+        Command::Preview(asked) => preview(asked),
     }
 }
 
@@ -435,13 +434,13 @@ fn edited_cover(asked: EditCover) -> ExitCode {
     tell(asked.json, || told.json(), told.text())
 }
 
-/// Shows what would go out for a series, the messages as b4 would send them, and sends them
-/// only where the terminal is asked first: as JSON when asked, as text otherwise. Nothing is
-/// sent with `--json`.
-fn send_series(asked: Send) -> ExitCode {
-    // From the room b4 writes into to b4 asking on the terminal, a signal that lands is held
-    // off: it is answered once what the command holds went with it.
-    let mut held = match Held::off() {
+/// Shows what would go out for a series, the messages as b4 would send them, and spells the
+/// commands that would send them: as JSON when asked, as text otherwise. Nothing is sent:
+/// sending is the person's own doing.
+fn preview(asked: Preview) -> ExitCode {
+    // While b4 writes into the room of the command's, a signal that lands is held off: it is
+    // answered once what the command holds went with it.
+    let held = match Held::off() {
         Ok(held) => held,
         Err(failure) => return complain(&failure),
     };
@@ -449,130 +448,41 @@ fn send_series(asked: Send) -> ExitCode {
         Ok(found) => found,
         Err(failure) => return held.answer(complain(&failure)),
     };
-    let code = written_out(&asked, &git, &series, &mut held);
+    let code = match send::preview(&git, &series, asked.sign) {
+        Ok(written) => match report::Preview::of(&series, &written, asked.sign) {
+            Ok(told) => tell(asked.json, || told.json(), told.text()),
+            Err(error) => complain(&error.into()),
+        },
+        Err(refusal) => complain(&refused_of(&series.branch, refusal)),
+    };
     held.answer(code)
 }
 
-fn written_out(asked: &Send, git: &Git, series: &Series, held: &mut Held) -> ExitCode {
-    // Sent from nowhere but the terminal, where what goes out is seen and said so: said
-    // before b4 is asked to write anything out.
-    if asked.whom.is_some() && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
-        return complain(&Failure::Said(String::from(
-            "sending needs the terminal, to ask first: nothing was sent. `loreroll send` \
-             shows the messages as they would go out, and sends nothing",
-        )));
-    }
-    // What b4 wrote stands for the series as it stood all the while b4 was at it, in the work
-    // tree that had its branch checked out: where it stood then comes with the messages, and
-    // nothing goes out that was written out for no one series.
-    let preview = match send::preview(git, series, asked.sign) {
-        Ok(preview) => preview,
-        Err(refusal) => return complain(&refused_of(&series.branch, refusal)),
-    };
-    let stood = asked.whom.is_some().then(|| preview.stood().clone());
-    let told = match report::Preview::of(series, &preview, asked.sign) {
-        Ok(told) => told,
-        Err(error) => return complain(&error.into()),
-    };
-    let Some(whom) = asked.whom else {
-        return tell(asked.json, || told.json(), told.text());
-    };
-    let step = match send::step(series, whom, asked.sign) {
-        Ok(step) => step,
-        Err(refusal) => return complain(&refused_of(&series.branch, refusal)),
-    };
-    let goes_to = match whom {
-        Whom::Myself => "you alone",
-        Whom::Everyone => "everyone they are addressed to",
-    };
-    {
-        let mut out = io::stdout().lock();
-        let _ = writeln!(
-            out,
-            "{}\n\nThey go to {goes_to}:\n    {}\n\nb4 asks once more before anything leaves.\nSend? [y/N] ",
-            told.listed(),
-            step.shown()
-        );
-        let _ = out.flush();
-    }
-    if !said_yes(held) {
-        return complain(&Failure::Said(String::from("nothing was sent")));
-    }
-    if let Some(stood) = &stood
-        && let Err(moved) = stood.stands(git)
-    {
-        return complain(&Failure::Said(format!("nothing was sent: {moved}")));
-    }
-    match action::send(&step, git.environment(), Stdio::inherit()) {
-        Ok(Some(0)) => ExitCode::SUCCESS,
-        Ok(status) => complain(&ended_with(&step, status, "")),
-        Err(error) => complain(&error.into()),
-    }
-}
-
-/// The signals that end the program, held off while b4 has the terminal or rewrites the
-/// branch: a break typed there is b4's, and the program ends with the signal's number once
-/// b4 ended and what the command holds went with it. Once held they stay held: signal-hook
-/// puts no default back, so `answer` is what ends the command.
+/// The signals that end the program, held off while b4 rewrites the branch or writes the
+/// messages out, or the editor has the terminal: a break typed there is theirs, and the
+/// program ends with the signal's number once they ended and what the command holds went
+/// with it. Once held they stay held: signal-hook puts no default back, so `answer` is what
+/// ends the command.
 struct Held {
     signals: Signals,
-    /// The first that came, once one did.
-    signal: Option<i32>,
 }
 
 impl Held {
     fn off() -> Result<Self, Failure> {
         Ok(Self {
             signals: Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM])?,
-            signal: None,
         })
-    }
-
-    /// Whether one came since they were held off.
-    fn came(&mut self) -> bool {
-        if self.signal.is_none() {
-            self.signal = self.signals.pending().next();
-        }
-        self.signal.is_some()
     }
 
     /// How the command ends: with `code`, or with the number of a signal that came, as the
     /// program would have ended by it.
     fn answer(mut self, code: ExitCode) -> ExitCode {
-        let signal = self.signals.pending().next().or(self.signal);
-        if let Some(signal) = signal {
+        if let Some(signal) = self.signals.pending().next() {
             let _ = io::stdout().flush();
             std::process::exit(128 + signal);
         }
         code
     }
-}
-
-/// Whether a line saying `y` was typed on the terminal. The signals are held off while the
-/// line is waited for, as b4 is about to have the terminal: one that comes ends the wait.
-fn said_yes(held: &mut Held) -> bool {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-
-    let stdin = io::stdin();
-    let mut typed = [PollFd::new(&stdin, PollFlags::IN)];
-    let Ok(until) = Timespec::try_from(Duration::from_millis(100)) else {
-        return false;
-    };
-    while !held.came() {
-        if let Err(error) = poll(&mut typed, Some(&until)) {
-            // Interrupted, the terminal is asked again; anything else ends the waiting.
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return false;
-        }
-        if !typed[0].revents().contains(PollFlags::IN) {
-            continue;
-        }
-        let mut answer = String::new();
-        return io::stdin().read_line(&mut answer).is_ok() && answer.trim() == "y";
-    }
-    false
 }
 
 /// The series `branch` names in the repository around the current directory — the one

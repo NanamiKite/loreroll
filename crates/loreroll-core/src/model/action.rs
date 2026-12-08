@@ -39,8 +39,6 @@ pub enum Risk {
     ReadOnly,
     /// The repository it is run in.
     LocalMutate,
-    /// Mail goes out. It is never run without the person saying so.
-    Send,
 }
 
 impl ActionPlan {
@@ -163,7 +161,6 @@ mod tests {
         };
         assert!(!plan(vec![step(Risk::ReadOnly)]).needs_confirm());
         assert!(plan(vec![step(Risk::LocalMutate)]).needs_confirm());
-        assert!(plan(vec![step(Risk::Send)]).needs_confirm());
     }
 
     #[test]
@@ -232,16 +229,16 @@ mod tests {
 
     #[test]
     fn a_step_survives_the_json_round_trip_with_its_absent_input_as_null() {
-        let said = serde_json::to_string(&step(Risk::Send)).expect("it is written");
+        let said = serde_json::to_string(&step(Risk::LocalMutate)).expect("it is written");
         assert!(said.contains("\"stdin\":null"), "{said}");
-        assert!(said.contains("\"risk\":\"send\""), "{said}");
+        assert!(said.contains("\"risk\":\"local_mutate\""), "{said}");
         let back: ActionStep = serde_json::from_str(&said).expect("it is read back");
-        assert_eq!(back, step(Risk::Send));
+        assert_eq!(back, step(Risk::LocalMutate));
     }
 
     #[test]
     fn a_step_with_its_environment_survives_the_json_round_trip_as_an_object() {
-        let said = serde_json::to_string(&step(Risk::Send)).expect("it is written");
+        let said = serde_json::to_string(&step(Risk::LocalMutate)).expect("it is written");
         assert!(said.contains("\"env\":{}"), "{said}");
 
         let asked = step(Risk::LocalMutate).with_git_config("core.editor", "code --wait");

@@ -14,8 +14,8 @@
 //! version's comments against the series as the branch holds it now. [`preflight`] has b4
 //! check the patches before they are sent and names how a finding is fixed by hand, [`cover`]
 //! reads and changes whom the cover letter names, [`send`] has the messages written out to be
-//! looked over and names the step that sends them, and [`action`] runs what a plan says, with
-//! the editor [`editor`] names.
+//! looked over and spells the commands that would send them, which loreroll never runs, and
+//! [`action`] runs what a plan says, with the editor [`editor`] names.
 //!
 //! Two numbers version what comes out. [`SCHEMA_VERSION`] changes when the JSON shape changes;
 //! within one schema version only additive changes are made. [`ENGINE_REVISION`] changes when
@@ -26,7 +26,7 @@
 
 use std::fmt;
 
-pub const SCHEMA_VERSION: u16 = 1;
+pub const SCHEMA_VERSION: u16 = 2;
 pub const ENGINE_REVISION: u32 = 2;
 
 /// Largest thread accepted once decompressed, in bytes.

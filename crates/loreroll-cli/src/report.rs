@@ -10,7 +10,7 @@ use loreroll_core::cover::{self, Recipient, Tag};
 use loreroll_core::local::{LocalPatch, Series};
 use loreroll_core::model::{ActionPlan, ActionStep, AnchoredThread, MsgId};
 use loreroll_core::review::{Review, Summary};
-use loreroll_core::send::{self, Sign, Whom};
+use loreroll_core::send::{self, Sign};
 use loreroll_core::{ENGINE_REVISION, Error, SCHEMA_VERSION};
 
 use crate::Failure;
@@ -612,11 +612,8 @@ pub struct Preview<'a> {
     pub sign: Sign,
     /// The messages in the order they go out.
     pub messages: Vec<Written<'a>>,
-    /// The step that sends them to the person alone, as it would run. `None` when the series
-    /// is checked out in no work tree, or has changes not committed.
-    pub to_myself: Option<ActionStep>,
-    /// The step that sends them to everyone they are addressed to, as it would run.
-    pub to_everyone: Option<ActionStep>,
+    /// The commands that would send them, for the person to run: loreroll runs none of them.
+    pub commands: &'a send::Commands,
     /// What b4 said of writing them, on standard error.
     pub b4: &'a str,
 }
@@ -640,8 +637,7 @@ impl<'a> Preview<'a> {
             version: series.cover.tracking.series.revision,
             sign,
             messages,
-            to_myself: send::step(series, Whom::Myself, sign).ok(),
-            to_everyone: send::step(series, Whom::Everyone, sign).ok(),
+            commands: written.commands(),
             b4: written.said(),
         })
     }
@@ -653,30 +649,22 @@ impl<'a> Preview<'a> {
 
     /// The same, as lines for a terminal or a pipe, with no newline after the last.
     pub fn text(&self) -> String {
-        let told = if self.sign == Sign::Not {
-            " --no-sign"
-        } else {
-            ""
-        };
-        let mut lines = vec![
+        let commands = &self.commands;
+        let room = commands.to_myself.len().max(commands.to_everyone.len());
+        [
             self.listed(),
             String::new(),
-            String::from("Nothing was sent."),
-        ];
-        if self.to_myself.is_some() {
-            lines.push(format!(
-                "To send them to you alone first: `loreroll send --reflect{told} {}`.",
-                self.branch
-            ));
-        }
-        if self.to_everyone.is_some() {
-            lines.push(format!(
-                "To send them to everyone they are addressed to: `loreroll send --live{told} \
-                 {}`.",
-                self.branch
-            ));
-        }
-        lines.join("\n")
+            format!(
+                "Nothing was sent: loreroll never sends. To send, run b4 yourself, in {}:",
+                commands.cwd.display()
+            ),
+            format!("  {:<room$}  to you alone first", commands.to_myself),
+            format!(
+                "  {:<room$}  to everyone they are addressed to",
+                commands.to_everyone
+            ),
+        ]
+        .join("\n")
     }
 
     /// The messages as they would go out, each with whom it goes to.
@@ -864,7 +852,7 @@ mod tests {
         assert_eq!(
             status.json().expect("JSON"),
             r#"{
-  "schema_version": 1,
+  "schema_version": 2,
   "engine_revision": 2,
   "root": "/home/probe/w",
   "current": "main",
@@ -1202,15 +1190,19 @@ mod tests {
                 text: String::from(text),
             })
             .collect();
+        let commands = send::Commands {
+            cwd: std::path::PathBuf::from("/home/ada/linux"),
+            to_myself: String::from("b4 send --reflect --no-sign"),
+            to_everyone: String::from("b4 send --no-sign"),
+        };
         let told = Preview {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             engine_revision: 2,
             branch: "b4/probe",
             version: 2,
             sign: Sign::Not,
             messages,
-            to_myself: None,
-            to_everyone: None,
+            commands: &commands,
             b4: "DRYRUN: Would have sent 2 messages",
         };
 
@@ -1227,11 +1219,27 @@ mod tests {
         );
         assert_eq!(
             told.text(),
-            format!("{}\n\nNothing was sent.", told.listed())
+            format!(
+                concat!(
+                    "{}\n\nNothing was sent: loreroll never sends. To send, run b4 yourself, in ",
+                    "/home/ada/linux:\n  b4 send --reflect --no-sign  to you alone first\n  b4 send ",
+                    "--no-sign            to everyone they are addressed to",
+                ),
+                told.listed()
+            )
         );
         let json = told.json().expect("it is written");
         assert!(json.contains("\"sign\": \"not\""), "{json}");
-        assert!(json.contains("\"to_myself\": null"), "{json}");
+        assert!(
+            json.contains(concat!(
+                "\"commands\": {\n",
+                "    \"cwd\": \"/home/ada/linux\",\n",
+                "    \"to_myself\": \"b4 send --reflect --no-sign\",\n",
+                "    \"to_everyone\": \"b4 send --no-sign\"\n",
+                "  }"
+            )),
+            "{json}"
+        );
         assert!(
             json.contains(concat!(
                 "    {\n",

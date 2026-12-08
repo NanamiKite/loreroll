@@ -798,7 +798,7 @@ pub fn bar<'t>(
 /// The action bar under the status line: what the keys of the mode are, each as `said` names
 /// it — `p before sending` —, in the order the mode lists them, on one line where they fit
 /// and on two where they do not. Where two lines do not hold them all, what is not `kept` —
-/// no yes, no no, no way out and no list of commands — is left out first.
+/// no yes, no way out and no list of commands — is left out first.
 pub fn actions(width: usize, said: &[(&str, bool)], style: Style) -> Vec<Line<'static>> {
     /// The texts as lines at most `width` cells wide, each text whole on one of them.
     fn lines(width: usize, texts: &[&str]) -> Vec<String> {

@@ -60,12 +60,12 @@ Pre-release. What works:
 - A personal `[x]` checklist of review comments, kept in the state file.
 - Outdated comments: a comment that cannot stand where it was sent says why.
 - Collecting the trailers a review collected with `b4 trailers`: which `b4` would add, and adding them to the patches.
-- `check`, `edit-cover` and `send`: what the checker said of each patch, whom the cover letter names, and the messages as they would go out.
+- `check`, `edit-cover` and `preview`: what the checker said of each patch, whom the cover letter names, and the messages as they would go out, with the commands that would send them.
 - The panel the workbench opens with `p`: a finding fixed in the editor at its line, the cover letter taken as marked, and what would go out looked over before it is sent.
 
-The workbench and `status` read only: to read a series they run `git` and `b4 prep --show-info`. `trailers` lists the trailers `b4` would add. `trailers --apply`, and `y` in the box of trailers, have `b4` rewrite the commits of the branch. `check` says what the checker found and rewrites nothing. `edit-cover` says whom the cover letter names; with `--collect`, as with `c` on its tab in the workbench, `b4` rewrites the letter, and with it every commit after it. `Enter` on a finding in the workbench rewrites the patch with what the editor left, and the patches after it. `send` has `b4` write the messages out to be looked over, and sends them only as follows.
+The workbench and `status` read only: to read a series they run `git` and `b4 prep --show-info`. `trailers` lists the trailers `b4` would add. `trailers --apply`, and `y` in the box of trailers, have `b4` rewrite the commits of the branch. `check` says what the checker found and rewrites nothing. `edit-cover` says whom the cover letter names; with `--collect`, as with `c` on its tab in the workbench, `b4` rewrites the letter, and with it every commit after it. `Enter` on a finding in the workbench rewrites the patch with what the editor left, and the patches after it. `preview` has `b4` write the messages out to be looked over, and spells the commands that would send them.
 
-Mail goes out only through `b4 send`, and only after a person says so on a terminal: with `send --reflect` or `send --live` on the command line and then a `y` there, whereupon `b4` asks once more itself; or in the workbench, with `s` on the tab of what would go out and then a second `y` in the box that asks. `send` alone sends nothing, `--json` never sends, and nothing is sent where no terminal can be asked. `--reflect` sends to the person alone, and is what stands under the mark first.
+loreroll sends nothing. It never runs `b4 send` without `-o`, nor `git send-email`: mail goes out only through `b4 send`, run by the person in their own terminal. `preview`, and the tab of what would go out in the workbench, have `b4` write the messages out with `b4 send -o` into a temporary directory and spell the two commands to send them by hand: `b4 send --reflect`, which sends them to the person who sends them and to nobody else, and `b4 send`, which sends them to everyone they are addressed to. On the tab, `c` and `C` copy them through the terminal.
 
 Planned, not there yet:
 
@@ -93,16 +93,15 @@ loreroll status [--json] [--refresh] [--cache-dir <dir>]
 loreroll trailers [--apply] [--json] [--refresh] [--cache-dir <dir>] [<branch>]
 loreroll check [--json] [<branch>]
 loreroll edit-cover [--collect] [--edit] [--json] [<branch>]
-loreroll send [--no-sign] [--json] [<branch>]
-loreroll send --reflect | --live [--no-sign] [<branch>]
+loreroll preview [--no-sign] [--json] [<branch>]
 loreroll --help | --version
 ```
 
 `<url>` is a thread address on a public-inbox instance, for example `https://lore.kernel.org/all/<msgid>/T/#u`. A `<msgid>` on its own is looked up on lore.kernel.org/all; `--` before it takes it as it is, so that one starting with `-` can be given. `--file` reads the thread from an mbox or mbox.gz file and `-` from stdin; neither touches the archive or the state file. `-` needs the thread piped in: with the terminal as its input the command is refused and the exit code is 2, whatever the output.
 
-With no command, loreroll is the workbench: it shows the series that `b4 prep` manages in the repository around the current directory, and opens on the one committed to last, or on `<branch>` when it is named. `status` tells of the same series and takes no thread. `trailers` is about one series: the one on `<branch>`, or the one committed to last when no branch is named. With `--refresh`, the workbench and `status` ask the archive about every thread the cache holds, and `trailers` about the one it reads. `--json` is refused for the workbench, which draws on a terminal; `status --json`, `trailers --json`, `check --json`, `edit-cover --json` and `send --json` print as JSON.
+With no command, loreroll is the workbench: it shows the series that `b4 prep` manages in the repository around the current directory, and opens on the one committed to last, or on `<branch>` when it is named. `status` tells of the same series and takes no thread. `trailers` is about one series: the one on `<branch>`, or the one committed to last when no branch is named. With `--refresh`, the workbench and `status` ask the archive about every thread the cache holds, and `trailers` about the one it reads. `--json` is refused for the workbench, which draws on a terminal; `status --json`, `trailers --json`, `check --json`, `edit-cover --json` and `preview --json` print as JSON.
 
-`check`, `edit-cover` and `send` are about one series as `trailers` is: the one on `<branch>`, or the one committed to last when no branch is named. `check` and `send` have `b4` work in the work tree the branch is checked out in, and are refused, with the exit code 1, when the branch is checked out in no work tree or that work tree has changes not committed. `edit-cover` tells of the letter whatever the work tree holds; its `--collect` and `--edit` need the branch checked out in a work tree without changes not committed. The three take no `--refresh` and no `--cache-dir`, and ask neither the archive nor the state file. `check` has `b4` say what the checker found in each patch. `edit-cover` says whom the cover letter names, and has `b4` collect into the letter or opens it in the editor. `send` has `b4` write the messages out as they would go out and shows them; they are sent only with `--reflect` or `--live`, after the terminal is asked.
+`check`, `edit-cover` and `preview` are about one series as `trailers` is: the one on `<branch>`, or the one committed to last when no branch is named. `check` and `preview` have `b4` work in the work tree the branch is checked out in, and are refused, with the exit code 1, when the branch is checked out in no work tree or that work tree has changes not committed. `edit-cover` tells of the letter whatever the work tree holds; its `--collect` and `--edit` need the branch checked out in a work tree without changes not committed. The three take no `--refresh` and no `--cache-dir`, and ask neither the archive nor the state file. `check` has `b4` say what the checker found in each patch. `edit-cover` says whom the cover letter names, and has `b4` collect into the letter or opens it in the editor. `preview` has `b4` write the messages out as they would go out and shows them, with the commands that would send them.
 
 A thread is shown in one of three ways:
 
@@ -236,21 +235,23 @@ loreroll: b4 prep --auto-to-cc in /home/ada/linux: exited with status 1: CRITICA
 
 A `<branch>` that is none of the series, a repository with none, and a directory in none are refused as for `check`.
 
-### `send`
+### `preview`
 
-`send` has `b4 send -o` write the messages of the series out as they would go out, the cover letter first and then each patch, into a temporary directory under `TMPDIR` that goes with the command. Nothing is sent and no tag is made. The messages are listed by the file `b4` wrote each in and by subject, each with whom it is to, and whom it copies:
+`preview` has `b4 send -o` write the messages of the series out as they would go out, the cover letter first and then each patch, into a temporary directory under `TMPDIR` that goes with the command. Nothing is sent and no tag is made. The messages are listed by the file `b4` wrote each in and by subject, each with whom it is to, and whom it copies; under the list stand the commands that would send them, for the person to run:
 
 ```text
 b4/probe, v1: 1 message as they would go out, not signed as asked
   0001-frobnicator-check-the-return-value.eml  [PATCH] frobnicator: check the return value
     to: Series List <series@example.org>
 
-Nothing was sent.
-To send them to you alone first: `loreroll send --reflect --no-sign b4/probe`.
-To send them to everyone they are addressed to: `loreroll send --live --no-sign b4/probe`.
+Nothing was sent: loreroll never sends. To send, run b4 yourself, in /home/ada/linux:
+  b4 send --reflect --no-sign  to you alone first
+  b4 send --no-sign            to everyone they are addressed to
 ```
 
-A single patch goes out with no cover letter. `b4` signs the messages as the person has it configured, and sends nothing it cannot sign: with no key to sign with the exit code is 1, and the last of what `b4` said is on stderr, with `--json` too. `--no-sign` has `b4` not sign, and the listing says so:
+`b4 send --reflect` sends the series to the person who sends it and to nobody else, to see that all arrives as it should; `b4 send` sends it to everyone it is addressed to, then tags the series as sent and rerolls it to the next revision. Each carries `--no-sign` when `b4` was asked not to sign. Both are to be run in the work tree of the branch, and `b4` asks to proceed before anything leaves.
+
+A single patch goes out with no cover letter. `b4` signs the messages as the person has it configured, and writes nothing out it cannot sign: with no key to sign with the exit code is 1, and the last of what `b4` said is on stderr, with `--json` too. `--no-sign` has `b4` not sign, and the listing says so:
 
 ```text
 loreroll: b4/probe: b4 send -o <dir> in /home/ada/linux: exited with status 1: CRITICAL: Error signing: no key configured
@@ -259,19 +260,7 @@ loreroll: b4/probe: b4 send -o <dir> in /home/ada/linux: exited with status 1: C
 CRITICAL: patatt.signingkey is not set
 ```
 
-With `--reflect` the series goes to the person alone, as `b4 send --reflect` sends it; with `--live`, to everyone it is addressed to. The messages are written out and listed first; then the command is spelled on the terminal and a `y` is needed, and `b4` asks once more itself:
-
-```text
-They go to you alone:
-    b4 send --reflect --no-sign
-
-b4 asks once more before anything leaves.
-Send? [y/N]
-```
-
-Any other answer ends the command with `loreroll: nothing was sent` and the exit code 1. Without a terminal to ask nothing is sent either: the exit code is 1, and the sentence on stderr begins `sending needs the terminal, to ask first: nothing was sent.` `--reflect` with `--live` is refused, and so is either with `--json`, which never sends: the exit code is 2, and the sentence comes with the help. A break typed at either question, the command's own or the one `b4` asks, ends the command with the exit code `130`, and what was written out went with it: nothing is left under `TMPDIR`.
-
-Said `y`, the series is looked at once more before `b4` is asked to send, for what goes out is what was written out. `b4` sends the branch the work tree has checked out, so the work tree is looked at as well as the branch. When the branch moved on since the messages were written out, when its work tree has changes not committed, or when it has another branch checked out since, or none, with `HEAD` detached, nothing is sent: the exit code is 1, and the sentence on stderr is `loreroll: nothing was sent: the series changed since b4 wrote the messages out`, ``loreroll: nothing was sent: the work tree has `b4/another` checked out since b4 wrote the messages out, and not `b4/probe` ``, or names the work tree or `HEAD`. The work tree is looked at before `b4` is asked to write them out and once it is done as well, for `b4` writes out whichever branch it has checked out: a series that moved meanwhile is refused before anything is asked, the same way and with the same exit code, saying `loreroll: b4/probe: the series changed while b4 wrote the messages out`, and one whose work tree has another branch checked out, or none, ``loreroll: b4/probe: the work tree has `b4/another` checked out, and not `b4/probe` `` or `loreroll: b4/probe: the work tree has no branch checked out: HEAD is detached`. `loreroll send` with neither `--reflect` nor `--live` is refused the same way, showing nothing of what `b4` wrote, which goes with the command. Each look is at where the branch and its work tree are, not at the messages themselves: a branch moved on and moved back between two looks is not told from one that stood still.
+`b4` writes out whichever branch the work tree has checked out, so the work tree is looked at before `b4` is asked and once it is done, and what `b4` wrote is shown only when the series stood still throughout: with another branch checked out, or none, or with the series moved on meanwhile, nothing is shown of what `b4` wrote, and one sentence on stderr says which branch the work tree has checked out, or that the series changed while `b4` wrote the messages out.
 
 The rest is refused as for `check`: no series on the branch named or in the repository, a branch checked out in no work tree, a work tree with changes not committed.
 
@@ -279,7 +268,7 @@ The rest is refused as for `check`: no series on the branch named or in the repo
 
 The interface is one column. It opens on the newest series version, at its first patch. From the top: the comments that belong to no line, the patch title, its commit message and the notes below `---`, then every file, hunk and diff line. A comment about a line is a card right under that line. A comment about a whole file stands at the end of that file. A thread without a patch series shows its comments alone.
 
-The bar above the column names the series version, the subject and the patch, and counts the values collected for each trailer tag (`Reviewed-by`, `Signed-off-by`, and so on). The status line under the column counts the comments by confidence and says what the program is doing or what the last key did; with nothing to say of that, only `loreroll` and the counts stand. At the very bottom stands the action bar, in the workbench as over a thread, which names the keys of whatever is shown — the page, the panel, a message, the box that asks whether anything goes out, the box of the trailers, the commands — from the same place those keys are answered by, so that it names no key that does nothing. It takes one line where its keys fit and two where they do not; where two lines do not hold them all, the yes, the no, the way out and the commands stay, and the rest goes first. A box drawn over the page never covers the status line or the action bar. The terminal is left as it was, however the session ends.
+The bar above the column names the series version, the subject and the patch, and counts the values collected for each trailer tag (`Reviewed-by`, `Signed-off-by`, and so on). The status line under the column counts the comments by confidence and says what the program is doing or what the last key did; with nothing to say of that, only `loreroll` and the counts stand. At the very bottom stands the action bar, in the workbench as over a thread, which names the keys of whatever is shown — the page, the panel, a message, the box of the trailers, the commands — from the same place those keys are answered by, so that it names no key that does nothing. It takes one line where its keys fit and two where they do not; where two lines do not hold them all, the yes, the way out and the commands stay, and the rest goes first. A box drawn over the page never covers the status line or the action bar. The terminal is left as it was, however the session ends.
 
 ### The workbench
 
@@ -299,19 +288,9 @@ The checker's findings are listed as `check` lists them, and the mark stands on 
 
 The tab of the cover letter says whom the letter names as it goes out, each with an `[x]` box: all are kept. `Space` keeps or drops the one under the mark. `Enter` has `b4` take the letter as marked, which rewrites it and every commit after it, and what the branch holds is then checked against what was marked, not what `b4` said. `c` has `b4` collect into the letter whom the patches name, and what `b4` said stays under the list. `e` opens the letter in the editor by way of `b4`. When every recipient is kept, `Enter` says the letter is as it goes out. A recipient the letter names twice is one in each place: the box under the mark keeps or drops that one.
 
-The tab of what would go out has `b4` write the messages out, as `send` does, into a temporary directory under `TMPDIR` that is taken away as soon as they are read in; they are listed with subject and `to:`. `Enter` shows a message as `b4` wrote it: its subject, its name and whom it goes to (`to:`, `cc:`) stay over the text, which scrolls with `j` `k`, `J` `K`, `PgDn` and `PgUp`; `Enter` leaves it for the list, and `q`, `Esc` and `p` close the panel, as before. While it is shown the tab answers none of its keys. When `b4` cannot sign, the panel says why and that `S` has `b4` not sign: `S` has `b4` write them out without a signature, and `S` again as configured. Ending the workbench while `b4` is still writing them out waits for `b4`, so that the directory goes with the work that made it. What was written out stands for the series as the repository held it then, in the work tree that had it checked out: taken in again changed, or with its work tree on another branch or on none, the tab says the messages are not written out for the series as it is now, and `r` has `b4` write them out again. The work tree is looked at before `b4` is asked and once it is done, for `b4` writes out whichever branch it has checked out: with another branch checked out, or none, the tab says `b4 wrote nothing` and why, nothing of what `b4` wrote is kept, and `r` has `b4` write them out again once the series stands in its work tree.
+The tab of what would go out has `b4` write the messages out, as `preview` does, into a temporary directory under `TMPDIR` that is taken away as soon as they are read in; they are listed with subject and `to:`. Over the list stays what loreroll does not do — `Nothing is sent: to send, run b4 yourself, in <work tree>:` — with the two commands under it, `c copies: b4 send --reflect` and `C copies: b4 send`, each with `--no-sign` when `b4` was asked not to sign, and last `S has b4 not sign.` or `S has b4 sign as configured.`, saying what `S` does now. `c` copies the first through the terminal and `C` the second, and the line of the one copied last says `copied`.
 
-`s` asks, in a box over the panel, whether anything goes out. The box has a fixed frame. Its title says `sending <branch> · sign`, or `sending <branch> · --no-sign` when `b4` was asked not to sign. Under the title stays how many patches and messages would go out, and whom they go to, `to:` and `cc:`. The messages scroll between; a command too long for its own row stands among them, and `c` copies the command under the mark wherever it stands, through the terminal. Under all of it stays `what would go out for <branch>, and to whom:`, the two places — `to you alone` over `b4 send --reflect` and `to everyone` over `b4 send`, each with `--no-sign` when `b4` was asked not to sign — with the mark on one, and what a yes does, a warning where the mark is on `to everyone`. On a small terminal the messages give way first, down to nothing; the places and what a yes does are the last to go, and the action bar stays. In the box `Tab` moves the mark (`Shift+Tab`, the arrows and `h` `l` do as well), `j` `k` scroll, `Esc`, `n` and `q` send nothing, and no other key does anything. What was typed before the box was drawn is dropped, and so is what comes in the first moments after it: a yes answers what is seen. `?` shows the commands of the box over it, where the yes is listed as by its key alone, and not from there: `Enter` on it does nothing, so that the commands are never a way to send. Nothing is sent that was not written out and looked over first, nor for another series, nor from a work tree that has another branch checked out since, or none: changed since, in loreroll or in another terminal, the messages are written out again before anything is asked, on the second `y` as on `s`.
-
-The first `y` asks once more. The second leaves the alternate screen at once — nothing more is asked on it — and on the terminal itself loreroll says, before `b4` runs:
-
-```text
-loreroll hands <branch> over to b4, which runs:
-  <the b4 command, as the box showed it>
-b4 is asking below · Ctrl-C belongs to b4
-```
-
-What was typed ahead is dropped. The series is looked at once more, as before the box came up; changed since, loreroll says `loreroll sends nothing: …` on the terminal, sends nothing, and has the messages written out again. Otherwise `b4` runs, and asks once more itself.
+`Enter` shows a message as `b4` wrote it: its subject, its name and whom it goes to (`to:`, `cc:`) stay over the text, which scrolls with `j` `k`, `J` `K`, `PgDn` and `PgUp`; `Enter` leaves it for the list, and `q`, `Esc` and `p` close the panel, as before. While it is shown the tab answers none of its keys. When `b4` cannot sign, the panel says why and that `S` has `b4` not sign: `S` has `b4` write them out without a signature, and `S` again as configured. Ending the workbench while `b4` is still writing them out waits for `b4`, so that the directory goes with the work that made it. What was written out stands for the series as the repository held it then, in the work tree that had it checked out: taken in again changed, or with its work tree on another branch or on none, the tab says the messages are not written out for the series as it is now, and `r` has `b4` write them out again. The work tree is looked at before `b4` is asked and once it is done, for `b4` writes out whichever branch it has checked out: with another branch checked out, or none, the tab says `b4 wrote nothing` and why, nothing of what `b4` wrote is kept, and `r` has `b4` write them out again once the series stands in its work tree.
 
 A break (`Ctrl+C`) typed while the editor or `b4` has the terminal is theirs: the workbench goes on. Ending the workbench while `b4` is rewriting the letter waits for `b4`, as it does for the trailers. The editor and `b4` read what the person answers on the terminal, whatever loreroll's standard input is: a workbench started with it redirected, as `loreroll < /dev/null`, is answered on the terminal all the same.
 
@@ -345,9 +324,9 @@ The workbench answers to the same keys, but `[` `]` and `r` do what follows, and
 | `T` | the trailers the review collected: ask `b4` which, and add them |
 | `p` | before sending: the checker's findings, whom the cover letter goes to, what would go out |
 
-Over each of them — the page, the panel, a message, the box that asks and the box of the trailers — `?` shows the commands of what is under, over it: first those that can be run now, each with its key and what it does; then, under a rule that says `not now`, those that cannot, each with why — `s` with `b4 has not written the messages out`, while `b4` has not. `j` `k` move the mark, `Enter` does the command under the mark, and `Esc` or `?` closes them (`q` too) back onto what was shown, which stands as it stood. Nothing that cannot be run now is run from there, and no key goes on to what is under them. Longer than the terminal, they scroll with the mark kept in view.
+Over each of them — the page, the panel, a message and the box of the trailers — `?` shows the commands of what is under, over it: first those that can be run now, each with its key and what it does; then, under a rule that says `not now`, those that cannot, each with why — `c` with `b4 has not written the messages out: r asks b4.`, while `b4` has not. `j` `k` move the mark, `Enter` does the command under the mark, and `Esc` or `?` closes them (`q` too) back onto what was shown, which stands as it stood. Nothing that cannot be run now is run from there, and no key goes on to what is under them. Longer than the terminal, they scroll with the mark kept in view.
 
-The action bar at the very bottom says, by what is shown: over a thread opened with `open`, `? commands · q quit`; over the page of the workbench, `p before sending · T trailers · ? commands · q quit`; over the panel, `Tab switch · Enter select · r refresh · ? commands · Esc back`; over a message, `j/k scroll · Enter back · ? commands · Esc close`; over the box that asks, `y continue · Tab change target · c copy command · Esc cancel` before yes was said, and after it `y send to you alone · n cancel` or `y send to everyone · n cancel`, written as a warning, yellow and bold, where the yes sends to everyone, as the line in the box that says what a yes does; over the box of the trailers, `y add · j/k scroll · ? commands · Esc close`, without `y add` when there is nothing to add; and over the commands themselves, `j/k move · Enter do · Esc close`.
+The action bar at the very bottom says, by what is shown: over a thread opened with `open`, `? commands · q quit`; over the page of the workbench, `p before sending · T trailers · ? commands · q quit`; over the panel, `Tab switch · Enter select · r refresh · ? commands · Esc back`; over a message, `j/k scroll · Enter back · ? commands · Esc close`; over the box of the trailers, `y add · j/k scroll · ? commands · Esc close`, without `y add` when there is nothing to add; and over the commands themselves, `j/k move · Enter do · Esc close`.
 
 The panel answers to these alone while it stands:
 
@@ -359,9 +338,9 @@ The panel answers to these alone while it stands:
 | `Enter` | on a finding: open it in the editor at its line. On the cover letter: write it as marked. On what would go out: show the message as `b4` wrote it |
 | `Space` | keep the recipient under the mark, or drop them |
 | `r` | ask `b4` again for what the tab shows |
-| `c` | on the cover letter: collect whom the patches name |
+| `c` | on the cover letter: collect whom the patches name. On what would go out: copy through the terminal the command that sends to the person alone |
+| `C` | on what would go out: copy through the terminal the command that sends to everyone it is addressed to |
 | `e` | open the cover letter in the editor |
-| `s` | send: asked first, in a box over the panel |
 | `S` | sign as configured, or not at all |
 | `?` | the commands of the tab |
 | `q` `Esc` `p` | close the panel |
@@ -375,17 +354,6 @@ A message shown as `b4` wrote it answers to these alone while it is shown:
 | `Enter` | leave it |
 | `?` | the commands of the message |
 | `q` `Esc` `p` | close the panel |
-
-The box that asks whether anything goes out answers to:
-
-| Key | Does |
-|---|---|
-| `Tab` `Shift+Tab`, `←` `→`, `h` `l` | move the mark: to you alone, or to everyone |
-| `y` | yes; a second `y` sends what is under the mark |
-| `c` | copy the command under the mark through the terminal |
-| `j` `k` | scroll |
-| `?` | the commands of the box |
-| `Esc` `n` `q` | send nothing; the box is gone |
 
 ### Cards
 
@@ -434,7 +402,7 @@ In the workbench a comment that cannot stand where it was sent is counted as out
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "engine_revision": 2,
   "loaded": { "error": null },
   "thread": {
@@ -526,7 +494,7 @@ When the thread cannot be brought in or shown, the document is one line instead 
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "engine_revision": 2,
   "root": "/home/ada/linux",
   "current": "master",
@@ -622,7 +590,7 @@ When the repository cannot be read, nothing is printed as JSON: the exit code is
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "engine_revision": 2,
   "branch": "b4/probe",
   "version": 1,
@@ -644,7 +612,7 @@ When the trailers could not be collected, nothing is printed as JSON: the exit c
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "engine_revision": 2,
   "branch": "b4/probe",
   "version": 1,
@@ -683,7 +651,7 @@ When `b4` refused, nothing is printed as JSON: the exit code is 1 and one senten
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "engine_revision": 2,
   "branch": "b4/probe",
   "version": 1,
@@ -720,13 +688,13 @@ When `b4` refused, nothing is printed as JSON: the exit code is 1 and one senten
 - `done` says what was done: `collect` when `b4` collected into the letter, `edit` when the editor was opened. `b4` is what `b4` said of collecting: `null` unless `--collect` was given.
 - `collect` is a plan of one step, `title` and `steps`; `edit` is one step. A step says `argv`, the program and its arguments as they run, with no shell in between; `stdin`, what is written to its standard input, `null` here; `cwd`, the work tree it runs in; `env`, what it is given beyond what every program loreroll runs gets; `risk`, what it may change, here `local_mutate`; and `summary`, what it does. Both are `null` when the series is checked out in no work tree. `edit.env` is how the editor is handed to `b4`.
 
-### `send`
+### `preview`
 
-`send --json` prints one document. Abbreviated here to one message:
+`preview --json` prints one document. Abbreviated here to one message:
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "engine_revision": 2,
   "branch": "b4/probe",
   "version": 1,
@@ -740,15 +708,18 @@ When `b4` refused, nothing is printed as JSON: the exit code is 1 and one senten
       "text": "<the message as b4 wrote it, headers and all>"
     }
   ],
-  "to_myself": { "argv": ["b4", "send", "--reflect", "--no-sign"], "stdin": null, "cwd": "/home/ada/linux", "env": {}, "risk": "send", "summary": "b4 send --reflect: sends the series to you alone" },
-  "to_everyone": { "argv": ["b4", "send", "--no-sign"], "stdin": null, "cwd": "/home/ada/linux", "env": {}, "risk": "send", "summary": "b4 send: sends the series to everyone it is addressed to" },
+  "commands": {
+    "cwd": "/home/ada/linux",
+    "to_myself": "b4 send --reflect --no-sign",
+    "to_everyone": "b4 send --no-sign"
+  },
   "b4": "<what b4 said of writing them out>"
 }
 ```
 
 - `version` is the version the series works towards. `sign` is `as_configured`, or `not` with `--no-sign`.
 - `messages` holds the messages in the order they go out: `name` is the file `b4` wrote the message in, `subject` its subject with its tags, `to` and `cc` whom it names, and `text` the message as `b4` wrote it.
-- `to_myself` and `to_everyone` are the steps that would send, in the shape of the steps of `edit-cover`, of risk `send`. They are shown and never run: nothing is sent with `--json`.
+- `commands` says how to send the messages by hand, to be run in `cwd`: `to_myself` is `b4 send --reflect`, which sends them to the person alone; `to_everyone` is `b4 send`, which sends them to everyone they are addressed to. Each carries `--no-sign` when `b4` was asked not to sign. They are spelled and never run.
 - `b4` is what `b4` said of writing them out.
 
 When `b4` could not write them out, nothing is printed as JSON: the exit code is 1 and the last of what `b4` said is on stderr, as without `--json`.
@@ -757,15 +728,14 @@ When `b4` could not write them out, nothing is printed as JSON: the exit code is
 
 | Code | When |
 |---|---|
-| `0` | The thread or the workbench was shown, the status was printed, the trailers were listed or added, the checks, whom the cover letter names or the messages were printed, the cover letter was collected into or opened in the editor, the series was sent, or the help or the version was printed. |
+| `0` | The thread or the workbench was shown, the status was printed, the trailers were listed or added, the checks, whom the cover letter names or the messages were printed, the cover letter was collected into or opened in the editor, or the help or the version was printed. |
 | `1` | The thread could not be brought in or shown. With `--json` the reason is the document above; otherwise it is one sentence on stderr. |
-| `1` | The series of a repository could not be read, by the workbench, `status`, `check`, `edit-cover` or `send`: the directory is in no repository, or `git` could not answer. One sentence is on stderr, with `--json` too. |
+| `1` | The series of a repository could not be read, by the workbench, `status`, `check`, `edit-cover` or `preview`: the directory is in no repository, or `git` could not answer. One sentence is on stderr, with `--json` too. |
 | `1` | The trailers could not be collected: no series is on the branch named, the series sent nothing, or `b4` refused to look or to add. One sentence is on stderr, with `--json` too. |
-| `1` | `check`, `edit-cover` or `send` could not do what was asked: no series is on the branch named or in the repository, the branch is checked out in no work tree, its work tree has changes not committed, or `b4` refused or could not, as with no checker to run or no key to sign with. One sentence is on stderr, with `--json` too. |
-| `1` | `send --reflect` or `send --live` sent nothing: there was no terminal to ask, the answer was not `y`, or `b4` did not send. One sentence is on stderr. |
-| `1` | The state file could not be opened, or the platform has no cache directory or state directory. Every command that needs one ends so before it asks `git`, `b4` or the archive for anything; `open` from a file or from stdin, `check`, `edit-cover`, `send`, `--help` and `--version` are not touched. One sentence is on stderr, with `--json` too; `open --json` prints a `state` document instead. |
-| `2` | The command line made no sense (`--json` for the workbench, a thread for `status`, `--reflect` with `--live` for `send`, or `--json` with either), or the thread was to be read from the terminal itself. The reason is on stderr, with the help in the first case and with `--json` too. |
-| `128 + N` | Signal `N` ended the interface: `130` for `SIGINT`, `143` for `SIGTERM`, `129` for `SIGHUP`. The interface also ends with `129` when the terminal it is drawn on goes away and no hang-up signal reaches the program. A signal that lands while `b4` or the editor has the terminal, or while `b4` rewrites the commits, ends the command with the same code once they ended, and nothing it wrote is left behind: so a break typed at a question of `send --reflect` or `send --live`, or while `trailers` is at work or `edit-cover` collects or opens the letter. |
+| `1` | `check`, `edit-cover` or `preview` could not do what was asked: no series is on the branch named or in the repository, the branch is checked out in no work tree, its work tree has changes not committed, the work tree has another branch checked out, the series changed while `b4` wrote the messages out, or `b4` refused or could not, as with no checker to run or no key to sign with. One sentence is on stderr, with `--json` too. |
+| `1` | The state file could not be opened, or the platform has no cache directory or state directory. Every command that needs one ends so before it asks `git`, `b4` or the archive for anything; `open` from a file or from stdin, `check`, `edit-cover`, `preview`, `--help` and `--version` are not touched. One sentence is on stderr, with `--json` too; `open --json` prints a `state` document instead. |
+| `2` | The command line made no sense (`--json` for the workbench, or a thread for `status`), or the thread was to be read from the terminal itself. The reason is on stderr, with the help in the first case and with `--json` too. |
+| `128 + N` | Signal `N` ended the interface: `130` for `SIGINT`, `143` for `SIGTERM`, `129` for `SIGHUP`. The interface also ends with `129` when the terminal it is drawn on goes away and no hang-up signal reaches the program. A signal that lands while `b4` or the editor has the terminal, or while `b4` rewrites the commits or writes the messages out, ends the command with the same code once they ended, and nothing it wrote is left behind: so a break typed while `trailers` is at work, `edit-cover` collects or opens the letter, or `preview` writes the messages out. |
 
 ## The archive
 
@@ -780,7 +750,7 @@ loreroll asks a public-inbox instance for one file per thread, `<base>/<inbox>/<
 
 A proxy named by `ALL_PROXY` or `HTTPS_PROXY` is used, except for an instance on this machine. `HTTP_PROXY` on its own is not: it names a proxy for plain HTTP, and the archive is reached over HTTPS.
 
-Copies of threads are kept in the user's cache directory under `loreroll/` (`$XDG_CACHE_HOME/loreroll`, so `~/.cache/loreroll` by default, on Linux), or in the directory `--cache-dir` names. Everything in it is rebuilt from the archive, so deleting it is always safe. Which Message-ID leads to which copy, and what the archive last said of a copy, is kept in the state file `loreroll.db` in the user's state directory under `loreroll/` (`$XDG_STATE_HOME/loreroll`, so `~/.local/state/loreroll` by default, on Linux). So are the ticks of the workbench. Those are personal and can be rebuilt from nowhere: deleting the state file loses them. A thread read from a file or from stdin is not cached and needs no state file; neither do `check`, `edit-cover` and `send`, which ask neither the archive nor the state file. Every other command opens the state file before it asks `git`, `b4` or the archive for anything, and ends at once when the file cannot be opened or the platform has no cache directory or state directory: the sentence says which file and why, and the exit code is 1.
+Copies of threads are kept in the user's cache directory under `loreroll/` (`$XDG_CACHE_HOME/loreroll`, so `~/.cache/loreroll` by default, on Linux), or in the directory `--cache-dir` names. Everything in it is rebuilt from the archive, so deleting it is always safe. Which Message-ID leads to which copy, and what the archive last said of a copy, is kept in the state file `loreroll.db` in the user's state directory under `loreroll/` (`$XDG_STATE_HOME/loreroll`, so `~/.local/state/loreroll` by default, on Linux). So are the ticks of the workbench. Those are personal and can be rebuilt from nowhere: deleting the state file loses them. A thread read from a file or from stdin is not cached and needs no state file; neither do `check`, `edit-cover` and `preview`, which ask neither the archive nor the state file. Every other command opens the state file before it asks `git`, `b4` or the archive for anything, and ends at once when the file cannot be opened or the platform has no cache directory or state directory: the sentence says which file and why, and the exit code is 1.
 
 ## Development
 

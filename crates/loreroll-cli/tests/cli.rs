@@ -115,7 +115,7 @@ fn a_file_is_printed_as_json() {
     let path = dir.path().join("thread.mbox");
     let path = path.to_str().expect("the path is text");
     let opened = json(&run_ok(&["open", "--json", "--file", path], &[]));
-    assert_eq!(opened["schema_version"], 1);
+    assert_eq!(opened["schema_version"], loreroll_core::SCHEMA_VERSION);
     assert_eq!(opened["engine_revision"], 2);
     assert_eq!(opened["loaded"], serde_json::json!({ "error": null }));
     assert_eq!(
@@ -452,7 +452,7 @@ fn the_status_tells_of_each_series_and_of_the_review_of_what_it_sent() {
             status["current"].as_str(),
         ),
         (
-            Some(1),
+            Some(u64::from(loreroll_core::SCHEMA_VERSION)),
             Some(repo.path().to_str().expect("a path of text")),
             Some("main"),
         )
@@ -649,7 +649,7 @@ fn the_trailers_are_listed_and_added_only_when_asked() {
             document["result"].as_str(),
         ),
         (
-            Some(1),
+            Some(u64::from(loreroll_core::SCHEMA_VERSION)),
             Some("b4/probe"),
             Some(1),
             Some(PATCH),
@@ -1094,7 +1094,11 @@ echo 'a.c:2: WARNING: missing a blank line after declarations'
             document["branch"].as_str(),
             document["version"].as_u64(),
         ),
-        (Some(1), Some("b4/probe"), Some(1))
+        (
+            Some(u64::from(loreroll_core::SCHEMA_VERSION)),
+            Some("b4/probe"),
+            Some(1)
+        )
     );
     let patch = &document["checked"]["patches"][0];
     assert_eq!(patch["subject"], "frobnicator: check the return value");
@@ -1305,7 +1309,7 @@ printf '\\nCc: Dev <dev@example.org>\\n' >> \"$file\"
 }
 
 #[test]
-fn what_would_go_out_is_shown_and_nothing_is_sent_but_where_the_terminal_says_so() {
+fn what_would_go_out_is_shown_with_the_commands_that_would_send_it_and_nothing_is_sent() {
     if !has(&["b4", "--version"]) {
         eprintln!("b4 is not installed here: nothing to ask of it");
         return;
@@ -1324,8 +1328,8 @@ fn what_would_go_out_is_shown_and_nothing_is_sent_but_where_the_terminal_says_so
     let kept = kept_away(home.path());
     let env = within(&kept);
 
-    // With no key to sign with, b4 sends nothing unless told not to sign.
-    let refused = run_from(repo.path(), &["send"], &[], &env);
+    // With no key to sign with, b4 writes nothing out unless told not to sign.
+    let refused = run_from(repo.path(), &["preview"], &[], &env);
     assert_eq!(refused.status.code(), Some(1));
     assert!(refused.stdout.is_empty(), "{}", text(&refused.stdout));
     assert!(
@@ -1334,7 +1338,7 @@ fn what_would_go_out_is_shown_and_nothing_is_sent_but_where_the_terminal_says_so
         text(&refused.stderr)
     );
 
-    let shown = run_from(repo.path(), &["send", "--no-sign"], &[], &env);
+    let shown = run_from(repo.path(), &["preview", "--no-sign"], &[], &env);
     assert!(shown.status.success(), "{}", text(&shown.stderr));
     let said = text(&shown.stdout);
     // A single patch goes out without a cover letter.
@@ -1345,23 +1349,25 @@ fn what_would_go_out_is_shown_and_nothing_is_sent_but_where_the_terminal_says_so
             "return value\n",
             "    to: Series List <series@example.org>\n",
             "\n",
-            "Nothing was sent.\n",
+            "Nothing was sent: loreroll never sends. To send, run b4 yourself, in ",
         )),
         "{said}"
     );
     assert!(
-        said.ends_with(concat!(
-            "To send them to you alone first: `loreroll send --reflect --no-sign b4/probe`.\n",
-            "To send them to everyone they are addressed to: `loreroll send --live --no-sign \
-             b4/probe`.\n",
+        said.ends_with(&format!(
+            concat!(
+                "{}:\n  b4 send --reflect --no-sign  to you alone first\n  b4 send --no-sign",
+                "            to everyone they are addressed to\n",
+            ),
+            repo.path().display()
         )),
         "{said}"
     );
 
-    // The message whole, and the steps that would send it.
+    // The message whole, and the commands that would send it.
     let document = json(&run_from(
         repo.path(),
-        &["send", "--json", "--no-sign"],
+        &["preview", "--json", "--no-sign"],
         &[],
         &env,
     ));
@@ -1373,7 +1379,12 @@ fn what_would_go_out_is_shown_and_nothing_is_sent_but_where_the_terminal_says_so
             document["version"].as_u64(),
             document["messages"].as_array().expect("messages").len(),
         ),
-        (Some(1), Some("b4/probe"), Some(1), 1)
+        (
+            Some(u64::from(loreroll_core::SCHEMA_VERSION)),
+            Some("b4/probe"),
+            Some(1),
+            1
+        )
     );
     let patch = &document["messages"][0];
     assert_eq!(patch["name"], "0001-frobnicator-check-the-return-value.eml");
@@ -1392,13 +1403,12 @@ fn what_would_go_out_is_shown_and_nothing_is_sent_but_where_the_terminal_says_so
     );
     assert!(whole.contains("diff --git a/a.c b/a.c"), "{whole}");
     assert_eq!(
-        document["to_myself"]["argv"],
-        serde_json::json!(["b4", "send", "--reflect", "--no-sign"])
-    );
-    assert_eq!(document["to_myself"]["risk"], "send");
-    assert_eq!(
-        document["to_everyone"]["argv"],
-        serde_json::json!(["b4", "send", "--no-sign"])
+        document["commands"],
+        serde_json::json!({
+            "cwd": repo.path(),
+            "to_myself": "b4 send --reflect --no-sign",
+            "to_everyone": "b4 send --no-sign",
+        })
     );
     assert!(
         document["b4"]
@@ -1409,25 +1419,34 @@ fn what_would_go_out_is_shown_and_nothing_is_sent_but_where_the_terminal_says_so
     );
     assert!(tags(repo.path()).is_empty(), "no tag was made");
 
-    // To send, the terminal is asked first: from a pipe, nothing is sent.
+    // Sending is the person's own doing: no flag of loreroll's sends, and the command that
+    // once sent says so, with where to look over what would go out.
+    let refusal_of = |args: &[&str]| {
+        let refused = run_from(repo.path(), args, &[], &env);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}");
+        assert!(refused.stdout.is_empty(), "{args:?}");
+        text(&refused.stderr)
+    };
+    for args in [
+        &["send"][..],
+        &["send", "--json"],
+        &["send", "--reflect"],
+        &["send", "--live"],
+    ] {
+        assert!(
+            refusal_of(args).starts_with(
+                "loreroll: loreroll sends nothing: `preview` shows what would go out and spells \
+                 the b4 command to run yourself"
+            ),
+            "{args:?}"
+        );
+    }
     for flag in ["--reflect", "--live"] {
-        let refused = run_from(repo.path(), &["send", flag, "--no-sign"], &[], &env);
-        assert_eq!(refused.status.code(), Some(1), "{flag}");
-        assert!(refused.stdout.is_empty(), "{flag}");
-        assert_eq!(
-            text(&refused.stderr),
-            "loreroll: sending needs the terminal, to ask first: nothing was sent. `loreroll \
-             send` shows the messages as they would go out, and sends nothing\n",
+        assert!(
+            refusal_of(&["preview", flag])
+                .starts_with(&format!("loreroll: unknown option `{flag}`")),
             "{flag}"
         );
     }
-    // `--json` never sends: not even asked for.
-    let refused = run_from(repo.path(), &["send", "--json", "--reflect"], &[], &env);
-    assert_eq!(refused.status.code(), Some(2));
-    assert!(
-        text(&refused.stderr).contains("`--json` never sends"),
-        "{}",
-        text(&refused.stderr)
-    );
     assert!(tags(repo.path()).is_empty(), "no tag was made");
 }

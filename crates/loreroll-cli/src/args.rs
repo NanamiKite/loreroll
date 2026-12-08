@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use loreroll_core::lore::parse_locator;
 use loreroll_core::model::ThreadOrigin;
-use loreroll_core::send::{Sign, Whom};
+use loreroll_core::send::Sign;
 
 pub const HELP: &str = "\
 loreroll: review replies placed against the patch they talk about
@@ -19,8 +19,7 @@ Usage:
   loreroll trailers [--apply] [--json] [--refresh] [--cache-dir <dir>] [<branch>]
   loreroll check [--json] [<branch>]
   loreroll edit-cover [--collect] [--edit] [--json] [<branch>]
-  loreroll send [--no-sign] [--json] [<branch>]
-  loreroll send --reflect | --live [--no-sign] [<branch>]
+  loreroll preview [--no-sign] [--json] [<branch>]
   loreroll --help | --version
 
   <branch>       The series to open on, among those b4 prep manages in the repository
@@ -38,9 +37,9 @@ Usage:
                 found, each finding with the file and the line it is about.
   edit-cover     Whom the cover letter of a series names. With --collect, has b4 collect into
                 the letter whom the patches name; with --edit, opens the letter in the editor.
-  send           What would go out for a series: the messages as b4 would send them, written
-                out and shown, and nothing sent. With --reflect or --live, they are sent —
-                after the terminal is asked, and never along with --json.
+  preview       What would go out for a series: the messages as b4 would send them, written
+                out and shown, and the b4 commands that would send them, to run yourself.
+                loreroll sends nothing.
 
 Options:
   --json            Print the thread, the status, the trailers, the checks, whom the cover
@@ -52,9 +51,7 @@ Options:
                     rewritten, and with it every commit after it.
   --edit            Open the cover letter in the editor, by way of b4.
   --no-sign         Have b4 not sign the messages: said by a person who has no key to sign
-                    with, as b4 sends nothing it cannot sign.
-  --reflect         Send the series to you alone, as `b4 send --reflect` does.
-  --live            Send the series to everyone it is addressed to.
+                    with, as b4 writes nothing out it cannot sign.
   -h, --help        Print this help.
   -V, --version     Print the version.
 
@@ -71,7 +68,7 @@ pub enum Command {
     Check(Check),
     EditCover(EditCover),
     Open(Open),
-    Send(Send),
+    Preview(Preview),
     Status(Status),
     Trailers(Trailers),
     Help,
@@ -138,15 +135,13 @@ pub struct EditCover {
     pub branch: Option<String>,
 }
 
-/// What would go out for a series — and, with `whom`, what goes out once the person says so
-/// on the terminal.
+/// What would go out for a series, and how to tell of it. Nothing is sent: the commands that
+/// would send it are spelled, for the person to run.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Send {
+pub struct Preview {
     /// Whether b4 signs the messages.
     pub sign: Sign,
-    /// Whom the series is sent to; `None` to only write the messages out and show them.
-    pub whom: Option<Whom>,
-    /// Print the messages as JSON instead of as text. Nothing is sent with it.
+    /// Print the messages as JSON instead of as text.
     pub json: bool,
     /// The series; the one committed to last when `None`.
     pub branch: Option<String>,
@@ -238,7 +233,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         Some("trailers") => parse_trailers(args),
         Some("check") => parse_check(args),
         Some("edit-cover") => parse_edit_cover(args),
-        Some("send") => parse_send(args),
+        Some("preview") => parse_preview(args),
+        // Sending is the person's own doing: said of the command that once sent, rather than
+        // taken for the name of a branch.
+        Some("send") => Err(String::from(
+            "loreroll sends nothing: `preview` shows what would go out and spells the b4 \
+             command to run yourself",
+        )),
         // Anything else is the branch to open the workbench on, or one of its options.
         _ => parse_bench(first, args),
     }
@@ -430,12 +431,11 @@ fn parse_edit_cover(rest: impl Iterator<Item = OsString>) -> Result<Command, Str
     }))
 }
 
-/// `send`: what would go out for a series — or, with `--reflect` or `--live`, what goes out
-/// once the person says so on the terminal. `--json` shows and sends nothing.
-fn parse_send(rest: impl Iterator<Item = OsString>) -> Result<Command, String> {
+/// `preview`: what would go out for a series, written out and shown, with the commands that
+/// would send them spelled for the person to run.
+fn parse_preview(rest: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut of = OfSeries::default();
     let mut sign = Sign::AsConfigured;
-    let mut whom: Option<Whom> = None;
     for arg in rest {
         if arg == "--help" || arg == "-h" {
             return Ok(Command::Help);
@@ -445,33 +445,14 @@ fn parse_send(rest: impl Iterator<Item = OsString>) -> Result<Command, String> {
         }
         match arg.to_str() {
             Some("--no-sign") => sign = Sign::Not,
-            Some("--reflect") => whom_to(&mut whom, Whom::Myself)?,
-            Some("--live") => whom_to(&mut whom, Whom::Everyone)?,
-            _ => of.absorb(arg, "send")?,
+            _ => of.absorb(arg, "preview")?,
         }
     }
-    if of.json && whom.is_some() {
-        return Err(String::from(
-            "`--json` never sends: it shows the messages as they would go out, and sends \
-             nothing. Leave `--reflect` and `--live` out",
-        ));
-    }
-    Ok(Command::Send(Send {
+    Ok(Command::Preview(Preview {
         sign,
-        whom,
         json: of.json,
         branch: of.branch,
     }))
-}
-
-/// Says the series goes to `said`, unless a flag said already where it goes.
-fn whom_to(whom: &mut Option<Whom>, said: Whom) -> Result<(), String> {
-    if whom.replace(said).is_some() {
-        return Err(String::from(
-            "the series goes to one place: to you alone with `--reflect`, or to everyone with `--live`",
-        ));
-    }
-    Ok(())
 }
 
 /// The workbench: the series of the repository around the current directory, on `branch`
@@ -779,59 +760,43 @@ mod tests {
     }
 
     #[test]
-    fn send_shows_by_default_and_sends_only_where_said_never_as_json() {
+    fn preview_shows_what_would_go_out_and_never_sends() {
         assert!(matches!(
-            parse_words(&["send", "--no-sign", "b4/probe"]),
-            Ok(Command::Send(Send {
+            parse_words(&["preview", "--no-sign", "b4/probe"]),
+            Ok(Command::Preview(Preview {
                 sign: Sign::Not,
-                whom: None,
                 json: false,
                 branch: Some(branch),
             })) if branch == "b4/probe"
         ));
         assert!(matches!(
-            parse_words(&["send"]),
-            Ok(Command::Send(Send {
+            parse_words(&["preview"]),
+            Ok(Command::Preview(Preview {
                 sign: Sign::AsConfigured,
-                whom: None,
                 json: false,
                 branch: None,
             }))
         ));
         assert!(matches!(
-            parse_words(&["send", "--json"]),
-            Ok(Command::Send(Send { json: true, .. }))
+            parse_words(&["preview", "--json"]),
+            Ok(Command::Preview(Preview { json: true, .. }))
         ));
-        assert!(matches!(
-            parse_words(&["send", "--live"]),
-            Ok(Command::Send(Send {
-                whom: Some(Whom::Everyone),
-                ..
-            }))
-        ));
-        assert!(matches!(
-            parse_words(&["send", "--reflect"]),
-            Ok(Command::Send(Send {
-                whom: Some(Whom::Myself),
-                ..
-            }))
-        ));
-
-        let never = "`--json` never sends: it shows the messages as they would go out, and \
-                     sends nothing. Leave `--reflect` and `--live` out";
-        assert_eq!(refused(&["send", "--json", "--reflect"]), never);
-        assert_eq!(refused(&["send", "--live", "--json"]), never);
-        let one_place = "the series goes to one place: to you alone with `--reflect`, or to \
-                         everyone with `--live`";
-        assert_eq!(refused(&["send", "--reflect", "--live"]), one_place);
-        assert_eq!(refused(&["send", "--reflect", "--reflect"]), one_place);
+        // Sending is the person's own doing: there is no flag for it, and the command that
+        // once sent is refused by name rather than taken for a branch.
+        for flag in ["--reflect", "--live"] {
+            assert_eq!(
+                refused(&["preview", flag]),
+                format!("unknown option `{flag}`")
+            );
+        }
         assert_eq!(
-            refused(&["send", "a", "b"]),
-            "send takes one branch at most"
+            refused(&["send"]),
+            "loreroll sends nothing: `preview` shows what would go out and spells the b4 \
+             command to run yourself"
         );
         assert_eq!(
-            refused(&["send", "--no-send"]),
-            "unknown option `--no-send`"
+            refused(&["preview", "a", "b"]),
+            "preview takes one branch at most"
         );
     }
 }

@@ -1,6 +1,6 @@
 //! What would go out for a series, with the real git and the real `b4`, offline: the messages
-//! b4 writes to be looked over, and the step that sends them — which nothing here runs, as
-//! nothing automated may.
+//! b4 writes to be looked over, and the commands spelled for the person to send them. Nothing
+//! here sends, as nothing automated may.
 
 #[path = "common/repo.rs"]
 mod repo;
@@ -10,11 +10,9 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use loreroll_core::action;
 use loreroll_core::b4::Refusal;
 use loreroll_core::local::{self, Series};
-use loreroll_core::model::{ActionPlan, Risk};
-use loreroll_core::send::{self, Sign, Whom};
+use loreroll_core::send::{self, Commands, Sign};
 use repo::Repo;
 
 /// The cover letter as b4 keeps it: whom it goes to, and what the person signed.
@@ -218,10 +216,10 @@ fn with_no_key_to_sign_with_b4_sends_nothing_unless_told_not_to_sign() {
 }
 
 #[test]
-fn a_series_with_changes_or_in_no_work_tree_is_not_sent() {
+fn a_series_with_changes_or_in_no_work_tree_is_not_written_out() {
     let held = held();
 
-    // With b4, a work tree with changes is refused before b4 is asked.
+    // A work tree with changes is refused before b4 is asked.
     held.write("a.c", "a\nchanged, not committed\n");
     let dirty = the_series(&held);
     assert!(dirty.dirty);
@@ -232,14 +230,6 @@ fn a_series_with_changes_or_in_no_work_tree_is_not_sent() {
         ),
         "{:?}",
         send::preview(&held.opened(), &dirty, Sign::Not)
-    );
-    assert!(
-        matches!(
-            send::step(&dirty, Whom::Myself, Sign::Not),
-            Err(Refusal::Dirty)
-        ),
-        "{:?}",
-        send::step(&dirty, Whom::Myself, Sign::Not)
     );
 
     held.git(&["checkout", "-q", "--", "a.c"]);
@@ -253,139 +243,21 @@ fn a_series_with_changes_or_in_no_work_tree_is_not_sent() {
         "{:?}",
         send::preview(&held.opened(), &elsewhere, Sign::Not)
     );
-    assert!(
-        matches!(
-            send::step(&elsewhere, Whom::Everyone, Sign::AsConfigured),
-            Err(Refusal::UncheckedOut)
-        ),
-        "{:?}",
-        send::step(&elsewhere, Whom::Everyone, Sign::AsConfigured)
-    );
 }
 
 #[test]
-fn the_step_that_sends_is_shown_as_it_runs_and_never_runs_unconfirmed() {
+fn a_change_left_in_the_work_tree_since_the_series_was_read_is_no_preview() {
     let held = held();
     let series = the_series(&held);
 
-    let to_myself = send::step(&series, Whom::Myself, Sign::Not).expect("it is named");
-    assert_eq!(to_myself.argv, ["b4", "send", "--reflect", "--no-sign"]);
-    assert_eq!(to_myself.shown(), "b4 send --reflect --no-sign");
-    assert_eq!(to_myself.cwd, held.path());
-    assert_eq!(to_myself.risk, Risk::Send);
-    assert_eq!(
-        to_myself.summary,
-        "b4 send --reflect: sends the series to you alone"
-    );
-
-    let to_everyone = send::step(&series, Whom::Everyone, Sign::AsConfigured).expect("it is named");
-    assert_eq!(to_everyone.argv, ["b4", "send"]);
-    assert_eq!(
-        to_everyone.summary,
-        "b4 send: sends the series to everyone it is addressed to"
-    );
-
-    let plan = ActionPlan {
-        title: String::from("send the series"),
-        steps: vec![to_myself.clone()],
-    };
-    assert!(plan.needs_confirm());
-
-    // Nothing runs it but the person's answer: not the runner of steps, not a plan.
-    let git = held.opened();
-    let refused = action::execute(&to_myself, git.environment()).expect_err("it sends mail");
-    assert!(refused.to_string().contains("sends mail"), "{refused}");
-    assert!(
-        action::carry_out(&plan, git.environment()).is_err(),
-        "a plan sends no mail"
-    );
-    assert!(
-        action::in_person(
-            &to_everyone,
-            git.environment(),
-            std::process::Stdio::inherit()
-        )
-        .is_err(),
-        "it sends mail"
-    );
-}
-
-#[test]
-fn a_series_is_sent_only_where_it_stands_as_it_stood_when_its_messages_were_written_out() {
-    let held = held();
-    let series = the_series(&held);
-    let stood = send::Standing::of(&held.opened(), &series)
-        .expect("the branch is checked out, without changes not committed");
-    assert_eq!(stood.stands(&held.opened()), Ok(()));
-
-    // A file b4 does not send is no change to what was written out.
-    held.write("notes.txt", "not part of the series\n");
-    assert_eq!(stood.stands(&held.opened()), Ok(()));
-    held.git(&["clean", "-fq"]);
-
-    // A commit lands on the branch.
-    held.commit("probe: one more thing");
-    assert_eq!(
-        stood.stands(&held.opened()),
-        Err(String::from(
-            "the series changed since b4 wrote the messages out"
-        ))
-    );
-
-    // Taken again, the series stands so until a change is left in the work tree.
-    let series = the_series(&held);
-    let stood = send::Standing::of(&held.opened(), &series)
-        .expect("the branch is checked out, without changes not committed");
-    assert_eq!(stood.stands(&held.opened()), Ok(()));
+    // The series was read with the work tree clean; the change is left since. b4 is asked
+    // nothing.
     held.write("a.c", "changed, not committed\n");
     assert_eq!(
-        stood.stands(&held.opened()),
-        Err(String::from(
-            "the work tree of `b4/probe` has changes not committed since b4 wrote the messages out"
-        ))
-    );
-    held.git(&["checkout", "-q", "--", "a.c"]);
-
-    // The branch is gone.
-    held.git(&["checkout", "-q", "main"]);
-    held.git(&["branch", "-q", "-D", "b4/probe"]);
-    assert_eq!(
-        stood.stands(&held.opened()),
-        Err(String::from(
-            "the branch `b4/probe` is in the repository no longer"
-        ))
-    );
-}
-
-#[test]
-fn a_series_stands_only_where_its_work_tree_has_its_branch_checked_out_still() {
-    let held = held();
-    let series = the_series(&held);
-    let stood = send::Standing::of(&held.opened(), &series)
-        .expect("the branch is checked out, without changes not committed");
-
-    // Another branch, with a series of its own on it: b4 sends whichever branch the work tree
-    // has checked out, so the work tree being on it is no standing of this one, with the
-    // branch as it was and nothing uncommitted.
-    held.git(&["checkout", "-q", "-b", "b4/another"]);
-    held.commit("probe: another series");
-    held.git(&["checkout", "-q", "b4/probe"]);
-    assert_eq!(stood.stands(&held.opened()), Ok(()), "back on the branch");
-    held.git(&["checkout", "-q", "b4/another"]);
-    assert_eq!(
-        stood.stands(&held.opened()),
-        Err(String::from(
-            "the work tree has `b4/another` checked out since b4 wrote the messages out, and not `b4/probe`"
-        ))
-    );
-
-    // Detached at the very commit of the branch: on no branch.
-    held.git(&["checkout", "-q", "--detach", "b4/probe"]);
-    assert_eq!(
-        stood.stands(&held.opened()),
-        Err(String::from(
-            "the work tree has no branch checked out since b4 wrote the messages out: HEAD is detached"
-        ))
+        send::preview(&held.opened(), &series, Sign::Not).err(),
+        Some(Refusal::Other(String::from(
+            "the work tree of `b4/probe` has changes not committed"
+        )))
     );
 }
 
@@ -461,5 +333,12 @@ fn what_b4_wrote_with_the_work_tree_on_another_branch_is_no_preview_of_the_serie
     let preview =
         send::preview(&held.opened(), &series, Sign::Not).expect("b4 writes the messages out");
     assert_eq!(preview.messages().len(), 3);
-    assert_eq!(preview.stood().stands(&held.opened()), Ok(()));
+    assert_eq!(
+        preview.commands(),
+        &Commands {
+            cwd: held.path().to_path_buf(),
+            to_myself: String::from("b4 send --reflect --no-sign"),
+            to_everyone: String::from("b4 send --no-sign"),
+        }
+    );
 }

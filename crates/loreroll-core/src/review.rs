@@ -277,11 +277,24 @@ impl Review {
                     line_no: *line_no,
                 },
             ),
+            Place::Hunk { local, path, hunk } => {
+                let anchor = Anchor::quoted_hunk(series, number(*local), path.clone(), *hunk);
+                if was.anchor.reason() == AnchorReason::ReplyToComment {
+                    Anchor::inherited(&anchor)
+                } else {
+                    anchor
+                }
+            }
             Place::File { local, path } => {
-                if was.anchor.reason() == AnchorReason::QuotedBlock {
+                let anchor = if was.anchor.reason() == AnchorReason::QuotedBlock {
                     Anchor::quoted_file(series, number(*local), path.clone())
                 } else {
                     Anchor::file(series, number(*local), path.clone())
+                };
+                if was.anchor.reason() == AnchorReason::ReplyToComment {
+                    Anchor::inherited(&anchor)
+                } else {
+                    anchor
                 }
             }
             // A comment that stood at the top of a patch stands at the top of what is left

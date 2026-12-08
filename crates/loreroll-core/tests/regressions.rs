@@ -254,16 +254,17 @@ fn git_whole_hunk_and_bare_tail_never_land_as_high_line() {
         "none of these whole-hunk or ambiguous-tail comments may be High: {high_wrong:#?}"
     );
 
-    // Cases 1 & 2: single-file whole-hunk quotes fall back to refs/files-backend.c
-    for msgid in ["git-r1@example.org", "git-r2@example.org"] {
+    // Cases 1 & 2: single-hunk whole-block quotes anchor to their exact hunk in refs/files-backend.c
+    for (msgid, expected_hunk) in [("git-r1@example.org", 1_u32), ("git-r2@example.org", 0_u32)] {
         let cs = comments_by(&thread, msgid);
         assert_eq!(cs.len(), 1, "{msgid}");
         assert_eq!(
             cs[0].anchor.target(),
-            &AnchorTarget::File {
+            &AnchorTarget::Hunk {
                 series: 0,
                 patch_no: 1,
                 path: "refs/files-backend.c".to_string(),
+                hunk: expected_hunk,
             },
             "{msgid}"
         );
@@ -271,15 +272,16 @@ fn git_whole_hunk_and_bare_tail_never_land_as_high_line() {
         assert_eq!(cs[0].anchor.reason(), R::QuotedBlock, "{msgid}");
     }
 
-    // Case 3: whole shell test hunk falls back to t/t0600-reffiles-backend.sh
+    // Case 3: whole shell test hunk anchors to hunk 0 of t/t0600-reffiles-backend.sh
     let r3 = comments_by(&thread, "git-r3@example.org");
     assert_eq!(r3.len(), 1);
     assert_eq!(
         r3[0].anchor.target(),
-        &AnchorTarget::File {
+        &AnchorTarget::Hunk {
             series: 0,
             patch_no: 1,
             path: "t/t0600-reffiles-backend.sh".to_string(),
+            hunk: 0,
         }
     );
     assert_eq!(r3[0].anchor.confidence(), C::Medium);
@@ -509,10 +511,11 @@ fn qemu_long_message_and_cross_file_quotes_fall_back_to_patch() {
     assert_eq!(small_r1.len(), 1);
     assert_eq!(
         small_r1[0].anchor.target(),
-        &AnchorTarget::File {
+        &AnchorTarget::Hunk {
             series: 0,
             patch_no: 1,
             path: "hw/vfio/pci.c".to_string(),
+            hunk: 0,
         }
     );
     assert_eq!(small_r1[0].anchor.confidence(), C::Medium);
@@ -761,4 +764,146 @@ fn cross_posted_duplicate_message_ids_anchor_once() {
         thread.comments
     );
     assert_eq!(thread.comments[0].text, "Applied, thanks!");
+}
+
+#[test]
+fn multi_hunk_block_falls_back_to_file_and_does_not_pollute_cursor() {
+    // Two hunks in one file both contain the exact same repeated `return -1;` line.
+    let patch = text(&[
+        "Update both error paths.",
+        "",
+        "Signed-off-by: Author <author@example.org>",
+        "---",
+        "diff --git a/backend.c b/backend.c",
+        "--- a/backend.c",
+        "+++ b/backend.c",
+        "@@ -10,4 +10,5 @@ static int first_path(void)",
+        " \talpha_step_one();",
+        "+\talpha_step_two();",
+        " \talpha_cleanup();",
+        " \treturn -1;",
+        "@@ -40,4 +41,5 @@ static int second_path(void)",
+        " \tbeta_step_one();",
+        "+\tbeta_step_two();",
+        " \tbeta_cleanup();",
+        " \treturn -1;",
+    ]);
+    let mails = vec![
+        mail(
+            &[
+                ("From", AUTHOR),
+                ("Subject", "[PATCH] backend: update both error paths"),
+                ("Date", "Fri, 04 Dec 2026 10:00:00 +0000"),
+                ("Message-ID", "<cur-p1@example.org>"),
+            ],
+            &patch,
+        ),
+        // Comment 1 spans BOTH hunks -> falls back to File (not Hunk) and must NOT set cursor.
+        // Comment 2 quotes repeated `return -1;` alone -> must stay File/SameFileAmbiguity,
+        // never pulled into hunk 1 by Comment 1's invisible tail line.
+        mail(
+            &[
+                ("From", REVIEWER),
+                ("Subject", "Re: [PATCH] backend: update both error paths"),
+                ("Date", "Fri, 04 Dec 2026 10:10:00 +0000"),
+                ("Message-ID", "<cur-r1@example.org>"),
+                ("In-Reply-To", "<cur-p1@example.org>"),
+            ],
+            &text(&[
+                "On Fri, Dec 04, 2026 at 10:00:00AM +0000, Author wrote:",
+                ">  \talpha_step_one();",
+                "> +\talpha_step_two();",
+                ">  \talpha_cleanup();",
+                ">  \tbeta_step_one();",
+                "> +\tbeta_step_two();",
+                ">  \tbeta_cleanup();",
+                "",
+                "Both paths duplicate the same cleanup logic.",
+                "",
+                ">  \treturn -1;",
+                "",
+                "Should this return an errno instead?",
+            ]),
+        ),
+        // Positive contrast: Comment 1 uniquely matches Hunk 0 -> lands on Hunk 0 and advances
+        // cursor to Hunk 0, so Comment 2 (`return -1;`) resolves to Hunk 0 by context.
+        mail(
+            &[
+                ("From", REVIEWER),
+                ("Subject", "Re: [PATCH] backend: update both error paths"),
+                ("Date", "Fri, 04 Dec 2026 10:20:00 +0000"),
+                ("Message-ID", "<cur-r2@example.org>"),
+                ("In-Reply-To", "<cur-p1@example.org>"),
+            ],
+            &text(&[
+                "On Fri, Dec 04, 2026 at 10:00:00AM +0000, Author wrote:",
+                "> @@ -10,4 +10,5 @@ static int first_path(void)",
+                ">  \talpha_step_one();",
+                "> +\talpha_step_two();",
+                ">  \talpha_cleanup();",
+                ">  \treturn -1;",
+                "",
+                "First path looks fine overall.",
+                "",
+                ">  \treturn -1;",
+                "",
+                "Though this return code could be more specific.",
+            ]),
+        ),
+    ];
+
+    let thread = anchored(&mails);
+
+    let r1 = comments_by(&thread, "cur-r1@example.org");
+    assert_eq!(r1.len(), 2);
+    assert_eq!(
+        r1[0].anchor.target(),
+        &AnchorTarget::File {
+            series: 0,
+            patch_no: 1,
+            path: "backend.c".to_string(),
+        }
+    );
+    assert_eq!(r1[0].anchor.confidence(), C::Medium);
+    assert_eq!(r1[0].anchor.reason(), R::QuotedBlock);
+    assert_eq!(
+        r1[1].anchor.target(),
+        &AnchorTarget::File {
+            series: 0,
+            patch_no: 1,
+            path: "backend.c".to_string(),
+        },
+        "ambiguous multi-hunk fallback must not advance cursor to settle later repeated line"
+    );
+    assert_eq!(r1[1].anchor.confidence(), C::Medium);
+    assert_eq!(r1[1].anchor.reason(), R::SameFileAmbiguity);
+
+    let r2 = comments_by(&thread, "cur-r2@example.org");
+    assert_eq!(r2.len(), 2);
+    assert_eq!(
+        r2[0].anchor.target(),
+        &AnchorTarget::Hunk {
+            series: 0,
+            patch_no: 1,
+            path: "backend.c".to_string(),
+            hunk: 0,
+        }
+    );
+    assert_eq!(r2[0].anchor.confidence(), C::Medium);
+    assert_eq!(r2[0].anchor.reason(), R::QuotedBlock);
+    let hunk0_return = thread.series[0].patches[0].files[0].hunks[0]
+        .lines
+        .last()
+        .map(|line| line.id);
+    assert_eq!(
+        r2[1].anchor.target(),
+        &AnchorTarget::Line {
+            series: 0,
+            patch_no: 1,
+            path: "backend.c".to_string(),
+            line: hunk0_return.unwrap_or(loreroll_core::model::DiffLineId::FIRST),
+        }
+    );
+    assert_eq!(r2[1].anchor.confidence(), C::Medium);
+    assert_eq!(r2[1].anchor.reason(), R::ResolvedByContext);
 }

@@ -310,10 +310,11 @@ fn inline_replies_land_under_their_quote() {
                 "Wording: \"half-initialised\" reads better."
             ),
             at(
-                AnchorTarget::File {
+                AnchorTarget::Hunk {
                     series: 0,
                     patch_no: 1,
                     path: FROB.to_string(),
+                    hunk: 0,
                 },
                 C::Medium,
                 R::QuotedBlock,
@@ -351,10 +352,11 @@ fn a_nested_discussion_follows_the_comment_it_answers() {
             ]),
         ),
     ]);
-    let dev_warn = AnchorTarget::File {
+    let dev_warn = AnchorTarget::Hunk {
         series: 0,
         patch_no: 1,
         path: FROB.to_string(),
+        hunk: 0,
     };
     assert_eq!(
         placed(&thread, "r2@example.org"),

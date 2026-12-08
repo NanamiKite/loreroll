@@ -48,7 +48,7 @@ pub struct AnchoredComment {
 /// | Confidence | Target                                                     |
 /// |------------|------------------------------------------------------------|
 /// | High       | [`Line`](AnchorTarget::Line), [`CommitMessageLine`](AnchorTarget::CommitMessageLine) |
-/// | Medium     | [`Line`](AnchorTarget::Line), [`CommitMessageLine`](AnchorTarget::CommitMessageLine), [`File`](AnchorTarget::File) |
+/// | Medium     | [`Line`](AnchorTarget::Line), [`CommitMessageLine`](AnchorTarget::CommitMessageLine), [`Hunk`](AnchorTarget::Hunk), [`File`](AnchorTarget::File) |
 /// | Low        | [`Patch`](AnchorTarget::Patch), [`Series`](AnchorTarget::Series) |
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Anchor {
@@ -127,6 +127,20 @@ impl Anchor {
             },
             confidence: AnchorConfidence::Medium,
             reason: AnchorReason::SameFileAmbiguity,
+        }
+    }
+
+    /// The quote covers a whole hunk or more than four lines within a single hunk.
+    pub fn quoted_hunk(series: u16, patch_no: u16, path: impl Into<String>, hunk: u32) -> Self {
+        Self {
+            target: AnchorTarget::Hunk {
+                series,
+                patch_no,
+                path: path.into(),
+                hunk,
+            },
+            confidence: AnchorConfidence::Medium,
+            reason: AnchorReason::QuotedBlock,
         }
     }
 
@@ -231,7 +245,7 @@ impl Anchor {
             (
                 T::Line { .. } | T::CommitMessageLine { .. },
                 C::High | C::Medium
-            ) | (T::File { .. }, C::Medium)
+            ) | (T::Hunk { .. } | T::File { .. }, C::Medium)
                 | (T::Patch { .. } | T::Series { .. }, C::Low)
         )
     }
@@ -252,6 +266,13 @@ pub enum AnchorTarget {
         patch_no: u16,
         section: MessageSection,
         line_no: u32,
+    },
+    /// A single hunk of a changed file (`hunk` is 0-based within `DiffFile::hunks`).
+    Hunk {
+        series: u16,
+        patch_no: u16,
+        path: String,
+        hunk: u32,
     },
     File {
         series: u16,

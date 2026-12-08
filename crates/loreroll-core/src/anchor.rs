@@ -13,8 +13,8 @@ use std::sync::Arc;
 use crate::diff::{is_diff_meta, quoted_file, quoted_files, quoted_hunk};
 use crate::mail::{BodyLine, Mail};
 use crate::model::{
-    Anchor, AnchoredComment, AnchoredThread, DiffLineId, LineKind, MessageSection, MsgId,
-    PatchFallback, PatchLine, SeriesSnapshot, ThreadOrigin, Trailer,
+    Anchor, AnchorTarget, AnchoredComment, AnchoredThread, DiffLineId, LineKind, MessageSection,
+    MsgId, PatchFallback, PatchLine, SeriesSnapshot, ThreadOrigin, Trailer,
 };
 use crate::series::{Binding, Subject, Thread, parse_subject};
 use crate::text;
@@ -438,6 +438,10 @@ enum Found {
         anchor_at: usize,
         /// Whether the anchored line itself has a single place in the scope.
         unique: bool,
+        /// Whether equally scoring matches existed in another hunk before `settle`.
+        multi_hunk_tie: bool,
+        /// Whether equally scoring matches existed in another file before `settle`.
+        multi_file_tie: bool,
     },
     /// Several places match equally well: none of them may be picked.
     Tied(Vec<u32>),
@@ -601,12 +605,30 @@ impl Review<'_> {
                     id,
                     anchor_at,
                     unique,
+                    multi_hunk_tie,
+                    multi_file_tie,
                 } => {
+                    if self.is_whole_block(&lines, anchor_at, id) {
+                        let anchor = self.block_anchor(
+                            &lines,
+                            &headers,
+                            id,
+                            scope,
+                            binding,
+                            multi_hunk_tie,
+                            multi_file_tie,
+                        );
+                        // Only advance the cursor when the block uniquely resolved to the hunk
+                        // shown to the reader; an ambiguous fallback to File/Patch must not steer
+                        // later `resolved_by_context` tie-breaking.
+                        if matches!(anchor.target(), AnchorTarget::Hunk { .. }) {
+                            state.cursor = Some(id);
+                            state.last = Some(self.spot(id));
+                        }
+                        return anchor;
+                    }
                     state.cursor = Some(id);
                     state.last = Some(self.spot(id));
-                    if self.is_whole_block(&lines, anchor_at, id) {
-                        return self.block_anchor(&lines, &headers, id, scope, binding);
-                    }
                     let truncated = lines[anchor_at + 1..]
                         .iter()
                         .any(|line| line.role == Role::Omission);
@@ -666,6 +688,13 @@ impl Review<'_> {
             .filter(|place| place.2 >= best - 1e-6)
             .map(|place| (place.0, place.1, place.3))
             .collect();
+        let first_spot = self.spot(leaders[0].0);
+        let multi_hunk_tie = leaders
+            .iter()
+            .any(|&(id, _, _)| !same_hunk(self.spot(id), first_spot));
+        let multi_file_tie = leaders
+            .iter()
+            .any(|&(id, _, _)| !same_file(self.spot(id), first_spot));
         let settled = leaders.len() > 1 && self.settle(&mut leaders, state);
         if leaders.len() != 1 {
             return Found::Tied(leaders.into_iter().map(|leader| leader.0).collect());
@@ -674,6 +703,8 @@ impl Review<'_> {
             id: leaders[0].0,
             anchor_at: leaders[0].1,
             unique: leaders[0].2 && !settled,
+            multi_hunk_tie,
+            multi_file_tie,
         }
     }
 
@@ -948,8 +979,10 @@ impl Review<'_> {
         hunk_non_blank >= MAX_INLINE_QUOTE_LINES && covered * 3 >= hunk_non_blank * 2
     }
 
-    /// Places a whole-block quote on its file when it stays within one file, or at the top of
-    /// the patch when it spans files or quotes the commit message.
+    /// Places a whole-block quote on its hunk when it uniquely stays within one hunk, on its
+    /// file when it stays within one file across hunks, or at the top of the patch when it spans
+    /// files or quotes the commit message.
+    #[allow(clippy::too_many_arguments)]
     fn block_anchor(
         &self,
         lines: &[QuoteLine],
@@ -957,9 +990,11 @@ impl Review<'_> {
         id: u32,
         scope: Scope,
         binding: Binding,
+        multi_hunk_tie: bool,
+        multi_file_tie: bool,
     ) -> Anchor {
         let placed = &self.index.lines[id as usize];
-        let Place::Diff { file, .. } = placed.place else {
+        let Place::Diff { file, hunk, .. } = placed.place else {
             return self.general(binding, PatchFallback::QuotedBlock);
         };
         let patch = &self.series[placed.series as usize].patches[placed.patch as usize];
@@ -982,7 +1017,9 @@ impl Review<'_> {
             headers
                 .iter()
                 .any(|(at, lock)| *at < first_at && lock.hunk.is_some())
-                || lines[..first_at].iter().any(|line| line.role == Role::Code)
+                || lines[..first_at]
+                    .iter()
+                    .any(|line| line.role == Role::Code && !self.candidates(line, scope).is_empty())
         });
         let same_file = |cid: u32| {
             let other = &self.index.lines[cid as usize];
@@ -997,8 +1034,46 @@ impl Review<'_> {
             let cands = self.candidates(line, scope);
             !cands.is_empty() && !cands.iter().any(|&cid| same_file(cid))
         });
-        if header_elsewhere || before_first_file || code_elsewhere {
+        if multi_file_tie || header_elsewhere || before_first_file || code_elsewhere {
             return self.general(binding, PatchFallback::QuotedBlock);
+        }
+        let target_hunk = &diff.hunks[hunk as usize];
+        let hunk_tuple = (
+            target_hunk.old_start,
+            target_hunk.old_count,
+            target_hunk.new_start,
+            target_hunk.new_count,
+        );
+        let hunk_headers: Vec<(usize, (u32, u32, u32, u32))> = headers
+            .iter()
+            .filter_map(|(at, lock)| lock.hunk.map(|h| (*at, h)))
+            .collect();
+        let hunk_header_elsewhere = hunk_headers.iter().any(|&(_, h)| h != hunk_tuple);
+        let before_first_hunk = hunk_headers.first().is_some_and(|&(first_at, _)| {
+            lines[..first_at]
+                .iter()
+                .any(|line| line.role == Role::Code && !self.candidates(line, scope).is_empty())
+        });
+        let same_hunk_id = |cid: u32| {
+            let other = &self.index.lines[cid as usize];
+            other.series == placed.series
+                && other.patch == placed.patch
+                && matches!(other.place, Place::Diff { file: f, hunk: h, .. } if f == file && h == hunk)
+        };
+        let code_other_hunk = lines.iter().any(|line| {
+            if line.role != Role::Code || line.bare {
+                return false;
+            }
+            let cands = self.candidates(line, scope);
+            !cands.is_empty() && !cands.iter().any(|&cid| same_hunk_id(cid))
+        });
+        if !multi_hunk_tie && !hunk_header_elsewhere && !before_first_hunk && !code_other_hunk {
+            return Anchor::quoted_hunk(
+                placed.series as u16,
+                patch.patch_no,
+                diff.path.clone(),
+                hunk,
+            );
         }
         Anchor::quoted_file(placed.series as u16, patch.patch_no, diff.path.clone())
     }

@@ -50,6 +50,7 @@ enum Place {
     Top,
     Line(MessageSection, u32),
     Diff(DiffLineId),
+    Hunk(usize, usize),
     File(usize),
 }
 
@@ -504,6 +505,18 @@ fn rows(thread: &AnchoredThread, series: usize, patch: usize, top_comments: bool
                 section,
                 line_no,
             } if here(series, patch_no) => Place::Line(*section, *line_no),
+            AnchorTarget::Hunk {
+                series,
+                patch_no,
+                path,
+                hunk,
+            } if here(series, patch_no) => match file(path) {
+                Some(file) if (*hunk as usize) < snapshot.files[file].hunks.len() => {
+                    Place::Hunk(file, *hunk as usize)
+                }
+                Some(file) => Place::File(file),
+                None => continue,
+            },
             AnchorTarget::File {
                 series,
                 patch_no,
@@ -557,6 +570,8 @@ fn rows(thread: &AnchoredThread, series: usize, patch: usize, top_comments: bool
                 rows.push(Row::Diff(file, hunk, line));
                 cards(Place::Diff(diff_line.id), &mut rows);
             }
+            // A card about a single hunk stands at the end of that hunk.
+            cards(Place::Hunk(file, hunk), &mut rows);
         }
     }
     if let Some(last) = open {
@@ -781,5 +796,20 @@ mod tests {
         view.show_series(&thread, true);
         view.page(true);
         assert_eq!((view.cursor(), view.top()), (0, 0));
+    }
+
+    #[test]
+    fn a_hunk_card_stands_at_the_end_of_its_hunk_before_the_next_hunk() {
+        let mut thread = fixture::thread();
+        thread.comments[0].anchor =
+            loreroll_core::model::Anchor::quoted_hunk(0, 1, "drivers/frob.c", 0);
+        let view = shown(&thread, 80);
+        let rows = view.rows();
+        let second_hunk = row_of(&view, Row::Hunk(0, 1));
+        assert_eq!(
+            rows[second_hunk - 1],
+            Row::Card(0),
+            "a hunk-level card sits at the end of hunk 0, right before hunk 1"
+        );
     }
 }

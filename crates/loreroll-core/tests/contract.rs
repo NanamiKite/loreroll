@@ -342,6 +342,11 @@ fn constructors_pair_confidence_with_target() {
             AnchorReason::SameFileAmbiguity,
         ),
         (
+            Anchor::quoted_hunk(0, 1, "a.c", 0),
+            AnchorConfidence::Medium,
+            AnchorReason::QuotedBlock,
+        ),
+        (
             Anchor::quoted_file(0, 1, "a.c"),
             AnchorConfidence::Medium,
             AnchorReason::QuotedBlock,

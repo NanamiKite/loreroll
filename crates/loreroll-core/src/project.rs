@@ -9,8 +9,8 @@ use crate::Error;
 use crate::git::Git;
 use crate::local::LocalPatch;
 use crate::model::{
-    AnchorTarget, AnchoredComment, DiffFile, DiffLine, DiffLineId, MessageSection, PatchSnapshot,
-    SeriesSnapshot,
+    AnchorTarget, AnchoredComment, DiffFile, DiffLine, DiffLineId, Hunk, MessageSection,
+    PatchSnapshot, SeriesSnapshot,
 };
 
 /// A version of a series as it was sent, placed against the series as the branch holds it.
@@ -61,6 +61,12 @@ pub enum Place {
         section: MessageSection,
         line_no: u32,
     },
+    /// A hunk of a local patch's diff (`hunk` is 0-based within `DiffFile::hunks`).
+    Hunk {
+        local: usize,
+        path: String,
+        hunk: u32,
+    },
     File {
         local: usize,
         path: String,
@@ -80,6 +86,8 @@ pub enum Outdated {
     LineGone,
     /// Several lines of the patch read like the one it was on, and nothing tells them apart.
     LineAmbiguous,
+    /// The hunk it was on changed or is no longer in the file.
+    HunkGone,
     /// The file it was on is no longer changed by the patch.
     FileGone,
     /// The patch it was on is no longer in the series.
@@ -130,6 +138,9 @@ fn addresses(target: &AnchorTarget) -> (Option<u16>, Option<u16>) {
             series, patch_no, ..
         }
         | T::CommitMessageLine {
+            series, patch_no, ..
+        }
+        | T::Hunk {
             series, patch_no, ..
         }
         | T::File {
@@ -339,6 +350,18 @@ fn place(
             },
             None => gone(),
         }),
+        AnchorTarget::Hunk {
+            patch_no,
+            path,
+            hunk,
+            ..
+        } => Some(match found(*patch_no) {
+            Some((at, was)) => match at.local() {
+                Some(j) => place_hunk(was, path, *hunk, &local[j], j, at.same()),
+                None => gone(),
+            },
+            None => gone(),
+        }),
         AnchorTarget::Line {
             patch_no,
             path,
@@ -398,6 +421,114 @@ fn place_file(path: &str, now: &LocalPatch, local: usize) -> (Place, Option<Outd
         ),
         None => (top(Some(local)), Some(Outdated::FileGone)),
     }
+}
+
+/// Projects a hunk-level comment conservatively: an identical hunk stays on that hunk without
+/// being marked outdated; a uniquely matching edited hunk stays on that hunk marked outdated;
+/// a missing or ambiguous hunk falls back to the file marked outdated. Never invents a line.
+fn place_hunk(
+    was: &PatchSnapshot,
+    path: &str,
+    hunk: u32,
+    now: &LocalPatch,
+    local: usize,
+    same: bool,
+) -> (Place, Option<Outdated>) {
+    let Some(was_file) = file_named(&was.files, path) else {
+        return (top(Some(local)), None);
+    };
+    let Some(was_hunk) = was_file.hunks.get(hunk as usize) else {
+        return (top(Some(local)), None);
+    };
+    let Some(now_file) = file_named(&now.files, path) else {
+        return (top(Some(local)), Some(Outdated::FileGone));
+    };
+    let at_hunk = |idx: usize| Place::Hunk {
+        local,
+        path: now_file.path.clone(),
+        hunk: u32::try_from(idx).unwrap_or(u32::MAX),
+    };
+    let shown = Place::File {
+        local,
+        path: now_file.path.clone(),
+    };
+    if same
+        && now_file
+            .hunks
+            .get(hunk as usize)
+            .is_some_and(|candidate| same_hunk_lines(was_hunk, candidate))
+    {
+        return (at_hunk(hunk as usize), None);
+    }
+    let exact: Vec<usize> = now_file
+        .hunks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, candidate)| same_hunk_lines(was_hunk, candidate).then_some(idx))
+        .collect();
+    if exact.len() == 1 {
+        return (at_hunk(exact[0]), None);
+    }
+    if exact.len() > 1 {
+        return (shown, Some(Outdated::HunkGone));
+    }
+    match corresponding_hunk(was_hunk, now_file) {
+        Some(idx) => (at_hunk(idx), Some(Outdated::HunkGone)),
+        None => (shown, Some(Outdated::HunkGone)),
+    }
+}
+
+fn same_hunk_lines(a: &Hunk, b: &Hunk) -> bool {
+    a.lines.len() == b.lines.len()
+        && a.lines
+            .iter()
+            .zip(&b.lines)
+            .all(|(x, y)| x.kind == y.kind && x.text == y.text)
+}
+
+/// Finds the unique hunk in `now_file` that clearly corresponds to an edited `was_hunk`.
+fn corresponding_hunk(was_hunk: &Hunk, now_file: &DiffFile) -> Option<usize> {
+    let was_texts: BTreeSet<&str> = was_hunk
+        .lines
+        .iter()
+        .map(|line| line.text.trim())
+        .filter(|text| !text.is_empty())
+        .collect();
+    if was_texts.is_empty() {
+        return None;
+    }
+    let min_overlap = was_texts.len().min(2);
+    let mut scored: Vec<(usize, usize)> = now_file
+        .hunks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, candidate)| {
+            let matched = candidate
+                .lines
+                .iter()
+                .map(|line| line.text.trim())
+                .filter(|text| !text.is_empty() && was_texts.contains(text))
+                .collect::<BTreeSet<_>>()
+                .len();
+            (matched >= min_overlap).then_some((idx, matched))
+        })
+        .collect();
+    let best = scored.iter().map(|&(_, score)| score).max()?;
+    scored.retain(|&(_, score)| score == best);
+    if scored.len() == 1 {
+        return Some(scored[0].0);
+    }
+    let section = was_hunk
+        .section
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())?;
+    let by_section: Vec<usize> = scored
+        .into_iter()
+        .filter_map(|(idx, _)| {
+            (now_file.hunks[idx].section.as_deref() == Some(section)).then_some(idx)
+        })
+        .collect();
+    (by_section.len() == 1).then(|| by_section[0])
 }
 
 /// Puts the comment on the line of the local patch that reads as the line it was on. A patch
@@ -1232,6 +1363,149 @@ diff --git a/f.c b/f.c
                 &[on_message(MessageSection::Notes, 0)]
             )),
             [(Place::Patch { local: Some(0) }, Some(Outdated::LineGone),)]
+        );
+    }
+
+    #[test]
+    fn hunk_comments_project_conservatively_across_rerolls() {
+        const TWO_HUNKS: &str = "diff --git a/f.c b/f.c
+--- a/f.c
++++ b/f.c
+@@ -1,4 +1,4 @@ static int first(void)
+ alpha();
+-old_one();
++new_one();
+ tail_one();
+@@ -30,4 +30,4 @@ static int second(void)
+ beta();
+-old_two();
++new_two();
+ tail_two();
+";
+        const SHIFTED: &str = "diff --git a/f.c b/f.c
+--- a/f.c
++++ b/f.c
+@@ -1,2 +1,3 @@ static int intro(void)
+ zero();
++added_intro();
+@@ -10,4 +11,4 @@ static int first(void)
+ alpha();
+-old_one();
++new_one();
+ tail_one();
+@@ -40,4 +41,4 @@ static int second(void)
+ beta();
+-old_two();
++new_two();
+ tail_two();
+";
+        const EDITED_SECOND: &str = "diff --git a/f.c b/f.c
+--- a/f.c
++++ b/f.c
+@@ -1,4 +1,4 @@ static int first(void)
+ alpha();
+-old_one();
++new_one();
+ tail_one();
+@@ -30,4 +30,4 @@ static int second(void)
+ beta();
+-old_two();
++newer_two();
+ tail_two();
+";
+        const SECOND_REMOVED: &str = "diff --git a/f.c b/f.c
+--- a/f.c
++++ b/f.c
+@@ -1,4 +1,4 @@ static int first(void)
+ alpha();
+-old_one();
++new_one();
+ tail_one();
+";
+        let mut next = DiffLineId::FIRST;
+        let sent_patch = PatchSnapshot {
+            patch_no: 1,
+            msgid: MsgId::new("p1"),
+            subject: String::from("p1"),
+            author: Arc::from("Dev"),
+            date: None,
+            message: Vec::new(),
+            notes: Vec::new(),
+            trailers: Vec::new(),
+            files: parse_diff(&TWO_HUNKS.lines().collect::<Vec<_>>(), &mut next),
+        };
+        let sent = SeriesSnapshot {
+            root: MsgId::new("cover"),
+            change_id: None,
+            base_commit: None,
+            version: 1,
+            expected_patches: 1,
+            subject: String::from("series"),
+            trailers: Vec::new(),
+            patches: vec![sent_patch],
+        };
+        let on_hunk1 = [comment(Anchor::quoted_hunk(0, 1, "f.c", 1))];
+
+        // 1. Identical patch -> stays on hunk 1, not outdated.
+        let local_same = [now("c1", "p1", &[], TWO_HUNKS, "same")];
+        assert_eq!(
+            shown(&projected(&sent, &["same"], &local_same, &on_hunk1)),
+            [(
+                Place::Hunk {
+                    local: 0,
+                    path: "f.c".into(),
+                    hunk: 1,
+                },
+                None,
+            )]
+        );
+
+        // 2. New hunk inserted above, target hunk verbatim -> follows to hunk 2, not outdated.
+        let local_shifted = [now("c2", "p1", &[], SHIFTED, "diff1")];
+        assert_eq!(
+            shown(&projected(&sent, &["same"], &local_shifted, &on_hunk1)),
+            [(
+                Place::Hunk {
+                    local: 0,
+                    path: "f.c".into(),
+                    hunk: 2,
+                },
+                None,
+            )]
+        );
+
+        // 3. Target hunk edited -> stays on corresponding hunk 1, marked HunkGone (never invents a line).
+        let local_edited = [now("c3", "p1", &[], EDITED_SECOND, "diff2")];
+        assert_eq!(
+            shown(&projected(&sent, &["same"], &local_edited, &on_hunk1)),
+            [(
+                Place::Hunk {
+                    local: 0,
+                    path: "f.c".into(),
+                    hunk: 1,
+                },
+                Some(Outdated::HunkGone),
+            )]
+        );
+
+        // 4. Target hunk removed -> falls back to File, marked HunkGone.
+        let local_removed = [now("c4", "p1", &[], SECOND_REMOVED, "diff3")];
+        assert_eq!(
+            shown(&projected(&sent, &["same"], &local_removed, &on_hunk1)),
+            [(
+                Place::File {
+                    local: 0,
+                    path: "f.c".into(),
+                },
+                Some(Outdated::HunkGone),
+            )]
+        );
+
+        // 5. File gone -> falls back to Patch, marked FileGone.
+        let local_other = [now("c5", "p1", &[], &change("other.c"), "diff4")];
+        assert_eq!(
+            shown(&projected(&sent, &["same"], &local_other, &on_hunk1)),
+            [(Place::Patch { local: Some(0) }, Some(Outdated::FileGone))]
         );
     }
 }

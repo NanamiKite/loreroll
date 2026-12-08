@@ -517,6 +517,7 @@ fn gone(outdated: Outdated) -> &'static str {
     match outdated {
         Outdated::LineGone => "the line it was on is gone",
         Outdated::LineAmbiguous => "several lines read like the one it was on",
+        Outdated::HunkGone => "its hunk changed or is gone",
         Outdated::FileGone => "its file is no longer changed",
         Outdated::PatchGone => "its patch is gone from the series",
     }

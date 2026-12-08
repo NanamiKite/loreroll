@@ -476,7 +476,11 @@ pub(crate) fn said_of(finding: &Finding) -> String {
         (Some(file), None) => format!("{file}: {}", finding.message),
         _ => finding.message.clone(),
     };
-    format!("{}: {said}", finding.checker)
+    if finding.checker.is_empty() {
+        said
+    } else {
+        format!("{}: {said}", finding.checker)
+    }
 }
 
 /// What the patches came to, from what b4 counted.

@@ -1041,6 +1041,19 @@ fn the_checker_is_asked_what_it_said_of_each_patch() {
     }
     let repo = repo(COVER_UNSENT, true);
     checkout(repo.path(), "b4/probe");
+    // b4 0.16+ warns on single-patch series whose commit has no body when a cover exists.
+    git(
+        repo.path(),
+        &[
+            "commit",
+            "--amend",
+            "-q",
+            "-m",
+            "frobnicator: check the return value",
+            "-m",
+            "Check the return value before returning.",
+        ],
+    );
     // b4 is told to check each patch with a checker of the test's own, kept outside the
     // repository: it says of any patch an error on line 1 of `a.c` and a warning on line 2.
     let checker = tempfile::tempdir().expect("a place for the checker");

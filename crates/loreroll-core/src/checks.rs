@@ -116,7 +116,9 @@ pub struct Finding {
 
 impl Finding {
     fn read(painted: Option<Paint>, text: &str) -> Self {
-        let (checker, said) = text.split_once(": ").unwrap_or((text, ""));
+        // b4 0.16+ emits built-in warnings (e.g. empty commit body) without a `<checker>: `
+        // prefix; keep the text in `message` rather than putting the sentence in `checker`.
+        let (checker, said) = text.split_once(": ").unwrap_or(("", text));
         let ((file, line), message) = place_of(said);
         // Without its paint b4's word for it is in the text: anything with an error in it is
         // a failure, the rest a warning.
@@ -439,6 +441,24 @@ mod tests {
                 (Level::Warning, None, "found 3 problems"),
                 (Level::Warning, None, "WARNING: check the usual suspects"),
             ]
+        );
+    }
+
+    #[test]
+    fn a_builtin_b4_warning_without_a_checker_prefix_keeps_its_message() {
+        let checks = Checks::read(concat!(
+            "---\n",
+            "\u{25cf} 216671b14da8: frob: a thing\n",
+            "  \u{25cf} Commit message body is empty, but there is text below the \"---\" cutline\n",
+            "---\n",
+        ));
+        let finding = &checks.patches[0].findings[0];
+        assert_eq!(finding.level, Level::Warning);
+        assert_eq!(finding.checker, "");
+        assert_eq!(finding.place(), None);
+        assert_eq!(
+            finding.message,
+            "Commit message body is empty, but there is text below the \"---\" cutline"
         );
     }
 

@@ -1,36 +1,23 @@
-//! Terminal takeover, restoration, signal handling, editor handoff, and clipboard output.
+//! Terminal takeover, restoration, and signal handling.
 
 use std::cell::Cell;
 use std::fs::{File, OpenOptions};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::panic;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use base64::Engine as _;
-use loreroll_core::action;
 use loreroll_core::lore::{Cache, LoreClient};
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event;
 use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
-use ratatui::layout::Rect;
+use ratatui::crossterm::terminal::{LeaveAlternateScreen, disable_raw_mode};
 use signal_hook::consts::SIGWINCH;
 use signal_hook::flag;
 
 use super::Outcome;
-use super::app::{App, Before};
 use crate::Failure;
-/// Whether a step is running before the person — an editor. A break typed then is the
-/// editor's: it was typed to the editor, and it ends nothing here.
-pub(super) static WITH_THE_PERSON: AtomicBool = AtomicBool::new(false);
-
 /// How long a look for a key waits while a worker has news to bring.
 pub(super) const POLL: Duration = Duration::from_millis(50);
 /// The same once nothing is waited for.
@@ -62,53 +49,6 @@ pub(super) fn showing(
     panic::set_hook(Box::new(move |info| previous(info)));
     outcome
 }
-/// Runs the step where the person sees it — an editor — and goes on with what follows it
-/// before the page is shown again: the terminal is the person's for as long as the step runs,
-/// and what follows it must not be cut short by a signal that landed meanwhile, which is read
-/// only once the page is back.
-pub(super) fn before_the_person(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    keys: &Keys,
-    app: &mut App,
-    before: Before,
-) -> Result<(), Failure> {
-    restore();
-    // What was typed ahead of the step was typed to the page: dropped here, it is neither
-    // the step's nor the page's once the page is back.
-    keys.drop_typed_ahead();
-    WITH_THE_PERSON.store(true, Ordering::Relaxed);
-    // The step reads what the person answers where the keys come from: the terminal, and not
-    // the program's own standard input, which a shell may have sent elsewhere.
-    let stdin = match &keys.tty {
-        Some(tty) => Stdio::from(tty.try_clone()?),
-        None => Stdio::inherit(),
-    };
-    let answer = action::in_person(&before.step, &before.env, stdin);
-    WITH_THE_PERSON.store(false, Ordering::Relaxed);
-    app.came_back(before, answer);
-    back_on_the_page(terminal, keys)
-}
-
-/// Takes the terminal back for the page once what ran before the person ended: the screen
-/// was that one's, and the page is drawn whole.
-fn back_on_the_page(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    keys: &Keys,
-) -> Result<(), Failure> {
-    // On a terminal that went meanwhile the page is not taken back: the loop ends the
-    // session as on a hang-up.
-    if keys.gone() {
-        return Ok(());
-    }
-    enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen)?;
-    // The screen was the step's: what the page had on it is gone, and is drawn whole. The page
-    // is the whole screen, so nothing is kept of where the step left the cursor.
-    let size = terminal.size()?;
-    terminal.resize(Rect::new(0, 0, size.width, size.height))?;
-    Ok(())
-}
-
 /// What the terminal came to while it was waited on.
 pub(super) enum Came {
     /// It has something to say.
@@ -246,14 +186,6 @@ impl Keys {
     pub(super) fn gone(&self) -> bool {
         matches!(self.came(Duration::ZERO), Came::Gone)
     }
-
-    /// Drops the keys read of the terminal and not answered yet: those typed ahead of what
-    /// the page shows now. What could not be read of a terminal that went is not read.
-    fn drop_typed_ahead(&self) {
-        while !self.gone() && event::poll(Duration::ZERO).unwrap_or(false) && event::read().is_ok()
-        {
-        }
-    }
 }
 /// Stands for the terminal state a session enters, and leaves it when dropped.
 pub(super) struct RawMode;
@@ -268,12 +200,4 @@ impl Drop for RawMode {
 fn restore() {
     let _ = disable_raw_mode();
     let _ = execute!(io::stdout(), LeaveAlternateScreen);
-}
-/// Puts `text` where the terminal keeps what is copied, for the person to paste elsewhere:
-/// told to the terminal itself, which one that keeps nothing of the kind ignores.
-pub(super) fn copy(text: &str) {
-    let kept = base64::engine::general_purpose::STANDARD.encode(text);
-    let mut out = io::stdout().lock();
-    let _ = write!(out, "\x1b]52;c;{kept}\x07");
-    let _ = out.flush();
 }

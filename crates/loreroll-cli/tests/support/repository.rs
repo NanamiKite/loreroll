@@ -116,22 +116,6 @@ pub fn checkout(dir: &Path, branch: &str) {
     );
 }
 
-/// What the last commit of `branch` says.
-#[allow(clippy::expect_used)]
-pub fn said_of(dir: &Path, branch: &str) -> String {
-    let output = Command::new("git")
-        .args(["log", "-1", "--format=%B", branch])
-        .current_dir(dir)
-        .output()
-        .expect("git runs");
-    assert!(
-        output.status.success(),
-        "git log {branch} was refused: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    text_of(&output.stdout)
-}
-
 /// Whether `program` runs here.
 #[allow(clippy::expect_used)]
 pub fn has(program: &[&str]) -> bool {

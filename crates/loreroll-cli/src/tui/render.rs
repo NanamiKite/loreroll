@@ -798,9 +798,9 @@ pub fn bar<'t>(
 }
 
 /// The action bar under the status line: what the keys of the mode are, each as `said` names
-/// it — `p before sending` —, in the order the mode lists them, on one line where they fit
-/// and on two where they do not. Where two lines do not hold them all, what is not `kept` —
-/// no yes, no way out and no list of commands — is left out first.
+/// it, in the order the mode lists them, on one line where they fit and on two where they do
+/// not. Where two lines do not hold them all, what is not `kept` — no way out and no list of
+/// commands — is left out first.
 pub fn actions(width: usize, said: &[(&str, bool)], style: Style) -> Vec<Line<'static>> {
     /// The texts as lines at most `width` cells wide, each text whole on one of them.
     fn lines(width: usize, texts: &[&str]) -> Vec<String> {
@@ -1170,11 +1170,10 @@ mod tests {
     }
 
     #[test]
-    fn the_action_bar_says_the_keys_on_one_line_or_two_and_keeps_a_yes_a_no_a_way_out_and_the_commands()
-     {
+    fn the_action_bar_says_the_keys_on_one_line_or_two_and_keeps_a_way_out_and_the_commands() {
         let page = [
-            ("p before sending", false),
-            ("T trailers", false),
+            ("r ask again", false),
+            ("x tick", false),
             ("? commands", true),
             ("q quit", true),
         ];
@@ -1185,27 +1184,23 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            text(52, &page),
-            [" p before sending · T trailers · ? commands · q quit"]
+            text(43, &page),
+            [" r ask again · x tick · ? commands · q quit"]
         );
         // One cell less: what is said last goes on a second line.
         assert_eq!(
-            text(51, &page),
-            [" p before sending · T trailers · ? commands", " q quit"]
+            text(42, &page),
+            [" r ask again · x tick · ? commands", " q quit"]
         );
 
         // Where two lines do not hold everything, only what is kept is said.
         let asking = [
-            ("y continue", true),
-            ("Tab change target", false),
-            ("c copy command", false),
-            ("Esc cancel", true),
+            ("j k move", false),
+            ("Enter do", false),
             ("? commands", true),
+            ("Esc close", true),
         ];
-        assert_eq!(
-            text(30, &asking),
-            [" y continue · Esc cancel", " ? commands"]
-        );
+        assert_eq!(text(22, &asking), [" ? commands", " Esc close"]);
         // Where even that is more than two lines say, two lines are said and no more.
         assert_eq!(text(10, &asking).len(), 2);
         // A mode that says nothing of its keys has a line that says nothing.

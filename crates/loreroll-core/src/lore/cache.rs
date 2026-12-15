@@ -130,18 +130,6 @@ impl Cache {
         Some(thread)
     }
 
-    /// The mail of the thread `locator` names, as the archive sent it, for a program that
-    /// reads a mailbox. `None` when the cache holds no whole copy of it.
-    pub fn mbox(&self, locator: &LoreLocator) -> Option<Vec<u8>> {
-        let entry = self.entry(locator);
-        let blob = read_bounded(&self.file("mbox", &entry.key, "mbox.gz"))?;
-        if entry.meta?.blob_sha256 != sha256(&blob) {
-            return None;
-        }
-        let mail = Vec::with_capacity(blob.len().min(1 << 20));
-        read_all(decoded(Cursor::new(blob)).ok()?, mail)
-    }
-
     /// Keeps a fetched thread and the parse made of it, and has the index say which
     /// Message-IDs are in it. A cache that cannot be written to is no reason to fail: the
     /// thread is loaded all the same, and the index says nothing of what is not there.

@@ -12,7 +12,6 @@ name = "loreroll"
 path = "src/main.rs"
 
 [dependencies]
-base64 = "0.23"
 loreroll-core = { path = "../loreroll-core" }
 ratatui = "0.30"
 rustix = { version = "1", features = ["event", "termios"] }
@@ -47,15 +46,12 @@ assets = [
 git = "*"
 b4 = "*"
 
-[package.metadata.generate-rpm.recommends]
-git-filter-repo = "*"
 [package.metadata.deb]
 name = "loreroll"
 maintainer = "NanamiKite"
 copyright = "2026, NanamiKite"
 license-file = ["../../LICENSE", "0"]
 depends = "$auto, git, b4"
-recommends = "git-filter-repo"
 section = "devel"
 priority = "optional"
 assets = [

@@ -5,7 +5,6 @@ use std::path::PathBuf;
 
 use loreroll_core::lore::parse_locator;
 use loreroll_core::model::ThreadOrigin;
-use loreroll_core::send::Sign;
 
 pub const HELP: &str = "\
 loreroll: review replies placed against the patch they talk about
@@ -13,14 +12,10 @@ loreroll: review replies placed against the patch they talk about
 Usage:
   loreroll [--refresh] [--cache-dir <dir>] [<branch>]
   loreroll open [--json] [--refresh] [--cache-dir <dir>] <url | msgid>
-  loreroll open --json --file <thread.mbox>
-  loreroll open --json < thread.mbox
+  loreroll open [--json] --file <thread.mbox>
+  loreroll open [--json] -
   loreroll status [--json] [--refresh] [--cache-dir <dir>]
-  loreroll trailers [--apply] [--json] [--refresh] [--cache-dir <dir>] [<branch>]
-  loreroll check [--json] [<branch>]
-  loreroll edit-cover [--collect] [--edit] [--json] [<branch>]
-  loreroll preview [--no-sign] [--json] [<branch>]
-  loreroll --help | --version
+  loreroll --help | -h | --version | -V
 
   <branch>       The series to open on, among those b4 prep manages in the repository
                  around the current directory. The one committed to last is opened when
@@ -31,27 +26,9 @@ Usage:
   -              Read the thread from stdin.
   status         The series b4 prep manages in the repository around the current directory,
                 each with what b4 says of it and the review of the version it sent last.
-  trailers       The trailers the review of the version a series sent last collected, as b4
-                finds them: which it would add, or with --apply, adds to the patches.
-  check          What `b4 prep --check` said of each patch of a series: what the checker
-                found, each finding with the file and the line it is about.
-  edit-cover     Whom the cover letter of a series names. With --collect, has b4 collect into
-                the letter whom the patches name; with --edit, opens the letter in the editor.
-  preview       What would go out for a series: the messages as b4 would send them, written
-                out and shown, and the b4 commands that would send them, to run yourself.
-                loreroll sends nothing.
 
 Options:
-  --json            Print the thread, the status, the trailers, the checks, whom the cover
-                    letter names or the messages as JSON and exit.
-  --apply           Have b4 add the trailers to the patches, rewriting the commits of the
-                    branch. The branch has to be checked out in a work tree without
-                    uncommitted changes.
-  --collect         Have b4 collect into the cover letter whom the patches name. The letter is
-                    rewritten, and with it every commit after it.
-  --edit            Open the cover letter in the editor, by way of b4.
-  --no-sign         Have b4 not sign the messages: said by a person who has no key to sign
-                    with, as b4 writes nothing out it cannot sign.
+  --json            Print the thread or the status as JSON and exit.
   -h, --help        Print this help.
   -V, --version     Print the version.
 
@@ -65,12 +42,8 @@ the series as `status` does.";
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Bench(Bench),
-    Check(Check),
-    EditCover(EditCover),
     Open(Open),
-    Preview(Preview),
     Status(Status),
-    Trailers(Trailers),
     Help,
     Version,
 }
@@ -96,55 +69,6 @@ pub struct Status {
     pub refresh: bool,
     /// Where to keep copies of threads; the user's cache directory unless given.
     pub cache_dir: Option<PathBuf>,
-}
-
-/// The trailers the review of a series collected, and what is done with them.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Trailers {
-    /// Have b4 add them to the patches; it only says which it would add otherwise.
-    pub apply: bool,
-    /// Print what came of it as JSON instead of as text.
-    pub json: bool,
-    /// Ask the archive about the thread the cache holds.
-    pub refresh: bool,
-    /// Where to keep copies of threads; the user's cache directory unless given.
-    pub cache_dir: Option<PathBuf>,
-    /// The series; the one committed to last when `None`.
-    pub branch: Option<String>,
-}
-
-/// What the checker said of a series, and how to tell of it.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Check {
-    /// Print the checks as JSON instead of as text.
-    pub json: bool,
-    /// The series; the one committed to last when `None`.
-    pub branch: Option<String>,
-}
-
-/// The cover letter of a series, and what is done with it.
-#[derive(Debug, PartialEq, Eq)]
-pub struct EditCover {
-    /// Have b4 collect into the letter whom the patches name.
-    pub collect: bool,
-    /// Open the letter in the editor.
-    pub edit: bool,
-    /// Print whom the letter names as JSON instead of as text.
-    pub json: bool,
-    /// The series; the one committed to last when `None`.
-    pub branch: Option<String>,
-}
-
-/// What would go out for a series, and how to tell of it. Nothing is sent: the commands that
-/// would send it are spelled, for the person to run.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Preview {
-    /// Whether b4 signs the messages.
-    pub sign: Sign,
-    /// Print the messages as JSON instead of as text.
-    pub json: bool,
-    /// The series; the one committed to last when `None`.
-    pub branch: Option<String>,
 }
 
 /// The workbench: the series of the repository, each with the review of what it sent.
@@ -186,34 +110,6 @@ impl Options {
     }
 }
 
-/// What a command about one series of the repository takes besides its own options.
-#[derive(Default)]
-struct OfSeries {
-    json: bool,
-    branch: Option<String>,
-}
-
-impl OfSeries {
-    /// Takes `arg` when it is `--json` or the name of the branch. `Err` for anything else,
-    /// naming `command`.
-    fn absorb(&mut self, arg: OsString, command: &str) -> Result<(), String> {
-        if arg == "--json" {
-            self.json = true;
-            return Ok(());
-        }
-        match arg.to_str() {
-            Some(option) if option.starts_with('-') => Err(format!("unknown option `{option}`")),
-            Some(name) => {
-                if self.branch.replace(name.to_string()).is_some() {
-                    return Err(format!("{command} takes one branch at most"));
-                }
-                Ok(())
-            }
-            None => Err(String::from("the branch name is not valid Unicode")),
-        }
-    }
-}
-
 /// Reads the arguments after the program's name; with none, or with a branch, it is the
 /// workbench. `Err` carries the sentence to show.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
@@ -230,16 +126,6 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
     match first.to_str() {
         Some("open") => parse_open(args),
         Some("status") => parse_status(args),
-        Some("trailers") => parse_trailers(args),
-        Some("check") => parse_check(args),
-        Some("edit-cover") => parse_edit_cover(args),
-        Some("preview") => parse_preview(args),
-        // Sending is the person's own doing: said of the command that once sent, rather than
-        // taken for the name of a branch.
-        Some("send") => Err(String::from(
-            "loreroll sends nothing: `preview` shows what would go out and spells the b4 \
-             command to run yourself",
-        )),
         // Anything else is the branch to open the workbench on, or one of its options.
         _ => parse_bench(first, args),
     }
@@ -344,114 +230,6 @@ fn parse_status(mut args: impl Iterator<Item = OsString>) -> Result<Command, Str
         json: options.json,
         refresh: options.refresh,
         cache_dir: options.cache_dir,
-    }))
-}
-
-/// `trailers`: the trailers the review of a series collected, and whether to add them. The
-/// series is the one on `branch`, or the one committed to last.
-fn parse_trailers(mut rest: impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let mut options = Options::default();
-    let mut apply = false;
-    let mut branch: Option<String> = None;
-    while let Some(arg) = rest.next() {
-        if arg == "--help" || arg == "-h" {
-            return Ok(Command::Help);
-        }
-        if arg == "--version" || arg == "-V" {
-            return Ok(Command::Version);
-        }
-        if arg == "--apply" {
-            apply = true;
-        } else if options.absorb(&mut rest, arg.clone())? {
-            continue;
-        } else {
-            match arg.to_str() {
-                Some(option) if option.starts_with('-') => {
-                    return Err(format!("unknown option `{option}`"));
-                }
-                Some(name) => {
-                    if branch.replace(name.to_string()).is_some() {
-                        return Err(String::from("trailers takes one branch at most"));
-                    }
-                }
-                None => return Err(String::from("the branch name is not valid Unicode")),
-            }
-        }
-    }
-    Ok(Command::Trailers(Trailers {
-        apply,
-        json: options.json,
-        refresh: options.refresh,
-        cache_dir: options.cache_dir,
-        branch,
-    }))
-}
-
-/// `check`: what the checker said of a series.
-fn parse_check(rest: impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let mut of = OfSeries::default();
-    for arg in rest {
-        if arg == "--help" || arg == "-h" {
-            return Ok(Command::Help);
-        }
-        if arg == "--version" || arg == "-V" {
-            return Ok(Command::Version);
-        }
-        of.absorb(arg, "check")?;
-    }
-    Ok(Command::Check(Check {
-        json: of.json,
-        branch: of.branch,
-    }))
-}
-
-/// `edit-cover`: whom the cover letter of a series names, and whether b4 collects them or
-/// the letter is opened in the editor.
-fn parse_edit_cover(rest: impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let mut of = OfSeries::default();
-    let (mut collect, mut edit) = (false, false);
-    for arg in rest {
-        if arg == "--help" || arg == "-h" {
-            return Ok(Command::Help);
-        }
-        if arg == "--version" || arg == "-V" {
-            return Ok(Command::Version);
-        }
-        match arg.to_str() {
-            Some("--collect") => collect = true,
-            Some("--edit") => edit = true,
-            _ => of.absorb(arg, "edit-cover")?,
-        }
-    }
-    Ok(Command::EditCover(EditCover {
-        collect,
-        edit,
-        json: of.json,
-        branch: of.branch,
-    }))
-}
-
-/// `preview`: what would go out for a series, written out and shown, with the commands that
-/// would send them spelled for the person to run.
-fn parse_preview(rest: impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let mut of = OfSeries::default();
-    let mut sign = Sign::AsConfigured;
-    for arg in rest {
-        if arg == "--help" || arg == "-h" {
-            return Ok(Command::Help);
-        }
-        if arg == "--version" || arg == "-V" {
-            return Ok(Command::Version);
-        }
-        match arg.to_str() {
-            Some("--no-sign") => sign = Sign::Not,
-            _ => of.absorb(arg, "preview")?,
-        }
-    }
-    Ok(Command::Preview(Preview {
-        sign,
-        json: of.json,
-        branch: of.branch,
     }))
 }
 
@@ -670,133 +448,6 @@ mod tests {
         assert_eq!(
             refused(&["a", "b"]),
             "the workbench takes one branch at most"
-        );
-    }
-
-    #[test]
-    fn trailers_takes_a_branch_and_says_whether_to_add_them() {
-        let trailers = match parse_words(&[
-            "trailers",
-            "--apply",
-            "--json",
-            "b4/probe",
-            "--refresh",
-            "--cache-dir",
-            "cache",
-        ]) {
-            Ok(Command::Trailers(trailers)) => trailers,
-            other => panic!("{other:?}"),
-        };
-        assert!(trailers.apply && trailers.json && trailers.refresh);
-        assert_eq!(trailers.branch.as_deref(), Some("b4/probe"));
-        assert_eq!(trailers.cache_dir, Some(PathBuf::from("cache")));
-        assert!(matches!(
-            parse_words(&["trailers"]),
-            Ok(Command::Trailers(Trailers {
-                apply: false,
-                json: false,
-                refresh: false,
-                cache_dir: None,
-                branch: None,
-            }))
-        ));
-        assert_eq!(refused(&["trailers", "--nope"]), "unknown option `--nope`");
-        assert_eq!(
-            refused(&["trailers", "a", "b"]),
-            "trailers takes one branch at most"
-        );
-    }
-
-    #[test]
-    fn check_and_edit_cover_take_a_branch_and_say_whether_to_print_json() {
-        assert!(matches!(
-            parse_words(&["check", "--json", "b4/probe"]),
-            Ok(Command::Check(Check {
-                json: true,
-                branch: Some(branch),
-            })) if branch == "b4/probe"
-        ));
-        assert!(matches!(
-            parse_words(&["check"]),
-            Ok(Command::Check(Check {
-                json: false,
-                branch: None,
-            }))
-        ));
-        assert!(matches!(
-            parse_words(&["edit-cover", "--collect", "--edit"]),
-            Ok(Command::EditCover(EditCover {
-                collect: true,
-                edit: true,
-                json: false,
-                branch: None,
-            }))
-        ));
-        assert!(matches!(
-            parse_words(&["edit-cover", "--json", "b4/probe"]),
-            Ok(Command::EditCover(EditCover {
-                collect: false,
-                edit: false,
-                json: true,
-                branch: Some(branch),
-            })) if branch == "b4/probe"
-        ));
-        assert_eq!(
-            refused(&["check", "--refresh"]),
-            "unknown option `--refresh`"
-        );
-        assert_eq!(
-            refused(&["edit-cover", "--apply"]),
-            "unknown option `--apply`"
-        );
-        assert_eq!(
-            refused(&["check", "a", "b"]),
-            "check takes one branch at most"
-        );
-        assert_eq!(
-            refused(&["edit-cover", "a", "b"]),
-            "edit-cover takes one branch at most"
-        );
-    }
-
-    #[test]
-    fn preview_shows_what_would_go_out_and_never_sends() {
-        assert!(matches!(
-            parse_words(&["preview", "--no-sign", "b4/probe"]),
-            Ok(Command::Preview(Preview {
-                sign: Sign::Not,
-                json: false,
-                branch: Some(branch),
-            })) if branch == "b4/probe"
-        ));
-        assert!(matches!(
-            parse_words(&["preview"]),
-            Ok(Command::Preview(Preview {
-                sign: Sign::AsConfigured,
-                json: false,
-                branch: None,
-            }))
-        ));
-        assert!(matches!(
-            parse_words(&["preview", "--json"]),
-            Ok(Command::Preview(Preview { json: true, .. }))
-        ));
-        // Sending is the person's own doing: there is no flag for it, and the command that
-        // once sent is refused by name rather than taken for a branch.
-        for flag in ["--reflect", "--live"] {
-            assert_eq!(
-                refused(&["preview", flag]),
-                format!("unknown option `{flag}`")
-            );
-        }
-        assert_eq!(
-            refused(&["send"]),
-            "loreroll sends nothing: `preview` shows what would go out and spells the b4 \
-             command to run yourself"
-        );
-        assert_eq!(
-            refused(&["preview", "a", "b"]),
-            "preview takes one branch at most"
         );
     }
 }

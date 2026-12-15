@@ -8,12 +8,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use super::app::{Action, App, Input, Phase};
-use super::flight::{Flight, Tab};
 use super::render;
-use super::term::copy;
-use super::trailers::centered;
 use super::view::View;
-use super::worker::Letter;
 use loreroll_core::model::AnchoredThread;
 
 /// The commands of a mode, shown over it.
@@ -38,8 +34,6 @@ pub(super) struct Command {
 pub(super) enum Ready {
     /// It runs from there as its key would.
     Now,
-    /// Its key is answered by what is under, and not from here.
-    ByKeyAlone,
     /// Nothing comes of it now, for the reason said.
     Not(String),
 }
@@ -58,15 +52,6 @@ impl App {
     /// What is under the commands shown, or the page when none are. From it come the keys
     /// answered, what the action bar says of them and what the commands say of them.
     pub(super) fn under(&self) -> Input {
-        if self.offer.is_some() {
-            return Input::Trailers;
-        }
-        if let Some(flight) = &self.flight {
-            if flight.is_opened() {
-                return Input::Message;
-            }
-            return Input::Panel { tab: flight.tab() };
-        }
         Input::Page
     }
 
@@ -75,13 +60,6 @@ impl App {
     pub(super) fn bindings(&self) -> Vec<Binding> {
         match self.under() {
             Input::Page => page_keys(self.is_bench(), self.is_archived()),
-            Input::Panel { tab } => panel_keys(tab),
-            Input::Message => message_keys(),
-            Input::Trailers => trailer_keys(
-                self.offer
-                    .as_ref()
-                    .is_some_and(|offer| offer.apply.is_some()),
-            ),
             Input::Palette => Vec::new(),
         }
     }
@@ -104,13 +82,9 @@ impl App {
             .bindings()
             .into_iter()
             .map(|binding| {
-                let ready = if binding.by_key_alone {
-                    Ready::ByKeyAlone
-                } else {
-                    match (binding.ready)(self, binding.first()) {
-                        Ok(()) => Ready::Now,
-                        Err(why) => Ready::Not(why),
-                    }
+                let ready = match (binding.ready)(self, binding.first()) {
+                    Ok(()) => Ready::Now,
+                    Err(why) => Ready::Not(why),
                 };
                 Command { binding, ready }
             })
@@ -194,9 +168,6 @@ pub(super) struct Binding {
     /// Whether a key of them can be answered now; `Err` says why not, as the commands do, and
     /// as the page does when the key is pressed all the same.
     ready: fn(&App, KeyCode) -> Result<(), String>,
-    /// By its key alone, and never from the commands shown: what it does is not to be done
-    /// by walking to it.
-    by_key_alone: bool,
     act: fn(&mut App, KeyCode) -> Action,
 }
 
@@ -208,7 +179,6 @@ impl Binding {
             does,
             bar: None,
             ready: |_, _| Ok(()),
-            by_key_alone: false,
             act,
         }
     }
@@ -231,14 +201,6 @@ impl Binding {
         Self { ready, ..self }
     }
 
-    /// By its key alone, and never run from the commands shown.
-    fn by_key_alone(self) -> Self {
-        Self {
-            by_key_alone: true,
-            ..self
-        }
-    }
-
     /// Whether `key` is one of them.
     pub(super) fn answers(&self, key: KeyCode) -> bool {
         self.named().any(|named| named.answers(key))
@@ -254,10 +216,10 @@ impl Binding {
             .map_or(KeyCode::Enter, Named::key)
     }
 
-    /// Whether the action bar keeps it where it has no room for all: a yes, a way out, and
-    /// the commands.
+    /// Whether the action bar keeps it where it has no room for all: a way out, and the
+    /// commands.
     pub(super) fn keeps(&self) -> bool {
-        [KeyCode::Char('y'), KeyCode::Esc, KeyCode::Char('?')]
+        [KeyCode::Esc, KeyCode::Char('?')]
             .iter()
             .any(|key| self.answers(*key))
     }
@@ -394,30 +356,6 @@ fn step(key: KeyCode) -> i32 {
 /// comes first, and how the page is read after.
 fn page_keys(bench: bool, archived: bool) -> Vec<Binding> {
     let mut keys = Vec::new();
-    if bench {
-        keys.extend([
-            Binding::new(
-                "p",
-                "before sending: the checker's findings, whom the cover letter goes to, what would go out",
-                |app, _| {
-                    app.fly();
-                    Action::None
-                },
-            )
-            .when(|app, _| app.panel_opens())
-            .in_bar("p before sending"),
-            Binding::new(
-                "T",
-                "trailers the review collected: ask b4 which, and add them",
-                |app, _| {
-                    app.ask_trailers();
-                    Action::None
-                },
-            )
-            .when(|app, _| app.trailers_asked().map(|_| ()))
-            .in_bar("T trailers"),
-        ]);
-    }
     if bench || archived {
         keys.push(
             Binding::new(
@@ -538,186 +476,6 @@ fn page_keys(bench: bool, archived: bool) -> Vec<Binding> {
     keys
 }
 
-/// The keys of the panel before sending, on `tab`: how it is walked and left first, then what
-/// the tab does.
-fn panel_keys(tab: Tab) -> Vec<Binding> {
-    let mut keys = vec![
-        Binding::new(
-            "Tab",
-            "findings, the cover letter, what would go out",
-            |app, key| {
-                let mut written_out = false;
-                with_flight(app, |flight| written_out = flight.step_tab(onward(key)));
-                if written_out {
-                    app.write_out();
-                }
-                Action::None
-            },
-        )
-        .in_bar("Tab switch"),
-    ];
-    keys.extend(match tab {
-        Tab::Checks => vec![
-            Binding::new(
-                "Enter",
-                "opens the finding under the mark in the editor, at its line",
-                fix_the_finding,
-            )
-            .when(|app, _| app.finding_openable())
-            .in_bar("Enter select"),
-            Binding::new("r", "asks b4 again what the checker said", asked_again)
-                .when(idle)
-                .in_bar("r refresh"),
-        ],
-        Tab::Cover => vec![
-            Binding::new("Enter", "writes the letter as marked", |app, _| {
-                app.with_the_letter(Letter::Write);
-                Action::None
-            })
-            .when(|app, _| app.letter_askable(Letter::Write))
-            .in_bar("Enter select"),
-            Binding::new(
-                "r",
-                "reads the series again, and the letter with it",
-                |app, _| {
-                    app.read_again();
-                    Action::None
-                },
-            )
-            .in_bar("r refresh"),
-            Binding::new(
-                "Space",
-                "keeps the recipient under the mark in the letter, or drops them",
-                |app, _| {
-                    with_flight(app, Flight::toggle_kept);
-                    Action::None
-                },
-            )
-            .when(|app, _| app.recipient_under_the_mark().map(|_| ())),
-            Binding::new(
-                "c",
-                "has b4 collect whom the patches name into the letter",
-                |app, _| {
-                    app.with_the_letter(Letter::Collect);
-                    Action::None
-                },
-            )
-            .when(|app, _| app.letter_askable(Letter::Collect)),
-            Binding::new("e", "opens the letter in the editor", |app, _| {
-                app.edit_letter()
-            })
-            .when(idle),
-        ],
-        Tab::Send => vec![
-            Binding::new(
-                "Enter",
-                "shows the message under the mark as b4 wrote it",
-                |app, _| {
-                    with_flight(app, Flight::open_message);
-                    Action::None
-                },
-            )
-            .when(|app, _| app.message_openable())
-            .in_bar("Enter select"),
-            Binding::new("r", "asks b4 again", |app, _| {
-                app.write_out();
-                Action::None
-            })
-            .in_bar("r refresh"),
-            Binding::new(
-                "c",
-                "copies the command that sends the series to you alone",
-                copied,
-            )
-            .when(|app, _| app.written_out()),
-            Binding::new(
-                "C",
-                "copies the command that sends the series to everyone it is addressed to",
-                copied,
-            )
-            .when(|app, _| app.written_out()),
-            Binding::new("S", "has b4 sign as configured, or not at all", |app, _| {
-                app.not_signing();
-                Action::None
-            })
-            .when(idle),
-        ],
-    });
-    keys.extend([
-        Binding::new(
-            "j k",
-            "the next finding, recipient or message",
-            |app, key| {
-                with_flight(app, |flight| flight.step_mark(step(key)));
-                Action::None
-            },
-        ),
-        Binding::new("J K", "scroll", scrolling),
-        Binding::new("?", "the commands, and what each does now", show_commands)
-            .in_bar("? commands"),
-        Binding::new("q Esc", "close the panel", |app, _| {
-            app.flight = None;
-            Action::None
-        })
-        .also("p")
-        .in_bar("Esc back"),
-    ]);
-    keys
-}
-
-/// The keys of a message shown as b4 wrote it, over the panel.
-fn message_keys() -> Vec<Binding> {
-    vec![
-        Binding::new("j k", "scroll the message", scrolling).in_bar("j/k scroll"),
-        Binding::new("Enter", "leaves the message", |app, _| {
-            with_flight(app, Flight::open_message);
-            Action::None
-        })
-        .in_bar("Enter back"),
-        Binding::new("J K", "scroll the message", scrolling),
-        Binding::new("?", "the commands, and what each does now", show_commands)
-            .in_bar("? commands"),
-        Binding::new("q Esc", "close the panel", |app, _| {
-            app.flight = None;
-            Action::None
-        })
-        .also("p")
-        .in_bar("Esc close"),
-    ]
-}
-
-/// The keys of the box of the trailers the review collected: `y` among them when there are
-/// some to add.
-fn trailer_keys(to_add: bool) -> Vec<Binding> {
-    let mut keys = Vec::new();
-    if to_add {
-        keys.push(
-            Binding::new("y", "adds the trailers to the patches", |app, _| {
-                app.add_trailers();
-                Action::None
-            })
-            .by_key_alone()
-            .in_bar("y add"),
-        );
-    }
-    keys.extend([
-        Binding::new("j k", "scroll", |app, key| {
-            app.scroll_offer(i16::try_from(step(key)).unwrap_or(i16::MAX));
-            Action::None
-        })
-        .in_bar("j/k scroll"),
-        Binding::new("?", "the commands, and what each does now", show_commands)
-            .in_bar("? commands"),
-        Binding::new("Esc q T", "closes the box", |app, _| {
-            app.offer = None;
-            app.clear_room();
-            Action::None
-        })
-        .in_bar("Esc close"),
-    ]);
-    keys
-}
-
 /// The keys of the commands shown over anything: the mark walks them, Enter does what is
 /// under it, and nothing goes on to what is under them.
 fn palette_keys() -> Vec<Binding> {
@@ -755,13 +513,6 @@ fn viewing(app: &mut App, act: impl FnOnce(&mut View, &AnchoredThread)) {
     }
 }
 
-/// Does `act` to the panel before sending, when it stands.
-fn with_flight(app: &mut App, act: impl FnOnce(&mut Flight)) {
-    if let Some(flight) = &mut app.flight {
-        act(flight);
-    }
-}
-
 /// The commands of what is shown are shown over it, from their first line, with the first of
 /// them that can be run under the mark.
 fn show_commands(app: &mut App, _: KeyCode) -> Action {
@@ -774,46 +525,18 @@ fn show_commands(app: &mut App, _: KeyCode) -> Action {
     Action::None
 }
 
-/// Whether b4 can be asked of: one thing at a time.
-fn idle(app: &App, _: KeyCode) -> Result<(), String> {
-    app.idle()
+/// A box of the given size in the middle of `around`.
+fn centered(around: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(around.width);
+    let height = height.min(around.height);
+    Rect {
+        x: around.x + (around.width - width) / 2,
+        y: around.y + (around.height - height) / 2,
+        width,
+        height,
+    }
 }
 
-/// Scrolls what stands over the page: the panel, or a message.
-fn scrolling(app: &mut App, key: KeyCode) -> Action {
-    with_flight(app, |flight| {
-        flight.scroll(i16::try_from(step(key)).unwrap_or(i16::MAX))
-    });
-    Action::None
-}
-
-fn fix_the_finding(app: &mut App, _: KeyCode) -> Action {
-    app.fix_finding()
-}
-
-/// Asks b4 again what the checker said.
-fn asked_again(app: &mut App, _: KeyCode) -> Action {
-    app.check();
-    Action::None
-}
-
-/// The command that would send the series is copied through the terminal — to the person
-/// alone on `c`, to everyone on `C` —, and the tab says so of that command. loreroll sends
-/// nothing itself.
-fn copied(app: &mut App, key: KeyCode) -> Action {
-    let to_everyone = key == KeyCode::Char('C');
-    let Some(command) = app
-        .flight
-        .as_ref()
-        .and_then(|flight| flight.command(to_everyone))
-        .map(str::to_owned)
-    else {
-        return Action::None;
-    };
-    copy(&command);
-    with_flight(app, |flight| flight.copied = Some(to_everyone));
-    Action::None
-}
 /// The commands of the mode under them, over everything: those that can be run, each with
 /// what it does; then those that cannot, each with why. The one under the mark is pointed at,
 /// and kept in view.
@@ -844,10 +567,6 @@ pub(super) fn draw_commands(frame: &mut Frame, app: &mut App, over: Rect) {
         }
         let text = match &command.ready {
             Ready::Now => command.binding.does.to_owned(),
-            Ready::ByKeyAlone => format!(
-                "{} — by its key alone, and not from here",
-                command.binding.does
-            ),
             Ready::Not(why) => format!("{}\n{why}", command.binding.does),
         };
         let style = match (&command.ready, at == mark) {
@@ -911,14 +630,6 @@ fn commands_of(app: &App) -> String {
             "the workbench"
         } else {
             "the thread"
-        }),
-        Input::Panel { tab } => tab.named().to_owned(),
-        Input::Message => String::from("a message as b4 wrote it"),
-        Input::Trailers => app.offer.as_ref().map_or_else(String::new, |offer| {
-            format!(
-                "the trailers of the review of {} v{}",
-                offer.branch, offer.version
-            )
         }),
         Input::Palette => String::new(),
     }

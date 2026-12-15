@@ -11,7 +11,7 @@ The review of your last sent series, placed against the code in your next one.
 
 `loreroll` is a contributor-side companion to `b4` for mailing-list patch series. It fetches the thread of a sent version (`sent/vN`) from a [public-inbox](https://public-inbox.org/) archive, assigns each comment segment to a `line`, `hunk`, `file`, `patch`, or `series` with an explicit confidence tier and fallback reason, and projects those comments onto your local `b4 prep` branch. Comments whose sent line, hunk, file, or patch changed or disappeared are flagged as outdated, and you can tick individual comment segments off locally with `[x]`.
 
-`loreroll` does not decide whether a comment is resolved, and it never sends mail. It runs only read-only `b4 send -o` into a temporary directory to preview outgoing messages, and prints or copies the `b4 send` commands for you to run in your own terminal.
+`loreroll` does not decide whether a comment is resolved, and it never sends mail.
 
 Plain-text output from `loreroll open -` on a single-patch thread (showing `high (unique quote)` on a line, `high (reply to a comment)` inheriting an anchor, and `medium (quoted block)` falling back to a hunk):
 
@@ -49,7 +49,7 @@ Plain-text output from `loreroll open -` on a single-patch thread (showing `high
 
 ## Install
 
-Requires `git` and [`b4`](https://b4.docs.kernel.org/) (`0.14` or newer). Applying collected trailers or rewriting cover letters also requires `git-filter-repo`, as `b4` does.
+Requires `git` and [`b4`](https://b4.docs.kernel.org/) (`0.14` or newer).
 
 **Prebuilt binaries** (published on [GitHub Releases](https://github.com/NanamiKite/loreroll/releases) for Linux `x86_64` / `aarch64` and macOS `aarch64`):
 
@@ -81,12 +81,7 @@ This installs `loreroll` into `~/.cargo/bin` by default.
 
    The workbench projects the review of the last sent version (`sent/vN`) onto your current branch, flags comments whose line, hunk, file, or patch moved or disappeared, and lets you tick individual comment segments off with `x`. `loreroll status --json` exposes the same per-segment checklist state and projected placement for scripts.
 
-2. **Prepare a reroll before sending.** Inside the workbench, press `T` to inspect and optionally apply trailers via offline `b4 trailers -u`, or press `p` to open the pre-flight panel:
-   - **Checks:** run `b4 prep --check` and press `Enter` on a finding to check out that patch, open `$EDITOR` at the reported line, fold your fix back into the patch, and rebase the rest of the series.
-   - **Cover letter:** toggle `To:` / `Cc:` recipients, run `b4 prep --auto-to-cc`, or open the cover letter in `$EDITOR`.
-   - **Preview:** inspect the `.eml` files written by `b4 send -o` into a temporary directory, then press `c` or `C` to copy `b4 send --reflect` or `b4 send` to your terminal clipboard.
-
-3. **Inspect any public-inbox thread standalone.** Pass a thread URL, bare Message-ID (looked up on `lore.kernel.org/all` unless `LORE_BASE_URL` is set), or local mbox file:
+2. **Inspect any public-inbox thread standalone.** Pass a thread URL, bare Message-ID (looked up on `lore.kernel.org/all` unless `LORE_BASE_URL` is set), or local mbox file:
 
    ```sh
    loreroll open https://lore.kernel.org/all/<msgid>/T/#u
@@ -103,14 +98,14 @@ Git and `b4` remain the source of truth for commits, cover letters, recipients, 
 |---|---|
 | `b4` | Branch tracking (`b4 prep`), cover letters, trailer rewriting (`b4 trailers`), patch checks, and sending (`b4 send`). |
 | `$EDITOR` / `$PAGER` | Editing source files and cover letters; browsing arbitrary diffs outside review threads. |
-| `loreroll` | Polite archive fetching and caching, conservative comment placement (`line`/`hunk`/`file`/`patch`/`series`) with confidence and fallback reasons, `sent/vN` to `HEAD` drift projection, per-comment `[x]` checklist state, and transparent pre-flight command assembly. |
+| `loreroll` | Polite archive fetching and caching, conservative comment placement (`line`/`hunk`/`file`/`patch`/`series`) with confidence and fallback reasons, `sent/vN` to `HEAD` drift projection, and per-comment `[x]` checklist state. |
 
 ## Documentation
 
 | I want to... | Read |
 |---|---|
 | Look up CLI subcommands, flags, environment variables, and exit codes | [CLI reference](docs/usage.md#cli-reference) |
-| Learn TUI keybindings, action bars, the `?` command palette, `T` trailers box, and `p` pre-flight tabs | [Terminal interface](docs/usage.md#terminal-interface) |
+| Learn TUI keybindings, action bars, and the `?` command palette | [Terminal interface](docs/usage.md#terminal-interface) |
 | Consume `--json` output (`schema_version: 2`, `engine_revision: 5`) from scripts or tools | [JSON output contract](docs/usage.md#json-output-contract) |
 | Check `lore.kernel.org` rate-limiting, proxy behavior, and XDG cache/state paths | [Archive client and storage](docs/usage.md#archive-client-and-storage) |
 | Understand confidence tiers, anchor targets, all 10 anchor reasons, and block fallback rules | [Confidence, targets, and reasons](docs/anchoring.md#confidence-tiers-and-targets) |
@@ -118,7 +113,7 @@ Git and `b4` remain the source of truth for commits, cover letters, recipients, 
 
 ## Development
 
-The workspace has two crates: `crates/loreroll-core` (headless fetch, decode, anchor, projection, and action-plan engine with zero terminal dependencies) and `crates/loreroll-cli` (CLI, TUI, and JSON/text formatters).
+The workspace has two crates: `crates/loreroll-core` (headless fetch, decode, anchor, and projection engine with zero terminal dependencies) and `crates/loreroll-cli` (CLI, TUI, and JSON/text formatters).
 
 `cargo test` runs offline against local fixtures and mock HTTP servers; it never contacts `lore.kernel.org` or touches your XDG cache or state directories.
 

@@ -1,14 +1,10 @@
-//! A series as its branch holds it, with the review of one sent version placed on it, and
-//! the trailers the review collected, for b4 to add.
+//! A series as its branch holds it, with the review of one sent version placed on it.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
-use crate::action::execute;
-use crate::b4::{Collected, Refusal};
+use crate::Error;
 use crate::git::Git;
 use crate::local::{LocalPatch, Series, patches};
 use crate::lore::{Cache, LoreClient, Revalidate, Stage, load};
@@ -18,7 +14,6 @@ use crate::model::{
 };
 use crate::project::{Outdated, Place, Placed, Projection, on_series, patch_ids, project};
 use crate::store::{Store, Ticks};
-use crate::{Error, explain_io};
 
 /// A series as its branch holds it, with the review of one sent version placed on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,112 +344,4 @@ fn fallback(reason: AnchorReason) -> PatchFallback {
         AnchorReason::QuotedBlock => PatchFallback::QuotedBlock,
         _ => PatchFallback::QuoteNotFound,
     }
-}
-
-/// The mail of a thread as the cache holds it, written out where b4 reads it. The room for
-/// it is made before the mail is, so that whoever made the room can take it away again,
-/// whatever came of writing the mail.
-#[derive(Debug)]
-pub struct Mailbox {
-    path: PathBuf,
-    /// The thread whose mail is in it, as the cache names it.
-    where_at: LoreLocator,
-    /// The room: the directory `path` is in.
-    kept: tempfile::TempDir,
-    /// Held by whoever writes the mail into the room or takes the room away: the two are
-    /// never at once, or a mail could be written into a room being taken.
-    door: Mutex<()>,
-}
-
-/// Two are the same when they are the same room: one directory, for one thread.
-impl PartialEq for Mailbox {
-    fn eq(&self, other: &Self) -> bool {
-        self.path == other.path && self.where_at == other.where_at
-    }
-}
-
-impl Eq for Mailbox {}
-
-impl Mailbox {
-    /// A room for the mail of the thread at `where_at`: a directory of the system's, with no
-    /// mail in it yet.
-    pub fn room(where_at: &LoreLocator) -> Result<Self, Error> {
-        let kept = tempfile::tempdir()
-            .map_err(|error| explain_io(error, "a directory for the mailbox"))?;
-        Ok(Self {
-            path: kept.path().join("thread.mbox"),
-            where_at: where_at.clone(),
-            kept,
-            door: Mutex::new(()),
-        })
-    }
-
-    /// The mailbox, as b4 is told of it.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// The thread whose mail it is for, which starts at the Message-ID b4 is told of.
-    pub fn where_at(&self) -> &LoreLocator {
-        &self.where_at
-    }
-
-    /// Whether it is for the thread at `where_at`.
-    pub fn holds(&self, where_at: &LoreLocator) -> bool {
-        self.where_at == *where_at
-    }
-
-    /// Writes the mail of its thread into the room, as the cache holds it. `Err` when the
-    /// cache holds no whole copy of it, or when the room was taken away first.
-    pub fn fill(&self, cache: &Cache) -> Result<(), Error> {
-        let _door = self.door.lock().unwrap_or_else(PoisonError::into_inner);
-        let mail = cache.mbox(&self.where_at).ok_or(Error::Uncached {
-            msgid: self.where_at.msgid.clone(),
-        })?;
-        fs::write(&self.path, mail).map_err(|error| explain_io(error, "the mailbox for b4"))
-    }
-
-    /// Takes the room away while b4 may still be reading the mail: what it has open it goes
-    /// on reading, and the directory is gone.
-    pub fn remove(&self) {
-        let _door = self.door.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = fs::remove_dir_all(self.kept.path());
-    }
-}
-
-/// Writes the mail of the thread at `where_at`, as the cache holds it, out for b4 to read.
-/// `Err` when the cache holds no whole copy of it.
-pub fn mailbox(cache: &Cache, where_at: &LoreLocator) -> Result<Mailbox, Error> {
-    let mailbox = Mailbox::room(where_at)?;
-    mailbox.fill(cache)?;
-    Ok(mailbox)
-}
-
-/// Asks `b4` about the trailers the review of the thread in `mailbox` collected, and has it
-/// add them to the patches when `apply` is set; otherwise b4 is stopped short of that and
-/// only lists them. b4 is run in the work tree the branch of the series is checked out in,
-/// and is asked for nothing else. `Err` when b4 refused, in its own words.
-pub fn trailers(
-    series: &Series,
-    mailbox: &Mailbox,
-    git: &Git,
-    apply: bool,
-) -> Result<Collected, Error> {
-    let refused = |refusal: Refusal| Error::Branch {
-        branch: series.branch.clone(),
-        message: refusal.to_string(),
-    };
-    let trailers = series
-        .trailers(&mailbox.where_at.msgid, mailbox.path())
-        .map_err(refused)?;
-    let step = |apply| {
-        if apply {
-            &trailers.apply.steps[0]
-        } else {
-            &trailers.preview.steps[0]
-        }
-    };
-    let said =
-        execute(step(apply), git.environment()).map_err(|error| refused(Refusal::from(error)))?;
-    trailers.read(apply, &said).map_err(refused)
 }

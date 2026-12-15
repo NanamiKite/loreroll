@@ -59,8 +59,7 @@ impl Git {
     }
 
     /// What every command run for this repository finds in its environment beyond what the
-    /// process has: what was set with [`Git::setting`]. A step run for it with
-    /// [`action::execute`](crate::action::execute) is given the same.
+    /// process has: what was set with [`Git::setting`].
     pub fn environment(&self) -> &BTreeMap<OsString, OsString> {
         &self.env
     }
@@ -131,16 +130,6 @@ impl Git {
         Cover::read(commit, &message)
     }
 
-    /// The letter of the cover commit as b4 edits it: the message down to its tracking, with
-    /// the notes b4 shows while it is edited in it.
-    pub(crate) fn letter(&self, commit: &str) -> Result<String, Error> {
-        let message = text(self.output(&["show", "-s", "--format=%B", commit])?);
-        Ok(message
-            .split_once(TRACKING)
-            .map_or(message.as_str(), |(letter, _)| letter)
-            .to_string())
-    }
-
     /// The commits of `range`, oldest first.
     pub fn commits(&self, range: &str) -> Result<Vec<Commit>, Error> {
         let asked = self.output(&[
@@ -182,20 +171,6 @@ impl Git {
         // A detached HEAD is no branch, with status 1.
         match self.output(&["symbolic-ref", "--quiet", "--short", "HEAD"]) {
             Ok(branch) => Ok(Some(text(branch).trim_end().to_string())),
-            Err(Error::Command {
-                status: Some(1), ..
-            }) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// The commit the branch `branch` is at in the repository, as it holds it now. `None`
-    /// when there is no such branch.
-    pub fn tip_of(&self, branch: &str) -> Result<Option<String>, Error> {
-        let at = format!("refs/heads/{branch}");
-        // Asked of a branch that is not there, git says nothing and ends with 1.
-        match self.output(&["rev-parse", "--verify", "--quiet", &at, "--"]) {
-            Ok(tip) => Ok(Some(text(tip).trim_end().to_string())),
             Err(Error::Command {
                 status: Some(1), ..
             }) => Ok(None),
@@ -256,44 +231,6 @@ impl Git {
             PATIENCE,
         )
         .map(|asked| !asked.is_empty())
-    }
-
-    /// The ref HEAD of the work tree at `dir` points at, as git names it: `None` when HEAD
-    /// is detached there.
-    pub(crate) fn head_ref(&self, dir: &Path) -> Result<Option<String>, Error> {
-        // A detached HEAD is no symbolic ref, with status 1.
-        match run(
-            "git",
-            &["symbolic-ref", "--quiet", "HEAD"],
-            dir,
-            &self.env,
-            PATIENCE,
-        ) {
-            Ok(said) => Ok(Some(text(said).trim_end().to_string())),
-            Err(Error::Command {
-                status: Some(1), ..
-            }) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// The commit HEAD of the work tree at `dir` is at. `None` when it is at none: the
-    /// branch there has no commit yet.
-    pub(crate) fn head_at(&self, dir: &Path) -> Result<Option<String>, Error> {
-        // Asked of a HEAD that is no commit, git says nothing and ends with 1.
-        match run(
-            "git",
-            &["rev-parse", "--verify", "--quiet", "HEAD", "--"],
-            dir,
-            &self.env,
-            PATIENCE,
-        ) {
-            Ok(said) => Ok(Some(text(said).trim_end().to_string())),
-            Err(Error::Command {
-                status: Some(1), ..
-            }) => Ok(None),
-            Err(error) => Err(error),
-        }
     }
 
     /// The branches that have a commit carrying b4's tracking in the last year of their
@@ -780,35 +717,6 @@ fn refusal(program: &str, args: &[&str], dir: &Path, message: String) -> Error {
         status: None,
         message,
     }
-}
-
-/// Runs the program where the person sees it, with the terminal of whoever calls: for a
-/// program that talks to them, an editor. It reads what the person answers on `stdin`, the
-/// terminal as the caller has it. It is of the caller's own process group, so that the shell
-/// that runs the caller sees one job, and gives it the keyboard back when it is continued.
-/// It is waited for as long as it runs: none but the person is kept waiting. `Err` only when
-/// it could not be run or waited for. What comes back is its exit code, and `None` when a
-/// signal ended it.
-pub(crate) fn in_person(
-    program: &str,
-    args: &[&str],
-    dir: &Path,
-    env: &BTreeMap<OsString, OsString>,
-    stdin: Stdio,
-) -> Result<Option<i32>, Error> {
-    let mut child = started(program, args, dir, env)
-        .stdin(stdin)
-        .spawn()
-        .map_err(|error| refusal(program, args, dir, format!("could not be run: {error}")))?;
-    let status = child.wait().map_err(|error| {
-        refusal(
-            program,
-            args,
-            dir,
-            format!("could not be waited for: {error}"),
-        )
-    })?;
-    Ok(status.code())
 }
 
 /// How long what a program wrote is waited for once it ended.
